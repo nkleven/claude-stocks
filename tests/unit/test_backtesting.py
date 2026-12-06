@@ -17,7 +17,7 @@ import pytest
 
 from backend.backtesting.benchmarks import buy_and_hold
 from backend.backtesting.costs import CostModel
-from backend.backtesting.engine import Backtester, EquityPoint, PortfolioRules, Trade
+from backend.backtesting.engine import Backtester, EquityPoint, HaltPolicy, Trade
 from backend.backtesting.metrics import (
     relative_metrics,
     return_metrics,
@@ -32,7 +32,6 @@ from backend.backtesting.walkforward import (
 )
 from backend.core.calendar import TradingCalendar
 from backend.core.config import (
-    BacktestConfig,
     CostConfig,
     RiskConfig,
     WalkForwardConfig,
@@ -40,6 +39,7 @@ from backend.core.config import (
 )
 from backend.core.enums import SignalAction, Timeframe
 from backend.core.errors import LookAheadError
+from backend.risk.engine import RiskEngine
 from backend.strategies.base import Signal, Strategy, StrategyParams
 from backend.strategies.context import MarketContext, PointInTimeHistory, SizingLimits
 from backend.strategies.library import (
@@ -88,8 +88,14 @@ class Scripted(Strategy):
     def required_bars(self) -> int:
         return 1
 
+    def planned(self, symbol: str, today: date) -> SignalAction:
+        if today in self.buys:
+            return SignalAction.BUY
+        return SignalAction.SELL if today in self.sells else SignalAction.HOLD
+
     def evaluate(self, symbol, bars, context):
         today = CAL.local_date(context.as_of)
+        action = self.planned(symbol, today)
         close = float(bars["close"].iloc[-1])
         common = dict(
             symbol=symbol,
@@ -100,7 +106,7 @@ class Scripted(Strategy):
             as_of=context.as_of,
             bar_ts=bars.index[-1].to_pydatetime(),
         )
-        if today in self.buys:
+        if action is SignalAction.BUY:
             return Signal(
                 **common,
                 action=SignalAction.BUY,
@@ -110,7 +116,7 @@ class Scripted(Strategy):
                 stop=close * self.stop_frac,
                 target=close * self.target_frac,
             )
-        if today in self.sells:
+        if action is SignalAction.SELL:
             return Signal(
                 **common,
                 action=SignalAction.SELL,
@@ -121,6 +127,20 @@ class Scripted(Strategy):
                 target=close * 0.9,
             )
         return self.hold(symbol, context, bars, "scripted hold")
+
+
+class Plan(Scripted):
+    """Scripted per symbol: ``{symbol: (buy dates, sell dates)}``."""
+
+    def __init__(self, plan: dict[str, tuple[Iterable[date], Iterable[date]]], **kwargs):
+        super().__init__(**kwargs)
+        self.plan = {sym: (set(b), set(sl)) for sym, (b, sl) in plan.items()}
+
+    def planned(self, symbol: str, today: date) -> SignalAction:
+        buys, sells = self.plan.get(symbol, (set(), set()))
+        if today in buys:
+            return SignalAction.BUY
+        return SignalAction.SELL if today in sells else SignalAction.HOLD
 
 
 def history(frames: dict[str, pd.DataFrame], benchmark: str | None = None) -> PointInTimeHistory:
@@ -140,14 +160,16 @@ def backtester(
     risk: RiskConfig | None = None,
     capital: float = 100_000.0,
     benchmark: str | None = None,
+    halts: HaltPolicy | None = None,
 ) -> Backtester:
     risk = risk or RiskConfig(min_avg_dollar_volume=0)
     return Backtester(
         history=history(frames, benchmark),
         calendar=CAL,
         costs=CostModel(costs),
-        rules=PortfolioRules.from_config(risk, BacktestConfig()),
+        risk=RiskEngine(risk),
         initial_capital=capital,
+        halts=halts,
     )
 
 
@@ -301,7 +323,7 @@ def test_position_limits_and_priority():
     strategy = Scripted(buys=[d[21]], confidence={"AAA": 0.2, "BBB": 0.9, "CCC": 0.5})
     result = backtester(frames, risk=risk).run(strategy, ["AAA", "BBB", "CCC"], d[20:])
     assert sorted(t.symbol for t in result.trades) == ["BBB", "CCC"]  # highest confidence
-    assert result.order_stats["buy_skipped_max_open_positions"] == 1
+    assert result.order_stats["risk_rejected_open_positions"] == 1
 
 
 def test_gross_exposure_cap_reduces_size():
@@ -313,17 +335,19 @@ def test_gross_exposure_cap_reduces_size():
         max_daily_loss_pct=0.05,
         max_position_pct=0.5,
         max_gross_exposure_pct=0.55,
+        max_correlated_exposure_pct=1.0,
     )
     # Stop 2% below: risk sizing alone would buy 1,000 shares; the 50% position cap
-    # allows 500 ($50,000). The second symbol only fits in the 5% of gross exposure left.
+    # allows 500 ($50,000). The second symbol only fits in the 5% of gross exposure left
+    # (the first order is still pending at the decision, and pending orders count).
     strategy = Scripted(buys=[d[21]], stop=0.98, confidence={"AAA": 0.9, "BBB": 0.1})
     result = backtester(frames, risk=risk).run(strategy, ["AAA", "BBB"], d[20:])
     assert {t.symbol: t.qty for t in result.trades} == {"AAA": 500, "BBB": 50}
-    assert result.order_stats["buy_reduced_by_gross_exposure"] == 1
+    assert result.order_stats["risk_reduced_by_gross_exposure"] == 1
     full = risk.model_copy(update={"max_gross_exposure_pct": 0.5})
     result = backtester(frames, risk=full).run(strategy, ["AAA", "BBB"], d[20:])
     assert [t.symbol for t in result.trades] == ["AAA"]
-    assert result.order_stats["buy_skipped_gross_exposure_limit"] == 1
+    assert result.order_stats["risk_rejected_gross_exposure"] == 1
 
 
 def test_sell_without_position_and_buy_while_holding_are_ignored():
@@ -332,7 +356,129 @@ def test_sell_without_position_and_buy_while_holding_are_ignored():
     result = backtester(frames).run(Scripted(buys=[d[21], d[22]], sells=[d[20]]), ["AAA"], d[20:])
     assert len(result.trades) == 1
     assert result.order_stats["sell_ignored_no_position"] == 1
-    assert result.order_stats["buy_ignored_already_holding"] == 1
+    assert result.order_stats["risk_rejected_duplicate_order"] == 1
+
+
+# -- risk limits and halts in backtests ---------------------------------------------------
+
+HALT_RISK = RiskConfig(
+    min_avg_dollar_volume=0,
+    max_risk_per_trade_pct=0.02,
+    max_daily_loss_pct=0.05,
+    max_drawdown_pct=0.10,
+    max_position_pct=0.45,
+    max_gross_exposure_pct=1.0,
+    max_correlated_exposure_pct=1.0,
+)
+
+
+def gap_frames(gap_to: float, n: int = 30) -> dict[str, pd.DataFrame]:
+    """AAA gaps down at the open of session 23; BBB and CCC stay at 100."""
+    gapped = [*flat(23), *flat(n - 23, gap_to)]
+    return {
+        "AAA": frame_from_ohlc(gapped, CAL, start=START),
+        "BBB": frame_from_ohlc(flat(n), CAL, start=START),
+        "CCC": frame_from_ohlc(flat(n), CAL, start=START),
+    }
+
+
+@pytest.mark.parametrize("reset", ["next_session", "never"])
+def test_daily_loss_halts_new_entries_but_not_exits(reset):
+    d = days(30)
+    # Buy AAA and BBB (450 shares each: the 45% position cap). AAA gaps from 100 to 88
+    # through its stop: -12.2% on 45% of equity is a ~5.5% day, past the 5% limit.
+    plan = Plan(
+        {
+            "AAA": ([d[21]], []),
+            "BBB": ([d[21]], [d[23]]),  # exit requested on the day of the halt
+            "CCC": ([d[23], d[24]], []),  # entries requested on and after that day
+        },
+        stop=0.96,
+    )
+    halts = HaltPolicy(daily_loss_reset=reset)
+    result = backtester(gap_frames(88.0), risk=HALT_RISK, halts=halts).run(
+        plan, ["AAA", "BBB", "CCC"], d[20:]
+    )
+    by_symbol = {t.symbol: t for t in result.trades}
+    assert by_symbol["AAA"].exit_reason == "stop_gap" and by_symbol["AAA"].qty == 450
+    # The exit went through while trading was halted.
+    assert by_symbol["BBB"].exit_reason == "signal" and by_symbol["BBB"].exit_session == d[24]
+    assert result.order_stats["halt_daily_loss"] == 1
+    assert result.risk_events[0]["event"] == "halt"
+    assert result.risk_events[0]["reason"] == "daily_loss"
+    assert result.risk_events[0]["session"] == d[23].isoformat()
+    loss = 1 - result.risk_events[0]["equity"] / result.risk_events[0]["reference"]
+    assert 0.05 <= loss < 0.06
+    if reset == "next_session":
+        # The limit applies per session: the next session starts from the new close.
+        assert result.order_stats["risk_rejected_trading_halt"] == 1
+        assert by_symbol["CCC"].entry_session == d[25]
+        assert [e["event"] for e in result.risk_events] == ["halt", "reset"]
+    else:
+        assert result.order_stats["risk_rejected_trading_halt"] == 2
+        assert "CCC" not in by_symbol
+        assert [e["event"] for e in result.risk_events] == ["halt"]
+    assert any("halted new entries" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize("reset", ["never", "next_session"])
+def test_drawdown_halt_needs_a_reset(reset):
+    d = days(30)
+    risk = HALT_RISK.model_copy(update={"max_position_pct": 0.5})
+    # 500 shares; a gap from 100 to 75 costs ~12.6% of equity: past the 10% drawdown.
+    plan = Plan({"AAA": ([d[21]], []), "CCC": ([d[23], d[24], d[25]], [])}, stop=0.96)
+    halts = HaltPolicy(drawdown_reset=reset)
+    result = backtester(gap_frames(75.0), risk=risk, halts=halts).run(plan, ["AAA", "CCC"], d[20:])
+    assert result.order_stats["halt_drawdown"] == 1
+    assert "halt_daily_loss" not in result.order_stats  # one halt, the more severe reason
+    by_symbol = {t.symbol: t for t in result.trades}
+    if reset == "never":
+        assert "CCC" not in by_symbol
+        assert result.order_stats["risk_rejected_trading_halt"] == 3
+        assert result.order_stats["decisions_while_halted"] >= 3
+    else:
+        # Reset at the next session with the peak re-based to that equity, so the
+        # loss already taken does not immediately halt trading again.
+        assert by_symbol["CCC"].entry_session == d[25]
+        assert result.order_stats["risk_rejected_trading_halt"] == 1
+        reset_event = result.risk_events[1]
+        assert reset_event == {"session": d[24].isoformat(), "event": "reset", "reason": "drawdown"}
+
+
+def test_risk_limits_bind_in_backtests():
+    """The live limits apply unchanged: here the participation cap (1% of ADV)."""
+    d = days(30)
+    thin = {"AAA": frame_from_ohlc(flat(30), CAL, start=START, volume=5_000.0)}
+    result = backtester(thin).run(Scripted(buys=[d[21]]), ["AAA"], d[20:])
+    (trade,) = result.trades
+    assert trade.qty == 50  # 1% of 5,000 shares, not the 100 risk sizing allows
+    assert result.order_stats["risk_reduced_by_participation"] == 1
+
+
+def test_correlation_returns_skip_missing_bars():
+    """A return across a missing bar is unknown, not a two-session return."""
+    from backend.backtesting.engine import _Market
+
+    rows = [(100.0 + k,) * 4 for k in range(10)]
+    full = frame_from_ohlc(rows, CAL, start=START)
+    frame = full.drop(full.index[5])
+    d = days(10)
+    market = _Market(history({"AAA": frame}), CAL, 3)
+    series = market.return_series("AAA", market.return_dates(d[7], 4))
+    assert math.isnan(series[1]) and math.isnan(series[2])  # d[5] missing, d[6] after the gap
+    assert series[0] == pytest.approx(104 / 103 - 1)
+    assert series[3] == pytest.approx(107 / 106 - 1)
+
+
+def test_halt_policy_from_config():
+    from backend.core.config import BacktestConfig
+
+    policy = HaltPolicy.from_config(BacktestConfig())
+    assert (policy.daily_loss_reset, policy.drawdown_reset) == ("next_session", "never")
+    custom = HaltPolicy.from_config(
+        BacktestConfig(daily_loss_halt_reset="never", drawdown_halt_reset="next_session")
+    )
+    assert (custom.daily_loss_reset, custom.drawdown_reset) == ("never", "next_session")
 
 
 def test_invalid_session_lists_are_rejected():

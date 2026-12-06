@@ -7,19 +7,19 @@ remains. It is reviewed at the end of every phase.
 
 | # | Risk | Mitigation | Residual |
 |---|---|---|---|
-| F1 | Strategies lose money; past performance does not predict future results | Risk engine caps loss per trade (0.5% equity default), daily loss and drawdown halts; paper-first; no profit claims anywhere | **High and irreducible.** Any strategy can lose money. |
+| F1 | Strategies lose money; past performance does not predict future results | Implemented (Phase 4): risk engine caps the loss per trade at the stop (0.5% of equity by default), halts new positions at the daily-loss and drawdown limits until an admin resets; paper-first; no profit claims anywhere | **High and irreducible.** Any strategy can lose money. |
 | F2 | Overfitting / data snooping: a backtest looks good only on the data it was tuned on | Implemented (Phase 3): walk-forward with parameters chosen on training windows only, out-of-sample rejection rules (trade count, Sharpe floor, Sharpe degradation vs in-sample, drawdown), grid size capped at 24, `trials` recorded, every backtest run stored and audited | Medium: repeated research on the same history, and selecting among many strategies, still inflate results; `trials` counts only one run |
 | F3 | Look-ahead bias (using information not available at decision time) | `available_at` on all data, `as_of` filtered reads, next-bar fills, injectable clock, causality tests | Low–medium: provider revisions to historical data can still leak |
 | F4 | Survivorship bias (testing only on today's survivors) | Delisted instruments retained; dated universe membership; every backtest states the bias in its assumptions | Medium until a historical-constituents source is connected: backtests use a static list of current symbols |
 | F5 | Unrealistic execution assumptions (fills at close, no costs) | Implemented (Phase 3): next-open fills; half-spread, slippage, square-root impact and commission; stops fill at the open on gaps; targets need the high to exceed them by the half-spread and get no gap improvement; stop assumed first when a bar touches both; ADV participation cap; known-answer cost tests | Medium: the default costs are uncalibrated estimates until compared with paper fills; real fills in fast markets can be worse |
 | F6 | Gap risk: price jumps past the stop overnight or on news | Stops at broker (bracket orders); position caps; earnings-date awareness (Phase 5) | Loss per trade can exceed the 0.5% budget on gaps |
-| F7 | Correlated positions behave as one large bet | Correlated-exposure limit, sector concentration limit | Correlations rise in crises |
+| F7 | Correlated positions behave as one large bet | Implemented (Phase 4): correlated-exposure limit over rolling daily-return correlation, with unmeasurable correlation counted as correlated. Not implemented: a sector concentration limit | Correlations rise in crises, faster than a 60-day window shows |
 | F8 | Model confidence misread as probability of profit | Scores labelled uncalibrated unless calibrated; calibration metrics shown | Low |
 | F9 | Regime change: a model trained on one market regime fails in another | Drift monitoring, rolling evaluation, champion/challenger, manual promotion | Medium |
 | F10 | Accidental live trading | Paper default; live requires env flag + typed phrase + admin authorization + track record; separate credentials | Low |
-| F11 | Runaway trading loop (repeated orders) | Idempotent client order ids, duplicate-order check, max orders per day, kill switch, reconciliation halts | Low |
+| F11 | Runaway trading loop (repeated orders) | Implemented (Phase 4): duplicate-order check (key, pending order, open position), max orders per day, kill switch, sealed single-use approvals with expiry. Phase 6: persisted idempotent client order ids, reconciliation halts | Low–medium until Phase 6 persists submitted orders (gateway memory is per process) |
 | F12 | Liquidity: orders too large for the stock's volume | Minimum average dollar volume filter, participation cap in sizing | Low for large caps |
-| F13 | Regulatory: pattern-day-trader rules, wash sales, short-sale restrictions | PDT awareness in risk engine for accounts < $25k (Phase 4/6); long-only initially; user responsible for tax treatment | Medium; this software is not legal or tax advice |
+| F13 | Regulatory: pattern-day-trader rules, wash sales, short-sale restrictions | Not implemented yet: PDT awareness for accounts < $25k (Phase 6); short selling disabled by default and blocked by the risk engine; long-only initially; user responsible for tax treatment | Medium; this software is not legal or tax advice |
 | F14 | Signals read as recommendations and acted on manually, or default strategy parameters assumed to work | Signals are stored and labelled as proposals with explicit reasons and *uncalibrated* confidence; docs state no strategy is known to be profitable; tests verify behaviour on synthetic paths only; walk-forward rejection rules available before any paper use | Medium: users can still act on any signal outside the system |
 | F15 | Backtest figures quoted without their context, or synthetic-data results mistaken for market results | Every stored result and every API/CLI output carries the data range, provider counts, a fingerprint of the bars used, the cost model and the assumptions; results on synthetic data lead with a warning; `list` in the CLI shows no figures | Low–medium: the synthetic flag relies on provider labels, so a CSV import is trusted as labelled |
 
@@ -41,6 +41,8 @@ remains. It is reviewed at the end of every phase.
 | T12 | Dependency drift (pandas/NumPy major versions) | Version ranges in `pyproject.toml`, CI, lockfile in Docker builds | Low |
 | T13 | ML leakage via feature engineering | Purged/embargoed CV, leakage tests, feature timestamps | Medium |
 | T14 | Free-tier data limits make some features unusable (e.g. Alpha Vantage 25 req/day; Finnhub candles premium) | Provider routing per capability; documented plan requirements | Depends on user's subscriptions |
+| T15 | An order path that skips the risk engine (new code calling a broker directly, a strategy minting approvals) | Only the order gateway calls `submit_order` and imports broker code; it accepts only HMAC-sealed, expiring approvals minted from approved decisions; architecture tests on imports and call sites fail the build otherwise | Low: tests cover static imports and calls, not dynamic tricks such as `getattr`/`importlib` |
+| T16 | Automatic halts cannot trip in a running system yet | Halts trip on account snapshots; the backtester and tests exercise them | Until Phase 6 records broker snapshots, nothing measures live equity; the kill switch is the manual stop |
 
 ## Known limitations at this stage
 
@@ -52,6 +54,9 @@ remains. It is reviewed at the end of every phase.
   static universe carry survivorship bias, and every result says so.
 - No backtest in this repository has been run on market data; all results in
   tests come from synthetic price paths and say nothing about profitability.
-- Backtests apply interim position rules from the `risk:` config. Daily-loss
-  and drawdown halts, correlation limits and the kill switch are not simulated
-  until the Phase 4 risk engine exists. Backtests are long only.
+- Backtests send every order through the Phase 4 risk engine, with halts
+  checked at session closes only. Backtests are long only.
+- No account snapshots are recorded outside tests and backtests until the
+  Phase 6 broker integration, so the automatic daily-loss and drawdown halts
+  cannot trip in a running system yet. No broker adapter exists; nothing can
+  be sent to a broker.

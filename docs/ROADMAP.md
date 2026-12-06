@@ -10,7 +10,7 @@ as done only when it is implemented **and** tested. Status values:
 | 1 | Core infrastructure, database, configuration, market data | done (see [report](#phase-1-report)) |
 | 2 | Technical indicators and initial strategies | done (see [report](#phase-2-report)) |
 | 3 | Backtesting and performance analytics | done (see [report](#phase-3-report)) |
-| 4 | Risk management and position sizing | not started |
+| 4 | Risk management and position sizing | done (see [report](#phase-4-report)) |
 | 5 | AI prediction and sentiment analysis | not started |
 | 6 | Paper trading and brokerage integration | not started |
 | 7 | Web dashboard and notifications | not started |
@@ -398,3 +398,117 @@ in under a second; with the old ordering the test ran until it was killed.
 - **Benchmarks are invested one session longer** than the strategy can be.
 - **No scheduler and no dashboard.** Backtests run from the CLI or API. Charts
   arrive with the Phase 7 dashboard.
+
+## Phase 4 report
+
+Completed 2026-12-06. Every check, the sizing rules, the controls and their
+limitations are in [RISK_ENGINE.md](RISK_ENGINE.md).
+
+**Built**
+- `RiskEngine` (`backend/risk/engine.py`): a pure function of proposal,
+  portfolio, market and controls with 21 named checks, each returning pass or
+  fail, a message, the values observed and the limit. Volatility-adjusted
+  sizing (`floor(equity × risk_pct / |price − stop|)`) capped by position
+  size, gross exposure, correlated exposure (rolling daily-return
+  correlation; unmeasurable counts as correlated), ADV participation and
+  buying power with a cost buffer. Pending entries use up capacity; pending
+  exits do not free it. Reduce-only orders are blocked only by the kill switch
+  and their own validity, freshness, duplicate and market-hours checks.
+- Sealed approvals (`backend/risk/approval.py`, HMAC with a per-process key,
+  60-second default expiry) and the order gateway
+  (`backend/execution/gateway.py`), the only code that calls a broker. It
+  accepts only intact, unexpired, unused approvals. A broker interface exists
+  (`backend/brokerages/base.py`); no adapter does yet.
+- Architecture tests on the import graph and call sites (no path from
+  strategy or AI code to a broker, the gateway, approval minting or the risk
+  service; only the gateway calls `submit_order`; only the approval module
+  builds approvals; the backtester sizes through the engine).
+- Controls (`backend/risk/service.py`): kill switch (trader on; admin off with
+  reason and confirmation), automatic daily-loss and drawdown halts from
+  account snapshots (admin reset with reason and confirmation; a reset
+  re-bases the references, never the limits), dry-run evaluations against
+  stored bars, all audited.
+- Persistence (migration 0004): `risk_state` (one row, seeded with both
+  switches off), `account_snapshots`, `risk_decisions` (every check and the
+  inputs, unique per mode and idempotency key), `backtests.risk_events`; CHECK
+  constraints repeat the invariants.
+- Backtester integration: every entry and exit goes through the engine; halts
+  at session closes with a configured reset policy
+  (`backtest.daily_loss_halt_reset`, `backtest.drawdown_halt_reset`); new
+  `order_stats` names (`risk_rejected_<check>`, `risk_reduced_by_<check>`,
+  `exit_rejected_<check>`, `halt_*`); the ADV settings moved from `backtest:`
+  to `risk:` (`max_participation_of_adv`, `liquidity_lookback_days`).
+- API: `GET /api/v1/risk/status`, `POST /risk/kill-switch/activate` (trader),
+  `POST /risk/kill-switch/deactivate` and `POST /risk/halt/reset` (admin,
+  `confirm: true`), `POST /risk/evaluate` (trader, dry run),
+  `GET /risk/decisions[/{id}]`. No endpoint changes a limit.
+- CLI: `trading risk status | kill-switch on|off | reset-halt | evaluate |
+  decisions | decision`; turning trading back on asks the operator to type
+  `RESUME TRADING` and has no bypass flag.
+
+### Test results
+
+| Run | Result |
+|---|---|
+| `pytest` on SQLite (`-W error::ResourceWarning`) | 537 passed, 3 skipped (the 3 need Redis) |
+| `pytest` on PostgreSQL 16 + Redis 7 | 540 passed |
+| New Phase 4 tests | 160: risk engine (86 unit, every limit at/below/above its threshold plus 400 random proposals); architecture and gateway (22); risk service against the database (29); API (10); CLI (1); backtester halts, limits and returns (7); risk config validation (5). Three Phase 3 backtest tests were updated for the new statistic names (and one for the new correlated-exposure limit) |
+| Line coverage (`backend/`) | 94% overall; `risk/engine.py` 99%, `risk/models.py` 99%, `risk/approval.py` 98%, `risk/service.py` 97%, `execution/gateway.py` 100%, `repositories/risk.py` 95%, `routers/risk.py` 86% (some error branches), `backtesting/engine.py` 93% |
+| `ruff check .`, `ruff format --check .` | clean |
+| `alembic check` | no drift on PostgreSQL and SQLite; upgrade → downgrade → upgrade clean on both, including 0004 ↔ 0003 and down to base on PostgreSQL; upgrading a database with an existing Phase 3 backtest fills `risk_events` with `[]`; the migration seeds the control row with both switches off |
+| Container smoke test | image built from `docker/Dockerfile`; against PostgreSQL + Redis with **synthetic** bars for 5 symbols (last bar 2024-07-10): migrations to 0004; a trader turned the kill switch on (a trader turning it off got 403; an admin without `confirm` got 422, with it 200); a dry run while it was on was rejected with `kill_switch` binding, 20 checks stored, and the price reported stale (604 sessions behind); `trading risk evaluate` and `trading risk status` in the container worked; every change was audited with the right actor; no errors in the server log |
+
+### Acceptance criteria
+
+| Criterion | Evidence |
+|---|---|
+| Tests for each limit at, just below and just above the threshold | Engine, parametrized per limit (`tests/unit/test_risk_engine.py`): `test_risk_per_trade` (requested 249/250/251 shares against a 250-share budget), `test_position_size`, `test_gross_exposure`, `test_gross_exposure_full`, `test_correlated_exposure`, `test_correlation_threshold` (0.69/0.70/0.71), `test_participation`, `test_buying_power`, `test_daily_loss`, `test_drawdown`, `test_open_positions`, `test_order_rate`, `test_liquidity`, `test_market_hours` (window edges ± 1 s), `test_stop_loss`; exact-budget rounding (`test_risk_per_trade_exact_budget_is_not_lost_to_rounding`). Persisted halts: `test_daily_loss_limit_halts_trading_at_the_threshold` (98,001 / 98,000 / 97,999 against 100,000 and a 2% limit) and `test_drawdown_limit_halts_across_sessions` (day 6 below, day 7 above 10%). Backtests: `test_daily_loss_halts_new_entries_but_not_exits`, `test_drawdown_halt_needs_a_reset` |
+| Every check persisted with the decision | `test_clean_approval_records_every_check`; `test_dry_run_uses_only_bars_available_at_submission` (stored decision has all 20 opening checks in order, the inputs and the controls; read back identical) |
+| No code path from strategy/AI to broker skips the risk engine | `tests/unit/test_architecture.py`: transitive import closure from every strategy (and future AI) module excludes execution, brokers, approval minting, the risk service and its repository; `submit_order` is called only by the gateway; `ApprovedOrder`/`_seal` are used only by the approval module; the gateway refuses rejected decisions, altered approvals (quantity, symbol, stop, expiry, seal), hand-built and foreign objects, expired, future and reused approvals |
+| AI or strategies cannot override risk controls | Same tests; the risk config is frozen (`test_limits_cannot_be_changed_at_runtime`); no API route changes a limit (`test_no_endpoint_changes_limits`) |
+| Kill switch; automatic halt; admin-only reset | `test_kill_switch_on_and_off_is_audited`, `test_kill_switch_and_halt_apply_to_dry_runs` (kill switch blocks exits too; halt blocks entries only), `test_a_halt_is_recorded_once_and_survives_recovery`, `test_admin_reset_rebases_references_not_limits`; API role and confirmation tests (`test_kill_switch_roles_and_confirmation`, `test_halt_reset`); CLI confirmation (`test_cli_risk_controls`) |
+| Duplicate-order protection, buying power, market hours, data freshness | `test_duplicate_orders`, `test_idempotency_keys` (409 on reuse, database unique constraint), `test_buying_power`, `test_pending_entries_count_against_gross_exposure_and_buying_power`, `test_market_hours`, `test_no_session_blocks_everything`, `test_data_freshness`, `test_price_from_the_future_is_refused`, `test_stale_and_missing_data`, and point-in-time prices in dry runs (today's bar is not used before the close) |
+| Integrated into the backtester | `test_the_backtester_sizes_orders_through_the_risk_engine` (architecture), `test_risk_limits_bind_in_backtests`, `test_position_limits_and_priority`, `test_gross_exposure_cap_reduces_size`; 400 random proposals never exceed any limit (`test_random_approvals_never_exceed_limits`) |
+
+Mutation checks (each change made by hand, tests run, change reverted):
+in the backtester, resetting every halt, never passing the halt to the engine,
+not re-basing the peak, measuring daily loss from the initial capital and
+blocking exits during a halt each made 1–4 tests fail; in the risk service,
+reading bars without the point-in-time filter, re-triggering a halt while
+halted, keeping the peak on reset, using the first snapshot of the session as
+the daily reference, ignoring the reset reference, ignoring the stored
+controls in dry runs and accepting future snapshots each made 1–7 tests fail.
+
+Found and fixed during verification:
+- The backtester computed a daily return across a missing bar (a two-session
+  return), while the live service treats it as unknown. Both now treat it as
+  unknown (`test_correlation_returns_skip_missing_bars`).
+- In the container smoke test, a dry run on bars older than the look-back
+  window answered "no stored daily bars" instead of reporting the latest bar
+  as stale. It now loads the latest bar however old, and the decision says how
+  many sessions behind it is (`test_old_data_is_reported_stale_not_missing`;
+  the test fails without the fix).
+
+Performance: on 10 synthetic symbols over 450 sessions, decisions including
+every risk evaluation took 0.47 s of a 22.4 s profiled run; signal generation
+takes almost all the time.
+
+### Not verified / remaining work
+
+- **No account snapshots are recorded in a running system yet.** The
+  automatic halts trip from snapshots, which the Phase 6 broker integration
+  records after each reconciliation. Until then halts are exercised by tests
+  and backtests only, and the kill switch is the manual stop.
+- **No broker adapter exists.** The gateway and the broker interface are in
+  place, but nothing can reach a broker. Duplicate protection in the gateway
+  is per process until Phase 6 stores submitted orders.
+- **Dry-run prices are daily closes**, not live quotes (Phase 6).
+- **Not implemented:** a sector-concentration limit, pattern-day-trader rules,
+  wash-sale and short-sale-restriction handling. Shorting stays disabled.
+- **Correlation clusters use a fixed 60-session window** of daily returns;
+  correlations rise quickly in a crisis.
+- **Backtest halts are evaluated at closes only**, and their resets follow a
+  configured policy rather than a person's review.
+- **One account per deployment:** the kill switch and halt are global.
+- **No market data has been used.** As in earlier phases, every test uses
+  synthetic prices; nothing here says anything about profitability.

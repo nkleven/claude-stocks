@@ -1,6 +1,7 @@
 """ORM models.
 
 Phase 1: market data, ingestion audit, users, audit log. Phase 2: strategy runs, signals.
+Phase 3: backtests. Phase 4: risk controls, risk decisions, account snapshots.
 
 Every table that stores external information records *where* it came from
 (``provider``) and *when it became available* (``available_at``) so that historical
@@ -378,6 +379,10 @@ class Backtest(Base):
     signal_stats: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
     order_stats: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
     warnings: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    # Risk halts and resets during the simulation (Phase 4).
+    risk_events: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONType, default=list, server_default="[]"
+    )
     config_sha256: Mapped[str] = mapped_column(String(64))
     triggered_by: Mapped[str] = mapped_column(String(64))
     started_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
@@ -420,3 +425,137 @@ class BacktestTrade(Base):
     bars_held: Mapped[int] = mapped_column(Integer)
     confidence: Mapped[float] = mapped_column(Float)
     entry_reason: Mapped[str] = mapped_column(Text)
+
+
+class RiskState(Base):
+    """The persistent trading controls: one row (id = 1).
+
+    The kill switch is set and cleared only by people. A halt is set automatically
+    when an account snapshot reaches the daily-loss or drawdown limit and is
+    cleared only by an administrator. ``peak_equity`` is the drawdown high-water
+    mark; ``daily_reference_*`` is the daily-loss reference an administrator's
+    reset sets for the session it happens in.
+    """
+
+    __tablename__ = "risk_state"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="singleton"),
+        CheckConstraint(
+            "halt_reason IS NULL OR halt_reason IN ('daily_loss', 'drawdown')",
+            name="valid_halt_reason",
+        ),
+        CheckConstraint(
+            "(halted AND halt_reason IS NOT NULL AND halted_at IS NOT NULL) "
+            "OR (NOT halted AND halt_reason IS NULL)",
+            name="halt_has_reason",
+        ),
+        CheckConstraint(
+            "NOT kill_switch OR (kill_switch_reason IS NOT NULL AND kill_switch_at IS NOT NULL)",
+            name="kill_switch_has_reason",
+        ),
+        CheckConstraint("peak_equity IS NULL OR peak_equity > 0", name="positive_peak"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    kill_switch: Mapped[bool] = mapped_column(Boolean, default=False)
+    kill_switch_reason: Mapped[str | None] = mapped_column(Text)
+    kill_switch_by: Mapped[str | None] = mapped_column(String(64))
+    kill_switch_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    halted: Mapped[bool] = mapped_column(Boolean, default=False)
+    halt_reason: Mapped[str | None] = mapped_column(String(16))
+    halted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    halt_details: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    peak_equity: Mapped[float | None] = mapped_column(Float)
+    daily_reference_session: Mapped[date | None] = mapped_column(Date)
+    daily_reference_equity: Mapped[float | None] = mapped_column(Float)
+    last_reset_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    last_reset_by: Mapped[str | None] = mapped_column(String(64))
+    last_reset_reason: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class AccountSnapshot(Base):
+    """Account equity at a point in time (Phase 6: from the broker after each
+    reconciliation). Every snapshot is checked against the loss limits; the
+    references it was measured against are stored with it."""
+
+    __tablename__ = "account_snapshots"
+    __table_args__ = (
+        CheckConstraint("mode IN ('paper', 'live')", name="valid_mode"),
+        CheckConstraint("buying_power >= 0", name="non_negative_buying_power"),
+        CheckConstraint("gross_exposure >= 0", name="non_negative_exposure"),
+        CheckConstraint("positions >= 0", name="non_negative_positions"),
+        CheckConstraint(
+            "halt_triggered IS NULL OR halt_triggered IN ('daily_loss', 'drawdown')",
+            name="valid_halt_triggered",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    ts: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    session_date: Mapped[date] = mapped_column(Date, index=True)
+    mode: Mapped[str] = mapped_column(String(8))
+    source: Mapped[str] = mapped_column(String(32))
+    equity: Mapped[float] = mapped_column(Float)
+    cash: Mapped[float] = mapped_column(Float)
+    buying_power: Mapped[float] = mapped_column(Float)
+    gross_exposure: Mapped[float] = mapped_column(Float, default=0.0)
+    positions: Mapped[int] = mapped_column(Integer, default=0)
+    daily_reference_equity: Mapped[float | None] = mapped_column(Float)
+    peak_equity: Mapped[float | None] = mapped_column(Float)
+    halt_triggered: Mapped[str | None] = mapped_column(String(16))
+    recorded_by: Mapped[str] = mapped_column(String(64))
+    recorded_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class RiskDecisionRecord(Base):
+    """One risk-engine evaluation with every check's result and the inputs it saw.
+
+    ``mode`` is ``dry_run`` for evaluations a person requests (no order follows),
+    and ``paper`` / ``live`` for decisions on real order proposals (Phase 6). An
+    idempotency key is decided at most once per mode.
+    """
+
+    __tablename__ = "risk_decisions"
+    __table_args__ = (
+        UniqueConstraint("mode", "idempotency_key"),
+        CheckConstraint("mode IN ('dry_run', 'paper', 'live')", name="valid_mode"),
+        CheckConstraint("side IN ('buy', 'sell')", name="valid_side"),
+        CheckConstraint("intent IN ('open', 'close')", name="valid_intent"),
+        CheckConstraint(
+            "(approved AND approved_qty > 0) OR (NOT approved AND approved_qty = 0)",
+            name="qty_matches_approval",
+        ),
+        CheckConstraint("requested_qty IS NULL OR requested_qty > 0", name="positive_request"),
+        CheckConstraint("halt IS NULL OR halt IN ('daily_loss', 'drawdown')", name="valid_halt"),
+        Index("ix_risk_decisions_symbol_evaluated", "symbol", "evaluated_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    mode: Mapped[str] = mapped_column(String(8), index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128))
+    symbol: Mapped[str] = mapped_column(String(16))
+    side: Mapped[str] = mapped_column(String(8))
+    intent: Mapped[str] = mapped_column(String(8))
+    strategy: Mapped[str | None] = mapped_column(String(64))
+    signal_id: Mapped[int | None] = mapped_column(
+        ForeignKey("signals.id", ondelete="SET NULL"), index=True
+    )
+    reference_price: Mapped[float] = mapped_column(Float)
+    stop: Mapped[float | None] = mapped_column(Float)
+    target: Mapped[float | None] = mapped_column(Float)
+    requested_qty: Mapped[int | None] = mapped_column(Integer)
+    market_price: Mapped[float | None] = mapped_column(Float)
+    approved: Mapped[bool] = mapped_column(Boolean)
+    approved_qty: Mapped[int] = mapped_column(Integer)
+    binding_limit: Mapped[str | None] = mapped_column(String(32))
+    failed: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    checks: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list)
+    halt: Mapped[str | None] = mapped_column(String(16))
+    portfolio: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    market: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    controls: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    config_sha256: Mapped[str] = mapped_column(String(64))
+    decided_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    evaluated_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    actor: Mapped[str] = mapped_column(String(64))

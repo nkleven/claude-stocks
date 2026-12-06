@@ -19,8 +19,17 @@ Sequence for every session ``d`` of the backtest window:
    (computed only from bars available then) become orders for the next open.
 
 Decisions never fill at the bar that produced them. Positions are long only;
-SELL signals close a held position. Position sizes follow interim rules taken
-from the risk config (``PortfolioRules``) until the Phase 4 risk engine exists.
+SELL signals close a held position.
+
+Every order, entry or exit, is proposed to the same ``RiskEngine`` that live
+trading uses, with the portfolio as it stands at the decision time (open
+positions marked at the close, orders already accepted for the next open, cash
+as buying power). The engine decides whether the order is allowed and its
+size; the simulation never sizes an order itself. Daily-loss and drawdown
+limits are measured at each close and halt new entries; because there is no
+administrator in a backtest, ``HaltPolicy`` states when a halt is assumed to be
+reset. Stops and targets are protective orders placed with the entry, so their
+fills are not re-approved.
 """
 
 from __future__ import annotations
@@ -38,41 +47,44 @@ import pandas as pd
 from backend.backtesting.costs import CostModel, Fill
 from backend.backtesting.signals import Decision, generate, stream_stats
 from backend.core.calendar import TradingCalendar
-from backend.core.config import BacktestConfig, RiskConfig
-from backend.core.enums import SignalAction
-from backend.core.sizing import risk_based_quantity
+from backend.core.config import BacktestConfig
+from backend.core.enums import OrderIntent, OrderSide, SignalAction
+from backend.risk.engine import RiskEngine
+from backend.risk.models import (
+    ControlState,
+    HaltReason,
+    Holding,
+    MarketState,
+    OrderProposal,
+    PendingOrder,
+    PortfolioState,
+    PriceSnapshot,
+    RiskDecision,
+    SymbolMarket,
+)
 from backend.strategies.base import Strategy
 from backend.strategies.context import PointInTimeHistory
 
 
 @dataclass(frozen=True)
-class PortfolioRules:
-    """Interim position rules used by backtests until the Phase 4 risk engine.
+class HaltPolicy:
+    """When a risk halt is assumed to be reset in a backtest (no administrator).
 
-    Values come from the ``risk`` and ``backtest`` config sections. Daily-loss
-    and drawdown halts, correlation limits and order-count limits are not
-    simulated yet.
+    ``next_session``: cleared before the next session's decision, with the
+    drawdown high-water mark re-based to the equity at that point; ``never``:
+    no new entries for the rest of the backtest.
     """
 
-    risk_per_trade_pct: float
-    max_position_pct: float
-    max_gross_exposure_pct: float
-    max_open_positions: int
-    min_avg_dollar_volume: float
-    max_participation_of_adv: float
-    adv_window: int
+    daily_loss_reset: str = "next_session"
+    drawdown_reset: str = "never"
 
     @classmethod
-    def from_config(cls, risk: RiskConfig, backtest: BacktestConfig) -> PortfolioRules:
-        return cls(
-            risk_per_trade_pct=risk.max_risk_per_trade_pct,
-            max_position_pct=risk.max_position_pct,
-            max_gross_exposure_pct=risk.max_gross_exposure_pct,
-            max_open_positions=risk.max_open_positions,
-            min_avg_dollar_volume=risk.min_avg_dollar_volume,
-            max_participation_of_adv=backtest.max_participation_of_adv,
-            adv_window=backtest.adv_window,
-        )
+    def from_config(cls, backtest: BacktestConfig) -> HaltPolicy:
+        return cls(backtest.daily_loss_halt_reset, backtest.drawdown_halt_reset)
+
+    def resets(self, reason: HaltReason) -> bool:
+        value = self.daily_loss_reset if reason is HaltReason.DAILY_LOSS else self.drawdown_reset
+        return value == "next_session"
 
 
 @dataclass
@@ -165,6 +177,7 @@ class BacktestResult:
     signal_stats: dict[str, Any]
     order_stats: dict[str, int]
     warnings: list[str] = field(default_factory=list)
+    risk_events: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def final_equity(self) -> float:
@@ -180,16 +193,22 @@ class _Bar:
 
 
 class _Market:
-    """Per-symbol bars keyed by session date, plus causal average volumes."""
+    """Per-symbol bars keyed by session date, plus causal average volumes and
+    daily returns (each known at that session's close)."""
 
     def __init__(self, history: PointInTimeHistory, calendar: TradingCalendar, adv_window: int):
+        self.calendar = calendar
         self.bars: dict[str, dict[date, _Bar]] = {}
         self.adv: dict[str, dict[date, float]] = {}
         self.adv_dollar: dict[str, dict[date, float]] = {}
+        self.returns: dict[str, dict[date, float]] = {}
         self.last_date: dict[str, date | None] = {}
+        first: date | None = None
+        last: date | None = None
         for symbol, frame in history.frames.items():
             if len(frame) == 0:
                 self.bars[symbol], self.adv[symbol], self.adv_dollar[symbol] = {}, {}, {}
+                self.returns[symbol] = {}
                 self.last_date[symbol] = None
                 continue
             dates = [calendar.local_date(ts.to_pydatetime()) for ts in frame.index]
@@ -206,10 +225,46 @@ class _Market:
             )
             self.adv[symbol] = dict(zip(dates, adv, strict=True))
             self.adv_dollar[symbol] = dict(zip(dates, adv_d, strict=True))
+            # Close-to-close returns of consecutive sessions only: a return across a
+            # missing bar is unknown (NaN), as in the live risk service.
+            self.returns[symbol] = {
+                dates[i]: (
+                    float(c[i] / c[i - 1] - 1.0)
+                    if i > 0 and dates[i - 1] == calendar.previous_session(dates[i])
+                    else math.nan
+                )
+                for i in range(len(dates))
+            }
             self.last_date[symbol] = dates[-1]
+            first = dates[0] if first is None else min(first, dates[0])
+            last = dates[-1] if last is None else max(last, dates[-1])
+        self.sessions: list[date] = calendar.sessions(first, last) if first and last else []
+        self._index = {d: i for i, d in enumerate(self.sessions)}
 
     def bar(self, symbol: str, d: date) -> _Bar | None:
         return self.bars.get(symbol, {}).get(d)
+
+    def last_bar(self, symbol: str, d: date) -> tuple[date, _Bar] | None:
+        """The latest bar on or before ``d``."""
+        bars = self.bars.get(symbol, {})
+        i = self._index.get(d)
+        if i is None:
+            return None
+        for j in range(i, max(-1, i - 10), -1):
+            bar = bars.get(self.sessions[j])
+            if bar is not None:
+                return self.sessions[j], bar
+        return None
+
+    def return_dates(self, d: date, n: int) -> tuple[date, ...]:
+        i = self._index.get(d)
+        if i is None:
+            return ()
+        return tuple(self.sessions[max(0, i - n + 1) : i + 1])
+
+    def return_series(self, symbol: str, dates: Sequence[date]) -> np.ndarray:
+        rets = self.returns.get(symbol, {})
+        return np.array([rets.get(x, np.nan) for x in dates], dtype=float)
 
 
 def _finite_positive(x: float | None) -> bool:
@@ -223,17 +278,19 @@ class Backtester:
         history: PointInTimeHistory,
         calendar: TradingCalendar,
         costs: CostModel,
-        rules: PortfolioRules,
+        risk: RiskEngine,
         initial_capital: float,
+        halts: HaltPolicy | None = None,
     ):
         if not initial_capital > 0:
             raise ValueError("initial capital must be positive")
         self.history = history
         self.calendar = calendar
         self.costs = costs
-        self.rules = rules
+        self.risk = risk
+        self.halts = halts or HaltPolicy()
         self.initial_capital = float(initial_capital)
-        self.market = _Market(history, calendar, rules.adv_window)
+        self.market = _Market(history, calendar, risk.config.liquidity_lookback_days)
 
     def decision_time(self, d: date) -> datetime:
         return self.calendar.session(d).close
@@ -292,6 +349,7 @@ class Backtester:
             signal_stats=stats,
             order_stats=dict(sorted(sim.stats.items())),
             warnings=sim.warnings(),
+            risk_events=sim.risk_events,
         )
 
 
@@ -299,8 +357,13 @@ class _Simulation:
     def __init__(self, bt: Backtester, symbols: list[str]):
         self.bt = bt
         self.costs = bt.costs
-        self.rules = bt.rules
+        self.risk = bt.risk
+        self.halts = bt.halts
         self.market = bt.market
+        self.peak = bt.initial_capital
+        self.halt: HaltReason | None = None
+        self.halted_on: date | None = None
+        self.risk_events: list[dict[str, Any]] = []
         self.symbols = symbols
         self.cash = bt.initial_capital
         self.positions: dict[str, Position] = {}
@@ -441,81 +504,191 @@ class _Simulation:
             EquityPoint(d, self.cash + exposure, self.cash, exposure, len(self.positions))
         )
 
+    # -- decisions: every order goes through the risk engine ------------------------------
+
+    def _update_halt(self, d: date, equity: float, sod: float) -> None:
+        if self.halt is not None and self.halted_on is not None and self.halted_on < d:
+            if self.halts.resets(self.halt):
+                if self.halt is HaltReason.DRAWDOWN:
+                    self.peak = sod  # re-based to the equity at the reset (the previous close)
+                self.risk_events.append(
+                    {"session": d.isoformat(), "event": "reset", "reason": self.halt.value}
+                )
+                self.halt, self.halted_on = None, None
+        self.peak = max(self.peak, equity)
+
+    def _portfolio(
+        self, d: date, equity: float, sod: float, pending: list[PendingOrder], orders: int
+    ) -> PortfolioState:
+        holdings = {
+            s: Holding(s, p.qty, p.entry_price, p.last_close) for s, p in self.positions.items()
+        }
+        return PortfolioState(
+            as_of=self.bt.decision_time(d),
+            equity=equity,
+            cash=self.cash,
+            buying_power=self.cash,
+            start_of_day_equity=sod,
+            peak_equity=self.peak,
+            holdings=holdings,
+            pending=tuple(pending),
+            orders_today=orders,
+        )
+
+    def _market_state(self, d: date, symbols: set[str]) -> MarketState:
+        nxt = self.bt.calendar.next_session(d)
+        session = self.bt.calendar.session(nxt)
+        # Market-on-open orders: they reach the market at the next session's open.
+        dates = self.market.return_dates(d, self.risk.config.correlation_lookback_days)
+        decided = self.bt.decision_time(d)
+        out = {}
+        for symbol in symbols:
+            latest = self.market.last_bar(symbol, d)
+            snap = None
+            if latest is not None:
+                bar_date, bar = latest
+                stale = bar_date != d
+                snap = PriceSnapshot(
+                    bar.close,
+                    self.bt.decision_time(bar_date) if not stale else decided,
+                    "daily_bar",
+                    stale,
+                    f"no bar on {d} (latest {bar_date})" if stale else "fresh",
+                )
+            out[symbol] = SymbolMarket(
+                price=snap,
+                avg_daily_volume=self.market.adv.get(symbol, {}).get(d),
+                avg_dollar_volume=self.market.adv_dollar.get(symbol, {}).get(d),
+                returns=self.market.return_series(symbol, dates),
+            )
+        return MarketState(
+            submit_at=session.open,
+            session_open=session.open,
+            session_close=session.close,
+            window_start=session.open,
+            window_end=session.close,
+            symbols=out,
+            return_dates=dates,
+        )
+
+    def _count(self, prefix: str, decision: RiskDecision) -> None:
+        if not decision.approved:
+            self.stats[f"{prefix}rejected_{decision.binding_limit}"] += 1
+        elif decision.binding_limit not in ("risk_per_trade", "requested", "close_position"):
+            self.stats[f"{prefix}reduced_by_{decision.binding_limit}"] += 1
+
     def decide(self, d: date, decision: Decision) -> None:
-        rules = self.rules
         equity = self.equity[-1].equity
-        exits: list[_Order] = []
-        candidates = []
+        sod = self.equity[-2].equity if len(self.equity) > 1 else self.bt.initial_capital
+        self._update_halt(d, equity, sod)
+        probe = self._portfolio(d, equity, sod, [], 0)
+        reason = self.risk.loss_limits(probe)
+        if reason is not None and self.halt is None:
+            self.halt, self.halted_on = reason, d
+            self.stats[f"halt_{reason.value}"] += 1
+            self.risk_events.append(
+                {
+                    "session": d.isoformat(),
+                    "event": "halt",
+                    "reason": reason.value,
+                    "equity": equity,
+                    "reference": sod if reason is HaltReason.DAILY_LOSS else self.peak,
+                }
+            )
+        if self.halt is not None:
+            self.stats["decisions_while_halted"] += 1
+        controls = ControlState(
+            halted=self.halt is not None, halt_reason=self.halt and self.halt.value
+        )
+
+        sells, buys = [], []
         for symbol in self.symbols:
             sig = decision.signals.get(symbol)
             if sig is None or sig.action is SignalAction.HOLD:
                 continue
-            held = symbol in self.positions
             if sig.action is SignalAction.SELL:
-                if held:
-                    exits.append(_Order(symbol, False, decision.as_of))
+                if symbol in self.positions:
+                    sells.append(sig)
                 else:
                     self.stats["sell_ignored_no_position"] += 1
-                continue
-            if held:
-                self.stats["buy_ignored_already_holding"] += 1
-                continue
-            candidates.append(sig)
-        exiting = {o.symbol for o in exits}
-        open_count = len(self.positions) - len(exiting)
-        committed = sum(p.qty * p.last_close for s, p in self.positions.items() if s not in exiting)
-        reserved = 0.0
+            else:
+                buys.append(sig)
+        market = self._market_state(d, {s.symbol for s in sells + buys} | set(self.positions))
+        pending: list[PendingOrder] = []
+        exits: list[_Order] = []
         entries: list[_Order] = []
-        for sig in sorted(candidates, key=lambda s: (-s.confidence, s.symbol)):
-            if open_count >= rules.max_open_positions:
-                self.stats["buy_skipped_max_open_positions"] += 1
-                continue
-            adv = self.market.adv.get(sig.symbol, {}).get(d)
-            adv_dollar = self.market.adv_dollar.get(sig.symbol, {}).get(d)
-            if not (_finite_positive(adv) and _finite_positive(adv_dollar)):
-                self.stats["buy_skipped_no_volume_history"] += 1
-                continue
-            if adv_dollar < rules.min_avg_dollar_volume:
-                self.stats["buy_skipped_below_min_dollar_volume"] += 1
-                continue
-            entry, stop = float(sig.entry), float(sig.stop)
-            caps = {
-                "risk": risk_based_quantity(
-                    equity, entry, stop, rules.risk_per_trade_pct, rules.max_position_pct
+        for sig in sells:
+            proposal = OrderProposal(
+                symbol=sig.symbol,
+                side=OrderSide.SELL,
+                intent=OrderIntent.CLOSE,
+                reference_price=(
+                    float(sig.entry) if sig.entry else self.positions[sig.symbol].last_close
                 ),
-                "participation": math.floor(rules.max_participation_of_adv * adv),
-                "gross_exposure": math.floor(
-                    max(0.0, rules.max_gross_exposure_pct * equity - committed) / entry
-                ),
-                # Cash not yet promised to other entries, with a cost buffer.
-                "cash": math.floor(
-                    max(0.0, self.cash - reserved)
-                    / (entry * (1 + self.costs.market_bps(1, adv) * 2e-4) + 0.01)
-                ),
-            }
-            binding = min(caps, key=lambda k: (caps[k], k))
-            qty = caps[binding]
-            if qty < 1:
-                self.stats[f"buy_skipped_{binding}_limit"] += 1
+                idempotency_key=f"{sig.strategy}:{decision.as_of.isoformat()}:{sig.symbol}:exit",
+                decided_at=decision.as_of,
+                strategy=sig.strategy,
+            )
+            result = self.risk.evaluate(
+                proposal, self._portfolio(d, equity, sod, pending, len(pending)), market, controls
+            )
+            self._count("exit_", result)
+            if result.approved:
+                exits.append(_Order(sig.symbol, False, decision.as_of))
+                pos = self.positions[sig.symbol]
+                pending.append(
+                    PendingOrder(
+                        sig.symbol,
+                        OrderSide.SELL,
+                        OrderIntent.CLOSE,
+                        result.approved_qty,
+                        pos.last_close,
+                        proposal.idempotency_key,
+                    )
+                )
+        for sig in sorted(buys, key=lambda s: (-s.confidence, s.symbol)):
+            proposal = OrderProposal(
+                symbol=sig.symbol,
+                side=OrderSide.BUY,
+                intent=OrderIntent.OPEN,
+                reference_price=float(sig.entry),
+                idempotency_key=f"{sig.strategy}:{decision.as_of.isoformat()}:{sig.symbol}:entry",
+                decided_at=decision.as_of,
+                stop=float(sig.stop),
+                target=float(sig.target),
+                strategy=sig.strategy,
+            )
+            result = self.risk.evaluate(
+                proposal, self._portfolio(d, equity, sod, pending, len(pending)), market, controls
+            )
+            self._count("risk_", result)
+            if not result.approved:
                 continue
-            if binding != "risk":
-                self.stats[f"buy_reduced_by_{binding}"] += 1
+            qty = result.approved_qty
+            adv = market.symbol(sig.symbol).avg_daily_volume
             entries.append(
                 _Order(
                     sig.symbol,
                     True,
                     decision.as_of,
                     qty=qty,
-                    stop=stop,
+                    stop=float(sig.stop),
                     target=float(sig.target),
                     confidence=sig.confidence,
                     reason=sig.reason,
                     adv=float(adv),
                 )
             )
-            open_count += 1
-            committed += qty * entry
-            reserved += qty * entry * 1.01 + self.costs.commission(qty, entry)
+            pending.append(
+                PendingOrder(
+                    sig.symbol,
+                    OrderSide.BUY,
+                    OrderIntent.OPEN,
+                    qty,
+                    float(result.market_price),
+                    proposal.idempotency_key,
+                )
+            )
         self.pending = exits + entries
 
     def liquidate(self, d: date) -> None:
@@ -527,6 +700,13 @@ class _Simulation:
 
     def warnings(self) -> list[str]:
         out = []
+        halts = [e for e in self.risk_events if e["event"] == "halt"]
+        if halts:
+            first = halts[0]
+            out.append(
+                f"risk limits halted new entries {len(halts)} time(s); first on "
+                f"{first['session']} ({first['reason']}). Exits continued"
+            )
         if self.stats.get("position_days_without_bar"):
             out.append(
                 f"{self.stats['position_days_without_bar']} position-days had no bar; "

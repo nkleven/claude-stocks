@@ -66,3 +66,16 @@ class AuthenticationError(TradingSystemError):
 
 class LookAheadError(TradingSystemError):
     """Data not yet available at the decision time reached a strategy."""
+
+
+class RiskViolationError(TradingSystemError):
+    """An order without a valid risk approval was presented for submission."""
+
+
+class DuplicateOrderError(RiskViolationError):
+    """An approval or idempotency key was presented a second time."""
+
+
+class RiskControlStateError(TradingSystemError):
+    """A risk-control change does not apply to the current state (e.g. resetting a
+    halt when trading is not halted)."""

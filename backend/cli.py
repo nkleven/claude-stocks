@@ -30,6 +30,17 @@ backtest_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(backtest_app, name="backtest")
+risk_app = typer.Typer(
+    help="Risk controls: status, kill switch, halt reset, dry-run evaluations.",
+    no_args_is_help=True,
+)
+app.add_typer(risk_app, name="risk")
+kill_switch_app = typer.Typer(
+    help="Block (on) or allow again (off) every order.", no_args_is_help=True
+)
+risk_app.add_typer(kill_switch_app, name="kill-switch")
+
+RESUME_PHRASE = "RESUME TRADING"
 
 
 def _container():
@@ -680,6 +691,176 @@ def backtest_show(
             equity=equity,
         )
     _echo_backtests([view])
+
+
+# -- risk controls ---------------------------------------------------------------------
+
+ReasonOpt = Annotated[str, typer.Option(help="Why (stored in the audit log)")]
+
+
+def _confirm_resume(action: str) -> None:
+    """Re-enabling trading needs the operator to type the phrase; there is no bypass flag."""
+    typer.secho(f"{action} allows trading again.", fg=typer.colors.YELLOW, err=True)
+    typed = typer.prompt(f"Type {RESUME_PHRASE!r} to confirm", default="", show_default=False)
+    if typed.strip() != RESUME_PHRASE:
+        typer.secho("not confirmed; nothing changed", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+
+
+def _risk_call(fn, *args, **kwargs):
+    from backend.core.errors import DuplicateOrderError, RiskControlStateError
+
+    try:
+        return fn(*args, **kwargs)
+    except (RiskControlStateError, DuplicateOrderError, ValueError) as exc:
+        typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1) from None
+
+
+@risk_app.command("status")
+def risk_status() -> None:
+    """The kill switch, any halt, the limits in force and the latest account equity."""
+    with _container() as c:
+        typer.echo(json.dumps(c.risk.status(), indent=2, default=str))
+
+
+@kill_switch_app.command("on")
+def kill_switch_on(reason: ReasonOpt) -> None:
+    """Block every order, exits included, until it is turned off."""
+    with _container() as c:
+        out = _risk_call(c.risk.activate_kill_switch, "cli", reason)
+    typer.secho(
+        "kill switch ON: no order will pass the risk engine"
+        + ("" if out["changed"] else " (it was already on)"),
+        fg=typer.colors.RED,
+        err=True,
+    )
+    typer.echo(json.dumps(out, indent=2, default=str))
+
+
+@kill_switch_app.command("off")
+def kill_switch_off(reason: ReasonOpt) -> None:
+    """Turn the kill switch off (administrators only; asks for confirmation)."""
+    with _container() as c:
+        if not c.risk.controls().kill_switch:
+            typer.secho("the kill switch is not active", fg=typer.colors.RED, err=True)
+            raise typer.Exit(1)
+        _confirm_resume("Turning the kill switch off")
+        out = _risk_call(c.risk.deactivate_kill_switch, "cli", reason)
+    typer.echo(json.dumps(out, indent=2, default=str))
+
+
+@risk_app.command("reset-halt")
+def risk_reset_halt(reason: ReasonOpt) -> None:
+    """Clear an automatic daily-loss or drawdown halt (asks for confirmation).
+
+    The limits do not change; the daily-loss reference and drawdown peak are
+    re-based to the latest account equity."""
+    with _container() as c:
+        st = c.risk.status()
+        if not st["halted"]:
+            typer.secho("trading is not halted", fg=typer.colors.RED, err=True)
+            raise typer.Exit(1)
+        typer.echo(json.dumps({k: st[k] for k in ("halt_reason", "halted_at", "halt_details")}))
+        _confirm_resume("Resetting the halt")
+        out = _risk_call(c.risk.reset_halt, "cli", reason)
+    typer.echo(json.dumps(out, indent=2, default=str))
+
+
+def _holding(value: str):
+    from backend.risk.service import HoldingInput
+
+    try:
+        symbol, qty, avg = value.split(":")
+        return HoldingInput(symbol, int(qty), float(avg))
+    except ValueError:
+        raise typer.BadParameter(f"holding must be SYMBOL:QTY:AVG_PRICE, got {value!r}") from None
+
+
+@risk_app.command("evaluate")
+def risk_evaluate(
+    symbol: str,
+    equity: Annotated[float, typer.Option(help="Account equity")],
+    cash: Annotated[float, typer.Option(help="Cash")],
+    side: Annotated[str, typer.Option(help="buy | sell")] = "buy",
+    intent: Annotated[str, typer.Option(help="open | close")] = "open",
+    stop: Annotated[float | None, typer.Option(help="Stop-loss price")] = None,
+    target: Annotated[float | None, typer.Option(help="Take-profit price")] = None,
+    qty: Annotated[int | None, typer.Option(help="Requested shares (default: sized)")] = None,
+    price: Annotated[
+        float | None, typer.Option(help="Reference price (default: last close)")
+    ] = None,
+    buying_power: Annotated[float | None, typer.Option(help="Default: cash")] = None,
+    start_of_day_equity: Annotated[float | None, typer.Option(help="Default: equity")] = None,
+    peak_equity: Annotated[
+        float | None, typer.Option(help="Default: larger of equity and start of day")
+    ] = None,
+    holding: Annotated[
+        list[str] | None, typer.Option(help="SYMBOL:QTY:AVG_PRICE (repeatable)")
+    ] = None,
+    key: Annotated[str | None, typer.Option(help="Idempotency key (default: new)")] = None,
+) -> None:
+    """Dry run: evaluate an order against a portfolio you describe, stored prices and
+    the live controls. The decision is stored with every check; nothing is placed."""
+    from backend.core.enums import OrderIntent, OrderSide
+    from backend.risk.service import PortfolioInput, ProposalInput
+
+    try:
+        proposal = ProposalInput(
+            symbol,
+            OrderSide(side),
+            OrderIntent(intent),
+            stop=stop,
+            target=target,
+            requested_qty=qty,
+            reference_price=price,
+            idempotency_key=key,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+    portfolio = PortfolioInput(
+        equity=equity,
+        cash=cash,
+        buying_power=buying_power,
+        start_of_day_equity=start_of_day_equity,
+        peak_equity=peak_equity,
+        holdings=[_holding(h) for h in holding or []],
+    )
+    with _container() as c:
+        out = _risk_call(c.risk.evaluate, proposal, portfolio, "cli")
+    verdict = (
+        f"APPROVED {out['approved_qty']} shares (binding: {out['binding_limit']})"
+        if out["approved"]
+        else f"REJECTED: {', '.join(out['failed']) or out['binding_limit']}"
+    )
+    typer.secho(f"dry run #{out['id']}: {verdict}", err=True)
+    typer.echo(json.dumps(out, indent=2, default=str))
+
+
+@risk_app.command("decisions")
+def risk_decisions(
+    symbol: str | None = None,
+    mode: Annotated[str | None, typer.Option(help="dry_run | paper | live")] = None,
+    approved: Annotated[bool | None, typer.Option("--approved/--rejected")] = None,
+    limit: int = 20,
+) -> None:
+    """Stored risk decisions, newest first (use `risk decision ID` for the checks)."""
+    with _container() as c:
+        out = _risk_call(
+            c.risk.list_decisions, mode=mode, symbol=symbol, approved=approved, limit=limit
+        )
+    typer.echo(json.dumps(out, indent=2, default=str))
+
+
+@risk_app.command("decision")
+def risk_decision(decision_id: int) -> None:
+    """One stored decision with every check and the inputs it saw."""
+    with _container() as c:
+        out = c.risk.get_decision(decision_id)
+    if out is None:
+        typer.secho("risk decision not found", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+    typer.echo(json.dumps(out, indent=2, default=str))
 
 
 @app.command("serve")

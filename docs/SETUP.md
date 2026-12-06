@@ -82,8 +82,8 @@ from paper to live on its own.
 | Role | Can |
 |---|---|
 | `viewer` | read status, market data, runs, news |
-| `trader` | viewer + start ingestion and signal-generation jobs (later: backtests, paper trading control) |
-| `admin` | trader + users, audit log, unlock accounts (later: kill-switch reset, live authorization, model promotion) |
+| `trader` | viewer + start ingestion, signal-generation and backtest jobs, dry-run risk evaluations, turn the kill switch **on** (later: paper trading control) |
+| `admin` | trader + users, audit log, unlock accounts, turn the kill switch **off**, reset a trading halt (later: live authorization, model promotion) |
 
 Create the first admin with the CLI; further users through `POST /api/v1/users`.
 Passwords need 12+ characters from at least three character classes and are stored as
@@ -117,6 +117,11 @@ Interactive documentation: `/docs` (OpenAPI). Authenticate with
 | `GET /api/v1/indicators/{symbol}` | viewer | latest standard indicator values from bars available at `as_of` |
 | `POST /api/v1/backtests`, `/backtests/walk-forward`, `/backtests/compare` | trader | queue a backtest, walk-forward evaluation or comparison (202 + job id; `run_id` is the backtest id) |
 | `GET /api/v1/backtests`, `/backtests/{id}`, `/backtests/{id}/trades`, `/backtests/{id}/equity` | viewer | stored results; every response includes the data range, provenance, costs and assumptions |
+| `GET /api/v1/risk/status` | viewer | kill switch, halt, limits in force, latest account equity |
+| `POST /api/v1/risk/kill-switch/activate` | trader | block every order (`{"reason": ...}`) |
+| `POST /api/v1/risk/kill-switch/deactivate`, `/risk/halt/reset` | admin | allow trading again (`{"reason": ..., "confirm": true}`) |
+| `POST /api/v1/risk/evaluate` | trader | dry-run risk decision with every check, stored; places nothing |
+| `GET /api/v1/risk/decisions`, `/risk/decisions/{id}` | viewer | stored risk decisions |
 | `GET/POST /api/v1/users`, `POST /users/{u}/unlock` | admin | user management |
 | `GET /api/v1/audit` | admin | audit log |
 
@@ -179,6 +184,27 @@ Every result shows the data range, the providers and a fingerprint of the bars
 used, the cost model and the assumptions. A result computed on synthetic data
 says so first. Walk-forward verdicts are `rejected` or `not_rejected`;
 `not_rejected` is not a recommendation to trade.
+
+## Risk controls
+
+Every order is decided by the risk engine; limits live only in the `risk:`
+section of `config/trading.yaml` and change only by editing it and restarting.
+Details: [RISK_ENGINE.md](RISK_ENGINE.md).
+
+```bash
+trading risk status                                  # kill switch, halt, limits, latest equity
+trading risk kill-switch on --reason "broker outage" # blocks every order, exits included
+trading risk kill-switch off --reason "reconciled"   # asks you to type RESUME TRADING
+trading risk reset-halt --reason "reviewed the loss" # clears a daily-loss/drawdown halt
+trading risk evaluate AAPL --equity 100000 --cash 100000 --stop 180   # dry run, stored
+trading risk decisions --rejected
+trading risk decision 12
+```
+
+A dry run uses the portfolio you describe, the real kill switch and halt, and
+the latest stored daily bars; it never places an order and never sets or clears
+a halt. Halts trip automatically from account snapshots, which the Phase 6
+broker integration records; until then use the kill switch to stop trading.
 
 ## Tests
 

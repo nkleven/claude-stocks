@@ -238,3 +238,77 @@ def test_cli_backtests(env, tmp_path):
     r = runner.invoke(app, ["backtest", "run", "breakout", *common[:4], "--symbols", "ZZZZ"])
     assert r.exit_code == 1 and "no stored bars" in r.stderr
     assert len(json.loads(runner.invoke(app, ["backtest", "list"]).stdout)) == 5
+
+
+def test_cli_risk_controls(env, tmp_path):
+    """Kill switch and halt reset need the typed confirmation; dry runs are stored."""
+    from datetime import datetime, timedelta
+
+    from backend.core.calendar import TradingCalendar
+    from backend.core.clock import FixedClock
+    from backend.core.config import DEFAULT_TRADING_CONFIG, load_trading_config
+    from backend.database.session import Database
+    from backend.risk.service import RiskService
+
+    assert runner.invoke(app, ["init-db"]).exit_code == 0
+    r = runner.invoke(app, ["risk", "status"])
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["kill_switch"] is False
+
+    r = runner.invoke(app, ["risk", "kill-switch", "on", "--reason", "drill"])
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["kill_switch"] is True and "kill switch ON" in r.stderr
+
+    off = ["risk", "kill-switch", "off", "--reason", "drill over"]
+    r = runner.invoke(app, off, input="yes\n")
+    assert r.exit_code == 1 and "not confirmed" in r.stderr
+    assert json.loads(runner.invoke(app, ["risk", "status"]).stdout)["kill_switch"] is True
+    r = runner.invoke(app, off, input="RESUME TRADING\n")
+    assert r.exit_code == 0, r.output
+    assert json.loads(runner.invoke(app, ["risk", "status"]).stdout)["kill_switch"] is False
+    r = runner.invoke(app, off, input="RESUME TRADING\n")
+    assert r.exit_code == 1 and "not active" in r.stderr
+
+    reset = ["risk", "reset-halt", "--reason", "reviewed"]
+    r = runner.invoke(app, reset, input="RESUME TRADING\n")
+    assert r.exit_code == 1 and "not halted" in r.stderr
+
+    calendar = TradingCalendar()
+    db = Database(f"sqlite:///{tmp_path / 'cli.db'}")
+    close = calendar.session(datetime(2024, 7, 9).date()).close
+    risk = RiskService(
+        db,
+        load_trading_config(DEFAULT_TRADING_CONFIG),
+        FixedClock(close + timedelta(days=1)),
+        calendar,
+    )
+    risk.record_account_snapshot(equity=100_000, cash=0, buying_power=0, source="test", ts=close)
+    halted = risk.record_account_snapshot(
+        equity=90_000, cash=0, buying_power=0, source="test", ts=close + timedelta(hours=20)
+    )
+    db.engine.dispose()
+    assert halted.halt_triggered == "drawdown"
+    r = runner.invoke(app, reset, input="no\n")
+    assert r.exit_code == 1
+    r = runner.invoke(app, reset, input="RESUME TRADING\n")
+    assert r.exit_code == 0, r.output
+    assert json.loads(runner.invoke(app, ["risk", "status"]).stdout)["halted"] is False
+
+    evaluate = ["risk", "evaluate", "MSFT", "--equity", "100000", "--cash", "100000"]
+    r = runner.invoke(app, [*evaluate, "--stop", "95", "--price", "100", "--key", "cli-1"])
+    assert r.exit_code == 0, r.output
+    out = json.loads(r.stdout)
+    assert out["approved"] is False and "data_freshness" in out["failed"]  # no MSFT bars
+    assert f"dry run #{out['id']}: REJECTED" in r.stderr
+    r = runner.invoke(app, [*evaluate, "--stop", "95", "--price", "100", "--key", "cli-1"])
+    assert r.exit_code == 1 and "already evaluated" in r.stderr
+    r = runner.invoke(app, [*evaluate, "--holding", "AAPL-10-5"])
+    assert r.exit_code == 2 and "SYMBOL:QTY:AVG_PRICE" in r.output
+    r = runner.invoke(app, [*evaluate, "--side", "hold"])
+    assert r.exit_code == 2
+
+    listed = json.loads(runner.invoke(app, ["risk", "decisions", "--rejected"]).stdout)
+    assert [d["id"] for d in listed] == [out["id"]]
+    shown = json.loads(runner.invoke(app, ["risk", "decision", str(out["id"])]).stdout)
+    assert shown["checks"] and shown["actor"] == "cli"
+    assert runner.invoke(app, ["risk", "decision", "999"]).exit_code == 1

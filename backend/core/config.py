@@ -293,6 +293,14 @@ class RiskConfig(_Strict):
     max_open_positions: int = Field(default=10, ge=1, le=100)
     max_orders_per_day: int = Field(default=20, ge=1, le=500)
     min_avg_dollar_volume: float = Field(default=20_000_000, ge=0)
+    # Largest order as a fraction of the average daily share volume.
+    max_participation_of_adv: float = Field(default=0.01, gt=0, le=0.25)
+    # Sessions used for average daily volume and dollar volume.
+    liquidity_lookback_days: int = Field(default=20, ge=5, le=252)
+    # Buying power set aside per share for spread, slippage and fees.
+    buying_power_buffer_pct: float = Field(default=0.005, ge=0, le=0.10)
+    # How long an approval may wait before submission (Phase 6 gateway).
+    approval_ttl_seconds: int = Field(default=60, ge=5, le=900)
     require_stop_loss: bool = True
     allow_short: bool = False
 
@@ -380,16 +388,16 @@ class WalkForwardConfig(_Strict):
 
 
 class BacktestConfig(_Strict):
-    """Backtest settings. Position limits come from ``risk``; nothing here can
-    loosen them."""
+    """Backtest settings. Every order limit comes from ``risk`` through the risk
+    engine; nothing here can loosen them."""
 
     initial_capital: float = Field(default=100_000.0, gt=0, le=1e10)
     costs: CostConfig = Field(default_factory=CostConfig)
-    adv_window: int = Field(default=20, ge=5, le=252)
-    # Largest order as a fraction of the average daily volume (shares) known at
-    # the decision time.
-    max_participation_of_adv: float = Field(default=0.01, gt=0, le=0.25)
     risk_free_rate: float = Field(default=0.0, ge=0, le=0.2)
+    # A backtest has no administrator. These say when a risk halt is assumed to
+    # be reset: at the next session (re-based to the equity then) or never.
+    daily_loss_halt_reset: Literal["next_session", "never"] = "next_session"
+    drawdown_halt_reset: Literal["never", "next_session"] = "never"
     # Processes used to generate signals across dates (1 = in-process).
     signal_workers: int = Field(default=1, ge=1, le=32)
     walk_forward: WalkForwardConfig = Field(default_factory=WalkForwardConfig)

@@ -145,3 +145,13 @@ class RunStatus(StrEnum):
     SUCCEEDED = "succeeded"
     PARTIAL = "partial"
     FAILED = "failed"
+
+
+class OrderSide(StrEnum):
+    BUY = "buy"
+    SELL = "sell"
+
+
+class OrderIntent(StrEnum):
+    OPEN = "open"  # opens a new position: adds risk
+    CLOSE = "close"  # reduce-only: closes (part of) an existing position

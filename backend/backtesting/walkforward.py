@@ -142,6 +142,7 @@ class WalkForwardResult:
     uncovered_sessions: int
     signal_stats: dict[str, Any] = field(default_factory=dict)
     order_stats: dict[str, int] = field(default_factory=dict)
+    risk_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 def judge(
@@ -210,6 +211,7 @@ def run_walk_forward(
     signal_counts: Counter[str] = Counter()
     order_counts: Counter[str] = Counter()
     errors = 0
+    risk_events: list[dict[str, Any]] = []
     base = capital
     for w in windows:
         candidates = []
@@ -253,6 +255,7 @@ def run_walk_forward(
             )
         base = oos_points[-1].equity
         oos_trades.extend((w.index, t) for t in test.trades)
+        risk_events.extend({**e, "window": w.index} for e in test.risk_events)
         signal_counts.update(test.signal_stats["by_action"])
         errors += test.signal_stats["errors"]
         order_counts.update(test.order_stats)
@@ -301,4 +304,5 @@ def run_walk_forward(
         uncovered_sessions=uncovered,
         signal_stats={"by_action": dict(signal_counts), "errors": errors},
         order_stats=dict(sorted(order_counts.items())),
+        risk_events=risk_events,
     )

@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.core.config import normalize_symbol
-from backend.core.enums import Adjustment, Role, Timeframe
+from backend.core.enums import Adjustment, OrderIntent, OrderSide, Role, Timeframe
 
 
 class TokenResponse(BaseModel):
@@ -622,3 +622,161 @@ class BacktestEquityOut(_BacktestProvenance):
                 for p in (r.equity_curve or [])
             ],
         )
+
+
+# -- risk controls (Phase 4) -------------------------------------------------------------
+
+
+class KillSwitchOnRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class ConfirmedReasonRequest(BaseModel):
+    """Turning the kill switch off and resetting a halt re-enable trading: both need a
+    reason and an explicit confirmation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=3, max_length=500)
+    confirm: Literal[True] = Field(
+        description="must be true: acknowledges that this allows trading again"
+    )
+
+
+class HoldingIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str = Field(max_length=16)
+    qty: int = Field(description="shares; negative for a short position")
+    avg_price: float = Field(gt=0)
+    market_price: float | None = Field(default=None, gt=0)
+
+
+class PendingIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str = Field(max_length=16)
+    side: OrderSide
+    intent: OrderIntent
+    qty: int = Field(gt=0)
+    price: float = Field(gt=0)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+
+class PortfolioIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    equity: float
+    cash: float
+    buying_power: float | None = Field(default=None, ge=0)
+    start_of_day_equity: float | None = None
+    peak_equity: float | None = None
+    holdings: list[HoldingIn] = Field(default_factory=list, max_length=200)
+    pending: list[PendingIn] = Field(default_factory=list, max_length=200)
+    orders_today: int = Field(default=0, ge=0)
+    used_keys: list[str] = Field(default_factory=list, max_length=1000)
+
+
+class ProposalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str = Field(max_length=16)
+    side: OrderSide
+    intent: OrderIntent
+    stop: float | None = Field(default=None, gt=0)
+    target: float | None = Field(default=None, gt=0)
+    requested_qty: int | None = Field(default=None, gt=0)
+    reference_price: float | None = Field(default=None, gt=0)
+    strategy: str | None = Field(default=None, max_length=64)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class RiskEvaluateRequest(BaseModel):
+    """A dry run: the order is evaluated and stored, never placed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    proposal: ProposalIn
+    portfolio: PortfolioIn
+
+
+class RiskCheckOut(BaseModel):
+    name: str
+    passed: bool
+    message: str
+    observed: dict[str, Any]
+    limit: dict[str, Any]
+    max_qty: int | None
+
+
+class RiskDecisionSummaryOut(BaseModel):
+    id: int
+    mode: str
+    idempotency_key: str
+    symbol: str
+    side: OrderSide
+    intent: OrderIntent
+    strategy: str | None
+    signal_id: int | None
+    reference_price: float
+    stop: float | None
+    target: float | None
+    requested_qty: int | None
+    market_price: float | None
+    approved: bool
+    approved_qty: int
+    binding_limit: str | None
+    failed: list[str]
+    halt: str | None
+    config_sha256: str
+    decided_at: datetime
+    evaluated_at: datetime
+    actor: str
+
+
+class RiskDecisionOut(RiskDecisionSummaryOut):
+    checks: list[RiskCheckOut]
+    portfolio: dict[str, Any]
+    market: dict[str, Any]
+    controls: dict[str, Any]
+
+
+class RiskAccountOut(BaseModel):
+    ts: datetime
+    session_date: date
+    source: str
+    equity: float
+    cash: float
+    buying_power: float
+    gross_exposure: float
+    positions: int
+    daily_reference_equity: float | None
+    peak_equity: float | None
+    daily_loss_pct: float | None
+    drawdown_pct: float | None
+
+
+class RiskStatusOut(BaseModel):
+    kill_switch: bool
+    kill_switch_reason: str | None
+    kill_switch_by: str | None
+    kill_switch_at: datetime | None
+    halted: bool
+    halt_reason: str | None
+    halted_at: datetime | None
+    halt_details: dict[str, Any]
+    peak_equity: float | None
+    daily_reference_session: date | None
+    daily_reference_equity: float | None
+    last_reset_at: datetime | None
+    last_reset_by: str | None
+    last_reset_reason: str | None
+    trading_allowed: bool
+    exits_allowed: bool
+    account_mode: str
+    account: RiskAccountOut | None
+    limits: dict[str, Any]
+    config_sha256: str
+    changed: bool | None = None
