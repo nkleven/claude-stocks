@@ -6,9 +6,13 @@ convention:
 * the risk engine depends on nothing that proposes orders and on no I/O layer;
 * strategy code cannot reach a broker, the order gateway or the risk controls,
   directly or through any chain of imports;
-* only the order gateway imports broker code or calls ``submit_order``;
-* only the approval module can build an ``ApprovedOrder``, and the gateway
-  refuses anything that is not a valid, unexpired, unused approval;
+* only the execution package imports broker code; only the order gateway calls
+  ``submit_order`` and only the execution package cancels orders;
+* only the approval module can build an ``ApprovedOrder``, only the risk
+  service asks it for one, and the gateway refuses anything that is not a
+  valid, unexpired, unused approval;
+* no code changes the trading mode or the live-trading settings: paper never
+  turns into live on its own;
 * the backtester sizes orders through the risk engine, not by itself;
 * model and text-analysis code (backend.ai) reaches no risk module at all, so a
   model output cannot change a limit, a halt or the kill switch, and the data
@@ -139,7 +143,7 @@ def test_no_risk_module_imports_order_sources_or_brokers():
             assert not bad, f"{module} imports {bad}"
 
 
-def test_only_the_gateway_imports_broker_code():
+def test_only_the_execution_package_imports_broker_code():
     for module, deps in GRAPH.items():
         if in_package(module, "backend.brokerages", "backend.execution"):
             continue
@@ -220,6 +224,87 @@ def test_only_the_approval_module_builds_or_seals_approvals():
         tree = ast.parse(path.read_text())
         names = {getattr(n.func, "id", None) for n in ast.walk(tree) if isinstance(n, ast.Call)}
         assert "_seal" not in names, f"{path} calls the sealing function"
+
+
+def test_only_the_risk_service_asks_for_approvals():
+    """An approval is minted only after the risk engine decided and the decision
+    was recorded (RiskService.decide)."""
+    importers = set()
+    for module, tree in TREES.items():
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.ImportFrom)
+                and node.module == "backend.risk.approval"
+                and "approve" in {a.name for a in node.names}
+            ):
+                importers.add(module)
+    assert importers == {"backend.risk.service"}
+    named = {
+        m
+        for m, tree in TREES.items()
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "approve"
+    }
+    assert named == {"backend.risk.service"}
+
+
+def test_orders_are_cancelled_only_by_the_execution_package():
+    callers = {m for m in MODULES if "cancel_order" in set(calls(m))}
+    assert callers and all(in_package(m, "backend.execution") for m in callers), callers
+
+
+MODE_ATTRS = {"trading_mode", "live_trading_enabled", "live_trading_confirmation"}
+MODE_ENV = {"TRADING_MODE", "LIVE_TRADING_ENABLED", "LIVE_TRADING_CONFIRMATION", "BROKER"}
+
+
+def mode_changes(tree: ast.AST) -> list[str]:
+    found = []
+    for node in ast.walk(tree):
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            targets = [node.target]
+        for t in targets:
+            if isinstance(t, ast.Attribute) and t.attr in MODE_ATTRS:
+                found.append(f"assigns .{t.attr} (line {node.lineno})")
+            if (
+                isinstance(t, ast.Subscript)
+                and isinstance(t.slice, ast.Constant)
+                and t.slice.value in MODE_ENV
+            ):
+                found.append(f"sets {t.slice.value} (line {node.lineno})")
+        if isinstance(node, ast.Call):
+            name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+            consts = {a.value for a in node.args if isinstance(a, ast.Constant)}
+            if name in ("setattr", "putenv", "setdefault") and consts & (MODE_ATTRS | MODE_ENV):
+                found.append(f"{name} {consts & (MODE_ATTRS | MODE_ENV)} (line {node.lineno})")
+            if name == "model_copy":
+                for kw in node.keywords:
+                    keys = {
+                        k.value
+                        for k in getattr(kw.value, "keys", [])
+                        if isinstance(k, ast.Constant)
+                    }
+                    if keys & MODE_ATTRS:
+                        found.append(f"model_copy {keys & MODE_ATTRS} (line {node.lineno})")
+    return found
+
+
+def test_nothing_changes_the_trading_mode():
+    """Paper never becomes live automatically: no backend code assigns the mode,
+    the live switches, or sets their (or BROKER's) environment variables. The
+    operator changes them and restarts the process."""
+    for module, tree in TREES.items():
+        assert not mode_changes(tree), f"{module}: {mode_changes(tree)}"
+    # the detector itself works
+    probe = ast.parse(
+        "settings.trading_mode = 'live'\n"
+        "os.environ['TRADING_MODE'] = 'live'\n"
+        "setattr(s, 'live_trading_enabled', True)\n"
+        "s.model_copy(update={'trading_mode': 'live'})\n"
+    )
+    assert len(mode_changes(probe)) == 4
 
 
 def test_the_backtester_sizes_orders_through_the_risk_engine():

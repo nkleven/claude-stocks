@@ -666,3 +666,59 @@ smoke test (before the fit lock was added); CI rebuilds the image on push.
 - **Deviations from the plan:** scikit-learn histogram gradient boosting instead
   of XGBoost; no PyTorch sequence model (optional in the plan); model artifacts
   live in PostgreSQL rather than a `models/` directory.
+
+## Phase 6 report
+
+**Delivered** (details: [EXECUTION.md](EXECUTION.md))
+
+- `Broker` protocol; `AlpacaBroker` (paper/live URLs, retries on reads only,
+  circuit breaker, lookup-before-resend on submissions, duplicate-id handling,
+  stops rounded toward the entry); `SimulatedBroker` (brackets, OCO legs, cash
+  account, faults for crash tests, a lock-protected state file shareable by the
+  API and the worker).
+- Write-ahead order journal, trades ledger, reconciliations, worker runs, daily
+  reports and live authorizations (migration 0006).
+- Trading service: reconcile → signals → risk engine → bracket orders →
+  reconcile, with broker-clock, account-status, no-margin, PDT and
+  discrepancy guards; exits cancel and confirm legs before selling.
+- Reconciliation: order/leg states, trade opening and closing (no invented
+  P&L), discrepancies, broker account snapshots feeding the automatic halts.
+- Worker with a Redis leader lock: cycles per slot, reconciliations,
+  ingestion and the daily report, each recorded and not repeated.
+- Live gate: settings gate + separate live keys + admin authorization bound to
+  the trading-config hash, granted only with paper minimums; nothing changes
+  the mode automatically (architecture test).
+- API (`/api/v1/trading`), CLI (`trading worker|trade|live`), Docker worker
+  service (profile `trading`), docs.
+
+**Acceptance criteria**
+
+- Paper-trading integration tests against mocked Alpaca: **met** (adapter tests
+  with mocked HTTP; end-to-end cycle tests against the simulated broker).
+  Against the real Alpaca paper API: **not run** — this environment's network
+  policy blocks Alpaca; needs your paper keys.
+- Crash/restart: **met** — tests crash the process before the broker call,
+  after the broker accepted the order, and with a lost reply; a second process
+  and a rerun of the slot send nothing twice.
+
+**Found and fixed during the phase**
+
+- An unexpected exception during one submission aborted the whole cycle; it now
+  marks that order unknown (settled by reconciliation) and the cycle continues.
+- A leader whose lock expired unnoticed could never become leader again.
+- A weekend reconciliation counted the previous Friday as a paper trading day
+  for the live gate; only snapshots taken during a session's regular hours count.
+- The API and the worker sharing one simulated-broker file would have
+  overwritten each other's orders.
+- Reconciliation discrepancies did not stop new entries; now a pre-trade
+  discrepancy blocks new entries in that symbol (all symbols for an
+  account-level one).
+
+**Not verified / remaining**
+
+- The Alpaca adapter against the real paper API (needs keys and network).
+- Docker: the image builds the worker entrypoint, but no container run of the
+  worker against a mock broker was done in this phase.
+- Limit entries, shorting, fractional shares, order replace: not implemented.
+- Notifications for discrepancies, halts and fills: Phase 7 (log lines today).
+- No paper trading has been run on market data; there is no track record.

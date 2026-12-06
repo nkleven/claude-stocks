@@ -52,3 +52,19 @@ def test_expired_lock_not_released_by_old_owner(cache):
             pass
     # leaving the outer block must not delete the (already released) newer lock
     assert cache.get("lock:short") is None
+
+
+def test_leader_lock_is_exclusive_renewable_and_lost_on_expiry(cache):
+    from backend.core.leader import LeaderLock
+
+    a = LeaderLock(cache, "leader-test", ttl_seconds=3)
+    b = LeaderLock(cache, "leader-test", ttl_seconds=3)
+    assert a.acquire() and a.held
+    assert not b.acquire() and not b.held
+    assert a.renew()
+    # Someone deletes or steals the key: renewal fails and leadership is dropped.
+    cache.delete("lock:leader-test")
+    assert b.acquire()
+    assert not a.renew() and not a.held
+    b.release()
+    assert not b.held and cache.get("lock:leader-test") is None

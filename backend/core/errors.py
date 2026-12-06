@@ -89,3 +89,36 @@ class ModelRegistryError(TradingSystemError):
 class ModelArtifactError(TradingSystemError):
     """A stored model artifact failed its signature or integrity check, or was
     written by an incompatible library version. It is never deserialized."""
+
+
+class BrokerError(TradingSystemError):
+    """A broker call failed."""
+
+    def __init__(self, broker: str, message: str, *, status_code: int | None = None):
+        self.broker = broker
+        self.status_code = status_code
+        super().__init__(f"[{broker}] {message}")
+
+
+class BrokerAuthError(BrokerError):
+    """Credentials rejected. Not retried."""
+
+
+class BrokerRejectedError(BrokerError):
+    """The broker refused the request (e.g. an order it will not accept). Nothing
+    was placed; retrying the same request will not help."""
+
+
+class BrokerUnavailableError(BrokerError):
+    """Network failure, 5xx after retries, rate limit or circuit breaker open."""
+
+
+class OrderStateUnknownError(BrokerUnavailableError):
+    """An order was sent but whether the broker received it is not known (the
+    connection failed after sending and the lookup by client order id failed too).
+    Reconciliation settles it; the order must not be sent under a new id."""
+
+
+class LiveTradingGateError(TradingSystemError):
+    """A live-trading authorization cannot be granted (e.g. the paper track record
+    is too short) or live orders were attempted without one."""

@@ -51,6 +51,7 @@ from backend.database.repositories.risk import (
 )
 from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database
+from backend.risk.approval import ApprovedOrder, approve
 from backend.risk.engine import RiskEngine
 from backend.risk.models import (
     ControlState,
@@ -433,14 +434,9 @@ class RiskService:
         with self.db.session() as s:
             row = RiskStateRepository(s).lock(now)
             snaps = AccountSnapshotRepository(s)
-            if row.daily_reference_session == session and row.daily_reference_equity:
-                reference: float | None = row.daily_reference_equity
-            else:
-                open_ = self.calendar.session(session).open
-                earlier = snaps.last_before(self.account_mode, open_) or snaps.first_in_session(
-                    self.account_mode, session
-                )
-                reference = earlier.equity if earlier is not None else equity
+            reference = self._daily_reference(snaps, row, session)
+            if reference is None:
+                reference = equity
             peak = row.peak_equity
             if equity > 0:
                 peak = max(peak or equity, equity)
@@ -521,6 +517,30 @@ class RiskService:
             )
         return result
 
+    def _daily_reference(
+        self, snaps: AccountSnapshotRepository, row: RiskState | None, session: date
+    ) -> float | None:
+        if (
+            row is not None
+            and row.daily_reference_session == session
+            and row.daily_reference_equity
+        ):
+            return row.daily_reference_equity
+        open_ = self.calendar.session(session).open
+        earlier = snaps.last_before(self.account_mode, open_) or snaps.first_in_session(
+            self.account_mode, session
+        )
+        return earlier.equity if earlier is not None else None
+
+    def loss_references(self, ts: datetime | None = None) -> tuple[float | None, float | None]:
+        """(daily-loss reference, drawdown peak) for the session ``ts`` belongs to,
+        exactly as ``record_account_snapshot`` measures them. None when unknown."""
+        session = self.session_of(ts or self.clock.now())
+        with self.db.session() as s:
+            row = RiskStateRepository(s).get()
+            reference = self._daily_reference(AccountSnapshotRepository(s), row, session)
+            return reference, row.peak_equity if row is not None else None
+
     # -- market inputs from stored bars ------------------------------------------------
 
     def _window(self, d: date) -> tuple[datetime, datetime]:
@@ -536,13 +556,18 @@ class RiskService:
         return start, end
 
     def market_state(
-        self, symbols: Iterable[str], submit_at: datetime
+        self,
+        symbols: Iterable[str],
+        submit_at: datetime,
+        prices: Mapping[str, PriceSnapshot] | None = None,
     ) -> tuple[MarketState, dict[str, Any]]:
         """Market inputs from stored daily bars available at ``submit_at``.
 
-        Price: the latest stored daily close, judged fresh or stale by the data
-        quality rules (``max_daily_bar_age_sessions``). Liquidity: average share and
-        dollar volume over ``risk.liquidity_lookback_days`` bars (unknown if fewer).
+        Price: a snapshot in ``prices`` (a live quote, already judged fresh or
+        stale by the caller) or else the latest stored daily close, judged fresh or
+        stale by the data quality rules (``max_daily_bar_age_sessions``).
+        Liquidity: average share and dollar volume over
+        ``risk.liquidity_lookback_days`` bars (unknown if fewer).
         Correlation: daily close-to-close returns over the last
         ``risk.correlation_lookback_days`` completed sessions (NaN where missing).
         """
@@ -586,16 +611,23 @@ class RiskService:
                     summary[symbol] = {"price": None, "reason": "no stored daily bars"}
                     continue
                 latest_ts = frame.index[-1].to_pydatetime()
-                fresh = bar_series_freshness(
-                    latest_ts, Timeframe.DAY_1, submit_at, self.calendar, self.config.data.quality
-                )
-                price = PriceSnapshot(
-                    float(frame["close"].iloc[-1]),
-                    self.calendar.bar_available_at(latest_ts, Timeframe.DAY_1),
-                    "daily_bar",
-                    fresh.is_stale,
-                    fresh.reason,
-                )
+                if prices is not None and symbol in prices:
+                    price = prices[symbol]
+                else:
+                    fresh = bar_series_freshness(
+                        latest_ts,
+                        Timeframe.DAY_1,
+                        submit_at,
+                        self.calendar,
+                        self.config.data.quality,
+                    )
+                    price = PriceSnapshot(
+                        float(frame["close"].iloc[-1]),
+                        self.calendar.bar_available_at(latest_ts, Timeframe.DAY_1),
+                        "daily_bar",
+                        fresh.is_stale,
+                        fresh.reason,
+                    )
                 window = frame.iloc[-risk.liquidity_lookback_days :]
                 full = len(window) >= risk.liquidity_lookback_days
                 adv = float(window["volume"].mean()) if full else None
@@ -758,6 +790,68 @@ class RiskService:
                 },
             )
             return decision_dict(record)
+
+    # -- decisions on real orders (paper or live account) ------------------------------
+
+    def decide(
+        self,
+        proposal: OrderProposal,
+        portfolio: PortfolioState,
+        market: MarketState,
+        market_info: Mapping[str, Any],
+        actor: str = "system",
+    ) -> tuple[dict[str, Any], ApprovedOrder | None]:
+        """Evaluate a real order proposal against the live controls, store the
+        decision (mode ``paper`` or ``live``) with every check, and return a sealed
+        approval if, and only if, the engine approved it.
+
+        An idempotency key is decided once per mode: a repeat raises
+        ``DuplicateOrderError`` and approves nothing.
+        """
+        now = self.clock.now()
+        with self.db.session() as s:
+            repo = RiskDecisionRepository(s)
+            if repo.by_key(self.account_mode, proposal.idempotency_key) is not None:
+                raise DuplicateOrderError(
+                    f"idempotency key {proposal.idempotency_key!r} was already decided"
+                )
+            controls = self._controls(RiskStateRepository(s).get())
+            decision = self.engine.evaluate(proposal, portfolio, market, controls)
+            record = repo.add(
+                **self._record_fields(decision, self.account_mode, now, actor),
+                portfolio=json_safe(_portfolio_info(portfolio)),
+                market=json_safe(dict(market_info)),
+                controls=json_safe(controls.__dict__),
+            )
+            AuditRepository(s).record(
+                actor,
+                "risk.decided",
+                now,
+                "risk_decision",
+                record.id,
+                {
+                    "mode": self.account_mode,
+                    "symbol": proposal.symbol,
+                    "side": proposal.side.value,
+                    "intent": proposal.intent.value,
+                    "strategy": proposal.strategy,
+                    "approved": decision.approved,
+                    "approved_qty": decision.approved_qty,
+                    "binding_limit": decision.binding_limit,
+                },
+            )
+            out = decision_dict(record, include_inputs=False)
+            approval = (
+                approve(
+                    decision,
+                    now=now,
+                    ttl_seconds=self.config.risk.approval_ttl_seconds,
+                    decision_id=record.id,
+                )
+                if decision.approved
+                else None
+            )
+        return out, approval
 
     @staticmethod
     def _record_fields(

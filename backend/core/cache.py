@@ -46,6 +46,10 @@ class Cache(ABC):
     @abstractmethod
     def _release(self, name: str, token: str) -> None: ...
 
+    @abstractmethod
+    def _extend(self, name: str, token: str, ttl_seconds: float) -> bool:
+        """Reset the expiry of a lock this token still holds. False if it does not."""
+
     def get_json(self, key: str) -> Any | None:
         raw = self.get(key)
         if raw is None:
@@ -120,11 +124,28 @@ class MemoryCache(Cache):
             if item is not None and item[0] == token:
                 del self._data[name]
 
+    def _extend(self, name: str, token: str, ttl_seconds: float) -> bool:
+        with self._mutex:
+            item = self._data.get(name)
+            if item is None or item[0] != token or self._expired(item[1]):
+                return False
+            self._data[name] = (token, self._monotonic() + ttl_seconds)
+            return True
+
 
 # Compare-and-delete so a worker never releases a lock that expired and was re-acquired.
 _RELEASE_SCRIPT = """
 if redis.call('get', KEYS[1]) == ARGV[1] then
     return redis.call('del', KEYS[1])
+end
+return 0
+"""
+
+
+# Compare-and-extend: only the holder can keep a lock alive.
+_EXTEND_SCRIPT = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('pexpire', KEYS[1], ARGV[2])
 end
 return 0
 """
@@ -192,6 +213,16 @@ class RedisCache(Cache):
             self._client.eval(_RELEASE_SCRIPT, 1, self._k(name), token)
         except self._redis_errors as exc:
             log.warning("redis lock release failed; lock will expire", extra={"error": str(exc)})
+
+    def _extend(self, name: str, token: str, ttl_seconds: float) -> bool:
+        try:
+            ms = max(1, int(ttl_seconds * 1000))
+            return bool(self._client.eval(_EXTEND_SCRIPT, 1, self._k(name), token, ms))
+        except self._redis_errors as exc:
+            log.error(
+                "redis unavailable; lock not extended (fail closed)", extra={"error": str(exc)}
+            )
+            return False
 
 
 def build_cache(redis_url: str | None) -> Cache:

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Backend image: API (and, from Phase 6, the worker). Runs as a non-root user.
+# Backend image: the API and the trading worker. Runs as a non-root user.
 FROM python:3.13-slim AS base
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -23,7 +23,9 @@ COPY --from=build /wheels /wheels
 RUN pip install --no-index --find-links /wheels ai-trading-system && rm -rf /wheels
 COPY config ./config
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 0755 /usr/local/bin/entrypoint.sh && chown -R app:app /app
+# /data: writable state (the simulated broker's account file) on a volume.
+RUN chmod 0755 /usr/local/bin/entrypoint.sh && chown -R app:app /app \
+    && mkdir -p /data && chown app:app /data
 USER app
 ENV TRADING_CONFIG_PATH=/app/config/trading.yaml \
     ENVIRONMENT=production

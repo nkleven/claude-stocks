@@ -416,3 +416,74 @@ def test_cli_ai(env, tmp_path, monkeypatch):
     assert r.exit_code == 0 and json.loads(r.stdout) == []
     r = runner.invoke(app, ["ingest", "filings", "--symbols", "AR0"])
     assert r.exit_code != 0 and "SEC_EDGAR_USER_AGENT" in str(r.exception)
+
+
+def test_cli_trading(env, tmp_path, monkeypatch):
+    """Paper trading commands against the simulated broker on a weekend (the market
+    is closed, so a cycle reconciles and places nothing); the live gate refuses."""
+    from datetime import UTC, datetime
+
+    from backend.core.clock import SystemClock
+
+    saturday = datetime(2024, 7, 13, 15, 0, tzinfo=UTC)
+    monkeypatch.setattr(SystemClock, "now", lambda self: saturday)
+    assert runner.invoke(app, ["init-db"]).exit_code == 0
+
+    # No broker configured: the trading commands say so.
+    r = runner.invoke(app, ["trade", "reconcile"])
+    assert r.exit_code == 2 and "BROKER=none" in r.stderr
+    assert runner.invoke(app, ["worker", "run", "--once"]).exit_code == 2
+
+    monkeypatch.setenv("BROKER", "simulated")
+    monkeypatch.setenv("SIMULATED_BROKER_STATE_PATH", str(tmp_path / "sim.json"))
+    config_module.get_settings.cache_clear()
+    assert json.loads(runner.invoke(app, ["config-check"]).stdout)["broker"] == "simulated"
+
+    r = runner.invoke(app, ["trade", "account"])
+    assert r.exit_code == 0, r.output
+    account = json.loads(r.stdout)
+    assert account["paper"] is True and account["account"]["equity"] == 100_000
+    assert account["account"]["account_id"].startswith("****")
+
+    r = runner.invoke(app, ["trade", "cycle"], input="n\n")
+    assert r.exit_code == 1
+    r = runner.invoke(app, ["trade", "cycle", "--yes"])
+    assert r.exit_code == 0, r.output
+    cycle = json.loads(r.stdout)
+    assert cycle["submitted"] == 0 and "market" in cycle["skipped_reason"]
+
+    r = runner.invoke(app, ["trade", "reconcile"])
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["status"] == "ok"
+    recs = json.loads(runner.invoke(app, ["trade", "reconciliations"]).stdout)
+    assert len(recs) >= 2
+    one = runner.invoke(app, ["trade", "reconciliations", str(recs[0]["id"])])
+    assert json.loads(one.stdout)["account"]["equity"] == 100_000
+    assert runner.invoke(app, ["trade", "reconciliations", "999"]).exit_code == 1
+
+    status = json.loads(runner.invoke(app, ["trade", "status"]).stdout)
+    assert status["broker"] == "simulated" and status["open_orders"] == 0
+    assert json.loads(runner.invoke(app, ["trade", "orders"]).stdout) == []
+    assert json.loads(runner.invoke(app, ["trade", "trades"]).stdout) == []
+    runs = json.loads(runner.invoke(app, ["trade", "runs"]).stdout)
+    assert [r["kind"] for r in runs] == ["trading_cycle"]
+
+    # The worker's first pass reconciles; nothing else is due on a Saturday.
+    r = runner.invoke(app, ["worker", "run", "--once"])
+    assert r.exit_code == 0, r.output
+    assert [j["job"] for j in json.loads(r.stdout)] == ["reconciliation"]
+
+    r = runner.invoke(app, ["trade", "report"])
+    assert r.exit_code == 1 and "--generate" in r.stderr
+    r = runner.invoke(app, ["trade", "report", "--generate"])
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["session_date"] == "2024-07-13"
+    r = runner.invoke(app, ["trade", "report", "--date", "2024-07-20", "--generate"])
+    assert r.exit_code == 1 and "future" in r.stderr
+
+    live = json.loads(runner.invoke(app, ["live", "status"]).stdout)
+    assert live["live_orders_allowed"] is False and live["track_record"]["trading_days"] == 0
+    r = runner.invoke(app, ["live", "authorize", "--reason", "try"], input="x\n")
+    assert r.exit_code == 1 and "does not meet the minimums" in r.stderr
+    r = runner.invoke(app, ["live", "revoke", "--reason", "none active"])
+    assert r.exit_code == 1 and "no active" in r.stderr

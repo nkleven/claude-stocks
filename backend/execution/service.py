@@ -1,0 +1,805 @@
+"""Paper (and, once authorized, live) trading: one cycle turns the strategies'
+signals into risk-approved orders at the broker.
+
+A cycle, for one decision time (``as_of``, a slot of the schedule):
+
+1. **Gates.** Live mode: the live gate (settings + an administrator's
+   authorization for this exact trading config). Then reconciliation: without a
+   fresh view of the broker account no order is placed.
+2. **Signals** from every enabled strategy at ``as_of``.
+3. **Exits** first: a SELL from the strategy that opened a long position. The
+   position's protective legs are cancelled (and the cancellation confirmed)
+   before the closing order is sent, because the broker holds the shares for
+   them.
+4. **Entries**, highest confidence first: one risk decision per proposal, an
+   order only with the engine's sealed approval, as a bracket (market entry,
+   stop-loss, take-profit). The portfolio the engine sees is rebuilt from the
+   broker and the journal, and every order placed in the cycle is added to it
+   as pending, so a second strategy cannot open the same symbol in the cycle.
+5. Reconciliation again, so fills, trades and the equity snapshot are current.
+
+Idempotency. A proposal's key (and client order id) is derived from the mode,
+the signal (strategy, parameters, symbol, bar) and ``as_of``: re-running a cycle
+after a crash reproduces the same keys, the risk service refuses to decide a
+key twice and the journal refuses to hold a client order id twice, so nothing is
+sent twice. A signal that already led to an order (open or filled) is not acted
+on again in later cycles; one that was refused may be retried.
+
+Guards outside the risk engine (they never loosen it): the broker's clock must
+say the market is open; the account must be active and not blocked; with the
+pattern-day-trader guard, an account under $25,000 with 3 or more day trades
+opens nothing new. No margin: buying power is capped at cash.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from datetime import time as dtime
+from typing import Any
+
+from sqlalchemy import select
+
+from backend.brokerages.base import Broker, BrokerAccount, BrokerPosition
+from backend.core.cache import Cache
+from backend.core.calendar import NY, TradingCalendar
+from backend.core.clock import Clock, ensure_utc
+from backend.core.config import LoadedTradingConfig
+from backend.core.enums import (
+    Capability,
+    OrderIntent,
+    OrderLeg,
+    OrderSide,
+    OrderStatus,
+    RunStatus,
+    SignalAction,
+)
+from backend.core.errors import (
+    BrokerAuthError,
+    BrokerError,
+    BrokerRejectedError,
+    DuplicateOrderError,
+    LiveTradingNotAuthorizedError,
+    RiskViolationError,
+    TradingSystemError,
+)
+from backend.core.logging import get_logger, redact
+from backend.data.service import MarketDataService
+from backend.database.models import Instrument, Order, RiskDecisionRecord, SignalRecord, Trade
+from backend.database.repositories.system import AuditRepository
+from backend.database.repositories.trading import (
+    OrderRepository,
+    TradeRepository,
+    WorkerRunRepository,
+)
+from backend.database.session import Database
+from backend.execution.gateway import OrderGateway
+from backend.execution.journal import OrderContext, OrderJournal
+from backend.execution.live_gate import LiveGate
+from backend.execution.reconcile import Reconciler, ReconcileResult
+from backend.risk.models import Holding, OrderProposal, PendingOrder, PortfolioState, PriceSnapshot
+from backend.risk.service import RiskService, json_safe
+from backend.strategies.base import Signal
+from backend.strategies.service import SignalService
+
+log = get_logger(__name__)
+
+CYCLE_LOCK = "trading:cycle"
+CYCLE_LOCK_TTL = 15 * 60
+PDT_MIN_EQUITY = 25_000.0
+PDT_MAX_DAY_TRADES = 3
+NOT_COUNTED = (OrderStatus.REJECTED.value, OrderStatus.NOT_SUBMITTED.value)
+
+
+def signal_ref(sig: Signal) -> str:
+    return (
+        f"{sig.strategy}:{sig.params_hash[:12]}:{sig.symbol}:"
+        f"{ensure_utc(sig.bar_ts).isoformat()}:{sig.action.value}"
+    )
+
+
+def order_key(mode: str, ref: str, as_of: datetime) -> str:
+    """Deterministic client order id (and risk idempotency key) for one signal in
+    one cycle: re-running the cycle reproduces it, so nothing is sent twice."""
+    digest = hashlib.sha256(f"{mode}|{ref}|{ensure_utc(as_of).isoformat()}".encode()).hexdigest()
+    return f"ats-{digest[:28]}"
+
+
+@dataclass
+class CycleResult:
+    run_id: int
+    as_of: datetime
+    status: RunStatus
+    mode: str
+    signals_run_id: int | None = None
+    signals: int = 0
+    actionable: int = 0
+    proposals: list[dict[str, Any]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    reconciliations: list[int] = field(default_factory=list)
+    skipped_reason: str | None = None
+
+    def count(self, outcome: str) -> int:
+        return sum(1 for p in self.proposals if p["outcome"] == outcome)
+
+    def summary(self) -> dict[str, Any]:
+        return json_safe(
+            {
+                "run_id": self.run_id,
+                "mode": self.mode,
+                "as_of": self.as_of,
+                "status": self.status.value,
+                "skipped_reason": self.skipped_reason,
+                "signals_run_id": self.signals_run_id,
+                "signals": self.signals,
+                "actionable": self.actionable,
+                "submitted": self.count("submitted"),
+                "rejected": self.count("rejected"),
+                "skipped": self.count("skipped"),
+                "failed": self.count("failed"),
+                "proposals": self.proposals,
+                "reconciliations": self.reconciliations,
+                "errors": self.errors,
+            }
+        )
+
+
+class TradingService:
+    def __init__(
+        self,
+        *,
+        db: Database,
+        trading: LoadedTradingConfig,
+        clock: Clock,
+        calendar: TradingCalendar,
+        cache: Cache,
+        risk: RiskService,
+        signals: SignalService,
+        market_data: MarketDataService | None,
+        broker: Broker,
+        live_gate: LiveGate,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
+        self.db = db
+        self.trading = trading
+        self.config = trading.config
+        self.clock = clock
+        self.calendar = calendar
+        self.cache = cache
+        self.risk = risk
+        self.signals = signals
+        self.market_data = market_data
+        self.broker = broker
+        self.live_gate = live_gate
+        self.mode = risk.account_mode
+        self.sleep = sleep
+        self.journal = OrderJournal(db, clock, self.mode, broker.name)
+        self.gateway = OrderGateway(
+            broker, clock, self.journal, self.config.execution.entry_time_in_force
+        )
+        self.reconciler = Reconciler(
+            db=db,
+            trading=trading,
+            clock=clock,
+            broker=broker,
+            journal=self.journal,
+            risk=risk,
+        )
+
+    # -- schedule ----------------------------------------------------------------------
+
+    def slot(self, now: datetime | None = None) -> datetime | None:
+        """The decision time of the cycle due at ``now``: the latest multiple of
+        ``schedule.signal_interval_minutes`` since the trading-window start, or
+        None outside the window (or on a day without a session)."""
+        now = ensure_utc(now or self.clock.now())
+        start, end = self._window(self.calendar.local_date(now))
+        if start is None or end is None or not (start <= now <= end):
+            return None
+        step = timedelta(minutes=self.config.schedule.signal_interval_minutes)
+        return start + ((now - start) // step) * step
+
+    def _window(self, d: date) -> tuple[datetime | None, datetime | None]:
+        if not self.calendar.is_session(d):
+            return None, None
+        sched = self.config.schedule
+        session = self.calendar.session(d)
+
+        def at(hhmm: str) -> datetime:
+            h, m = (int(x) for x in hhmm.split(":"))
+            return ensure_utc(datetime.combine(d, dtime(h, m), tzinfo=NY))
+
+        return (
+            max(at(sched.trading_window_start), session.open),
+            min(at(sched.trading_window_end), session.close),
+        )
+
+    # -- reconciliation ----------------------------------------------------------------
+
+    def reconcile(self, triggered_by: str = "system") -> ReconcileResult:
+        """Reconcile under the cycle lock (never at the same time as a cycle)."""
+        with self.cache.lock(CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL):
+            return self.reconciler.run(triggered_by)
+
+    # -- the cycle ---------------------------------------------------------------------
+
+    def run_cycle(
+        self,
+        as_of: datetime | None = None,
+        triggered_by: str = "system",
+        can_submit: Callable[[], bool] = lambda: True,
+    ) -> CycleResult:
+        now = self.clock.now()
+        if as_of is None:
+            as_of = self.slot(now) or now
+        as_of = ensure_utc(as_of)
+        if as_of > now:
+            raise ValueError("the decision time cannot be in the future")
+        with self.cache.lock(CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL):
+            with self.db.session() as s:
+                run_id = (
+                    WorkerRunRepository(s)
+                    .start(
+                        mode=self.mode,
+                        kind="trading_cycle",
+                        slot=as_of,
+                        triggered_by=triggered_by,
+                        started_at=now,
+                    )
+                    .id
+                )
+            result = CycleResult(run_id, as_of, RunStatus.RUNNING, self.mode)
+            try:
+                self._cycle(result, triggered_by, can_submit)
+            except Exception as exc:
+                result.status = RunStatus.FAILED
+                result.errors.append(f"{type(exc).__name__}: {redact(str(exc))}")
+                log.exception("trading cycle failed", extra={"run_id": run_id})
+            self._finish(result, triggered_by)
+            return result
+
+    def _skip(self, result: CycleResult, reason: str) -> None:
+        result.status = RunStatus.SUCCEEDED
+        result.skipped_reason = reason
+        log.info("trading cycle placed no orders", extra={"reason": reason})
+
+    def _cycle(
+        self, result: CycleResult, triggered_by: str, can_submit: Callable[[], bool]
+    ) -> None:
+        if self.mode == "live":
+            try:
+                self.live_gate.require()
+            except LiveTradingNotAuthorizedError as exc:
+                result.status = RunStatus.FAILED
+                result.skipped_reason = "live trading is not authorized"
+                result.errors.append(str(exc))
+                return
+        rec = self.reconciler.run(triggered_by)
+        result.reconciliations.append(rec.id)
+        if not rec.ok or rec.account is None:
+            result.status = RunStatus.FAILED
+            result.errors.append(f"reconciliation failed: {rec.error}")
+            return
+        clock = self.broker.get_clock()
+        if not clock.is_open:
+            return self._skip(result, "the broker reports the market closed")
+        account = rec.account
+        if not account.can_trade:
+            return self._skip(result, f"the broker account cannot trade ({account.status})")
+
+        run = self.signals.generate(as_of=result.as_of, triggered_by=triggered_by)
+        result.signals_run_id = run.run_id
+        result.signals = len(run.signals)
+        actionable = [s for s in run.signals if s.is_actionable]
+        result.actionable = len(actionable)
+        if not actionable:
+            result.status = RunStatus.SUCCEEDED
+            self._post_reconcile(result, triggered_by)
+            return
+        ids = self._signal_ids(result.as_of)
+        state = self.portfolio(account, rec.positions)
+        with self.db.session() as s:
+            open_trades = {t.symbol: t for t in TradeRepository(s).open(self.mode)}
+            s.expunge_all()
+        exits = [sig for sig in actionable if sig.action is SignalAction.SELL]
+        entries = sorted(
+            (sig for sig in actionable if sig.action is SignalAction.BUY),
+            key=lambda sg: (-sg.confidence, sg.symbol, sg.strategy),
+        )
+        symbols = {sig.symbol for sig in actionable} | set(state.holdings)
+        prices, price_info = self._prices(sorted(symbols))
+        market, market_info = self.risk.market_state(symbols, self.clock.now(), prices)
+        market_info = {**market_info, "quotes": price_info}
+
+        for sig in exits:
+            outcome = self._exit(
+                sig, ids, open_trades, state, market, market_info, result, can_submit
+            )
+            result.proposals.append(outcome)
+            state = self._with_pending(state, outcome)
+        pdt_blocked = (
+            self.config.execution.pdt_guard
+            and account.equity < PDT_MIN_EQUITY
+            and account.daytrade_count >= PDT_MAX_DAY_TRADES
+        )
+        # A pre-trade discrepancy stops new entries until a reconciliation comes back
+        # clean: in that symbol, or everywhere for an account-level critical one.
+        # Exits are not blocked (each has its own checks and only reduces risk).
+        flagged: dict[str, str] = {}
+        account_problem = None
+        for d in rec.discrepancies:
+            if d["symbol"]:
+                flagged.setdefault(d["symbol"], d["kind"])
+            elif d["severity"] == "critical":
+                account_problem = account_problem or d["kind"]
+        for sig in entries:
+            if account_problem or sig.symbol in flagged:
+                kind = account_problem or flagged[sig.symbol]
+                where = "the account" if account_problem else sig.symbol
+                result.proposals.append(
+                    self._outcome(
+                        sig,
+                        "skipped",
+                        f"reconciliation found a discrepancy in {where} ({kind}); "
+                        "no new entries there until it is resolved",
+                    )
+                )
+                continue
+            if pdt_blocked:
+                result.proposals.append(
+                    self._outcome(
+                        sig,
+                        "skipped",
+                        "pattern-day-trader guard: equity under $25,000 with "
+                        f"{account.daytrade_count} day trades in 5 sessions",
+                    )
+                )
+                continue
+            outcome = self._entry(sig, ids, state, market, market_info, result, can_submit)
+            result.proposals.append(outcome)
+            state = self._with_pending(state, outcome)
+        failed = result.count("failed")
+        result.status = RunStatus.PARTIAL if failed or result.errors else RunStatus.SUCCEEDED
+        self._post_reconcile(result, triggered_by)
+
+    def _post_reconcile(self, result: CycleResult, triggered_by: str) -> None:
+        rec = self.reconciler.run(triggered_by)
+        result.reconciliations.append(rec.id)
+        if not rec.ok:
+            result.errors.append(f"post-trade reconciliation failed: {rec.error}")
+            if result.status is RunStatus.SUCCEEDED:
+                result.status = RunStatus.PARTIAL
+
+    # -- proposals ---------------------------------------------------------------------
+
+    @staticmethod
+    def _outcome(sig: Signal, outcome: str, reason: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "symbol": sig.symbol,
+            "strategy": sig.strategy,
+            "action": sig.action.value,
+            "outcome": outcome,
+            "reason": reason,
+            **extra,
+        }
+
+    def _already_acted(self, ref: str) -> Order | None:
+        with self.db.session() as s:
+            row = OrderRepository(s).acted_on_signal(self.mode, ref)
+            if row is not None:
+                s.expunge(row)
+            return row
+
+    def _decide(
+        self,
+        sig: Signal,
+        proposal: OrderProposal,
+        state: PortfolioState,
+        market: Any,
+        market_info: Mapping[str, Any],
+    ) -> tuple[dict[str, Any] | None, Any, dict[str, Any] | None]:
+        """(decision, approval, outcome-if-stopped)."""
+        try:
+            decision, approval = self.risk.decide(proposal, state, market, market_info)
+        except DuplicateOrderError:
+            return (
+                None,
+                None,
+                self._outcome(
+                    sig,
+                    "skipped",
+                    "already decided in an earlier run of this cycle",
+                    key=proposal.idempotency_key,
+                ),
+            )
+        if approval is None:
+            return (
+                decision,
+                None,
+                self._outcome(
+                    sig,
+                    "rejected",
+                    f"risk engine: {decision['binding_limit']}",
+                    key=proposal.idempotency_key,
+                    decision_id=decision["id"],
+                    failed=decision["failed"],
+                ),
+            )
+        return decision, approval, None
+
+    def _submit(
+        self,
+        sig: Signal,
+        approval: Any,
+        context: OrderContext,
+        decision: dict[str, Any],
+        can_submit: Callable[[], bool],
+    ) -> dict[str, Any]:
+        key = approval.idempotency_key
+        if not can_submit():
+            return self._outcome(sig, "skipped", "this process lost the worker lock", key=key)
+        try:
+            ack = self.gateway.submit(approval, context)
+        except Exception as exc:
+            # The gateway journaled the outcome: "rejected" (nothing placed) or
+            # "unknown" (reconciliation asks the broker). Either way the cycle goes
+            # on, and the open journal row keeps the symbol pending.
+            unknown = not isinstance(
+                exc, (BrokerRejectedError, BrokerAuthError, RiskViolationError)
+            )
+            return self._outcome(
+                sig,
+                "failed",
+                f"{type(exc).__name__}: {redact(str(exc))}"
+                + ("; order state unknown until reconciled" if unknown else ""),
+                key=key,
+                decision_id=decision["id"],
+                qty=approval.qty,
+            )
+        return self._outcome(
+            sig,
+            "submitted",
+            "approved and sent",
+            key=key,
+            decision_id=decision["id"],
+            qty=approval.qty,
+            side=approval.side.value,
+            intent=approval.intent.value,
+            price=decision.get("market_price"),
+            broker_order_id=ack.broker_order_id,
+            status=ack.status,
+        )
+
+    def _entry(
+        self,
+        sig: Signal,
+        ids: Mapping[tuple[str, str, str], int],
+        state: PortfolioState,
+        market: Any,
+        market_info: Mapping[str, Any],
+        result: CycleResult,
+        can_submit: Callable[[], bool],
+    ) -> dict[str, Any]:
+        ref = signal_ref(sig)
+        if self._already_acted(ref) is not None:
+            return self._outcome(sig, "skipped", "an order was already placed for this signal")
+        key = order_key(self.mode, ref, result.as_of)
+        signal_id = ids.get((sig.strategy, sig.params_hash, sig.symbol))
+        proposal = OrderProposal(
+            symbol=sig.symbol,
+            side=OrderSide.BUY,
+            intent=OrderIntent.OPEN,
+            reference_price=float(sig.entry),
+            idempotency_key=key,
+            decided_at=self.clock.now(),
+            stop=float(sig.stop),
+            target=float(sig.target),
+            strategy=sig.strategy,
+            signal_id=signal_id,
+        )
+        decision, approval, stopped = self._decide(sig, proposal, state, market, market_info)
+        if stopped is not None:
+            return stopped
+        context = OrderContext(
+            leg=OrderLeg.ENTRY,
+            strategy=sig.strategy,
+            signal_id=signal_id,
+            signal_ref=ref,
+            note=sig.reason[:500],
+        )
+        return self._submit(sig, approval, context, decision, can_submit)
+
+    def _exit(
+        self,
+        sig: Signal,
+        ids: Mapping[tuple[str, str, str], int],
+        open_trades: Mapping[str, Trade],
+        state: PortfolioState,
+        market: Any,
+        market_info: Mapping[str, Any],
+        result: CycleResult,
+        can_submit: Callable[[], bool],
+    ) -> dict[str, Any]:
+        holding = state.holding(sig.symbol)
+        trade = open_trades.get(sig.symbol)
+        if holding is None or holding.qty <= 0:
+            return self._outcome(sig, "skipped", "no long position to close")
+        if trade is None:
+            return self._outcome(
+                sig, "skipped", "the position was not opened by this system; not touched"
+            )
+        if trade.strategy != sig.strategy:
+            return self._outcome(
+                sig, "skipped", f"the position belongs to strategy {trade.strategy}"
+            )
+        ref = signal_ref(sig)
+        if self._already_acted(ref) is not None:
+            return self._outcome(sig, "skipped", "an order was already placed for this signal")
+        key = order_key(self.mode, ref, result.as_of)
+        signal_id = ids.get((sig.strategy, sig.params_hash, sig.symbol))
+        price = sig.entry or holding.market_price or holding.avg_price
+        proposal = OrderProposal(
+            symbol=sig.symbol,
+            side=OrderSide.SELL,
+            intent=OrderIntent.CLOSE,
+            reference_price=float(price),
+            idempotency_key=key,
+            decided_at=self.clock.now(),
+            strategy=sig.strategy,
+            signal_id=signal_id,
+        )
+        decision, approval, stopped = self._decide(sig, proposal, state, market, market_info)
+        if stopped is not None:
+            return stopped
+        if not can_submit():
+            return self._outcome(sig, "skipped", "this process lost the worker lock", key=key)
+        released, why = self._release_protection(trade.id)
+        if not released:
+            return self._outcome(sig, "failed", why, key=key, decision_id=decision["id"])
+        if why == "closed by a protective leg":
+            return self._outcome(sig, "skipped", why, key=key, decision_id=decision["id"])
+        context = OrderContext(
+            leg=OrderLeg.EXIT,
+            strategy=sig.strategy,
+            signal_id=signal_id,
+            signal_ref=ref,
+            trade_id=trade.id,
+            note=sig.reason[:500],
+        )
+        out = self._submit(sig, approval, context, decision, can_submit)
+        if out["outcome"] != "submitted":
+            log.error(
+                "exit failed after the position's stop was cancelled: the position is "
+                "unprotected until the next cycle",
+                extra={"symbol": sig.symbol, "trade_id": trade.id, "error": out["reason"]},
+            )
+            result.errors.append(f"{sig.symbol}: position unprotected: {out['reason']}")
+        return out
+
+    def _release_protection(self, trade_id: int) -> tuple[bool, str]:
+        """Cancel the trade's open stop-loss / take-profit legs and wait until the
+        broker confirms. Returns (ok, note)."""
+        with self.db.session() as s:
+            legs = [
+                (o.id, o.client_order_id, o.broker_order_id)
+                for o in OrderRepository(s).for_trade(trade_id)
+                if o.leg in (OrderLeg.STOP_LOSS.value, OrderLeg.TAKE_PROFIT.value)
+                and not OrderStatus(o.status).is_final
+                and o.broker_order_id
+            ]
+        if not legs:
+            return True, "no protective orders open"
+        for _, _, broker_id in legs:
+            try:
+                self.broker.cancel_order(broker_id)
+            except BrokerError as exc:
+                # "not cancelable": already filled or cancelled (one-cancels-other).
+                log.info(
+                    "leg not cancelled", extra={"broker_order_id": broker_id, "error": str(exc)}
+                )
+        deadline = time.monotonic() + self.config.execution.cancel_confirm_timeout_seconds
+        while True:
+            states = {}
+            try:
+                for _, client_id, _ in legs:
+                    bo = self.broker.get_order(client_id)
+                    if bo is not None:
+                        states[client_id] = bo
+            except BrokerError as exc:
+                return False, f"could not confirm cancellation: {exc}"
+            now = self.clock.now()
+            with self.db.session() as s:
+                repo = OrderRepository(s)
+                for order_id, client_id, _ in legs:
+                    if client_id in states:
+                        self.journal.apply(s, repo.lock(order_id), states[client_id], now)
+            if any(b.status is OrderStatus.FILLED for b in states.values()):
+                return True, "closed by a protective leg"
+            if len(states) == len(legs) and all(b.is_final for b in states.values()):
+                return True, "protective orders cancelled"
+            if time.monotonic() >= deadline:
+                return False, "the broker did not confirm the cancellation of the stop in time"
+            self.sleep(0.5)
+
+    @staticmethod
+    def _with_pending(state: PortfolioState, outcome: Mapping[str, Any]) -> PortfolioState:
+        """The portfolio with an order just sent counted as pending, so later
+        proposals in the same cycle see it."""
+        if outcome["outcome"] != "submitted":
+            return state
+        pending = PendingOrder(
+            outcome["symbol"],
+            OrderSide(outcome["side"]),
+            OrderIntent(outcome["intent"]),
+            int(outcome["qty"]),
+            float(outcome.get("price") or 0.0) or 1.0,
+            outcome["key"],
+        )
+        return PortfolioState(
+            as_of=state.as_of,
+            equity=state.equity,
+            cash=state.cash,
+            buying_power=state.buying_power,
+            start_of_day_equity=state.start_of_day_equity,
+            peak_equity=state.peak_equity,
+            holdings=state.holdings,
+            pending=(*state.pending, pending),
+            orders_today=state.orders_today + 1,
+            used_keys=state.used_keys | {outcome["key"]},
+        )
+
+    # -- inputs ------------------------------------------------------------------------
+
+    def portfolio(
+        self, account: BrokerAccount, positions: Sequence[BrokerPosition]
+    ) -> PortfolioState:
+        """The engine's view of the account: the broker's equity, cash and
+        positions; the journal's unsettled entries and exits as pending; today's
+        orders; the loss references the risk service measures halts against."""
+        now = self.clock.now()
+        daily_ref, peak = self.risk.loss_references(now)
+        sod = daily_ref if daily_ref is not None else account.equity
+        peak = max(peak or account.equity, account.equity)
+        holdings = {
+            p.symbol: Holding(
+                p.symbol, int(p.qty), p.avg_entry_price, p.market_price or p.avg_entry_price
+            )
+            for p in positions
+            if int(p.qty) != 0
+        }
+        day = self.calendar.local_date(now)
+        day_start = ensure_utc(datetime.combine(day, dtime(0, 0), tzinfo=NY))
+        with self.db.session() as s:
+            repo = OrderRepository(s)
+            open_rows = repo.open(self.mode, legs=(OrderLeg.ENTRY.value, OrderLeg.EXIT.value))
+            decision_ids = [r.decision_id for r in open_rows if r.decision_id]
+            prices = (
+                dict(
+                    s.execute(
+                        select(RiskDecisionRecord.id, RiskDecisionRecord.market_price).where(
+                            RiskDecisionRecord.id.in_(decision_ids)
+                        )
+                    ).all()
+                )
+                if decision_ids
+                else {}
+            )
+            pending = []
+            for r in open_rows:
+                remaining = r.qty - r.filled_qty
+                if remaining <= 0:
+                    continue
+                h = holdings.get(r.symbol)
+                price = (
+                    prices.get(r.decision_id)
+                    or (h.market_price if h is not None else None)
+                    or r.filled_avg_price
+                    or 1.0
+                )
+                pending.append(
+                    PendingOrder(
+                        r.symbol,
+                        OrderSide(r.side),
+                        OrderIntent(r.intent),
+                        remaining,
+                        float(price),
+                        r.client_order_id,
+                    )
+                )
+            today = repo.created_between(self.mode, day_start, now + timedelta(seconds=1))
+            orders_today = sum(1 for r in today if r.status not in NOT_COUNTED)
+            used = frozenset(r.client_order_id for r in today)
+        return PortfolioState(
+            as_of=now,
+            equity=account.equity,
+            cash=account.cash,
+            # No margin: never more than the cash in the account.
+            buying_power=max(0.0, min(account.buying_power, account.cash)),
+            start_of_day_equity=sod,
+            peak_equity=peak,
+            holdings=holdings,
+            pending=tuple(pending),
+            orders_today=orders_today,
+            used_keys=used,
+        )
+
+    def _prices(self, symbols: Sequence[str]) -> tuple[dict[str, PriceSnapshot], dict[str, Any]]:
+        """Live quotes, judged by the data-quality rules. Symbols without a usable
+        quote fall back to the stored daily close inside the risk service."""
+        if not self.config.execution.use_quotes or self.market_data is None:
+            return {}, {"used": False, "reason": "quotes disabled"}
+        try:
+            self.market_data.registry.get(Capability.QUOTES)
+        except TradingSystemError:
+            return {}, {"used": False, "reason": "no quote provider configured"}
+        out: dict[str, PriceSnapshot] = {}
+        info: dict[str, Any] = {"used": True, "symbols": {}}
+        for symbol in symbols:
+            try:
+                q = self.market_data.latest_quote(symbol, use_cache=False)
+            except Exception as exc:  # one symbol's quote failing must not stop the cycle
+                info["symbols"][symbol] = {"error": f"{type(exc).__name__}: {redact(str(exc))}"}
+                continue
+            price = q.quote.reference_price
+            if price is None or price <= 0:
+                info["symbols"][symbol] = {"error": "quote has no usable price"}
+                continue
+            issues = [i.code for i in q.issues]
+            stale = q.is_stale or not q.usable
+            out[symbol] = PriceSnapshot(
+                float(price),
+                q.quote.ts,
+                "quote",
+                stale,
+                ", ".join(issues) if issues else f"{q.quote.feed_type.value} quote",
+            )
+            info["symbols"][symbol] = {
+                "price": price,
+                "ts": q.quote.ts,
+                "provider": q.quote.provider,
+                "stale": stale,
+                "issues": issues,
+            }
+        return out, info
+
+    def _signal_ids(self, as_of: datetime) -> dict[tuple[str, str, str], int]:
+        with self.db.session() as s:
+            rows = s.execute(
+                select(
+                    SignalRecord.strategy,
+                    SignalRecord.params_hash,
+                    Instrument.symbol,
+                    SignalRecord.id,
+                )
+                .join(Instrument, Instrument.id == SignalRecord.instrument_id)
+                .where(SignalRecord.as_of == as_of)
+            ).all()
+        return {(r[0], r[1], r[2]): r[3] for r in rows}
+
+    # -- bookkeeping -------------------------------------------------------------------
+
+    def _finish(self, result: CycleResult, triggered_by: str) -> None:
+        now = self.clock.now()
+        summary = result.summary()
+        with self.db.session() as s:
+            row = WorkerRunRepository(s).get(result.run_id)
+            assert row is not None
+            row.status = result.status.value
+            row.summary = summary
+            row.error = "; ".join(result.errors)[:4000] or None
+            row.finished_at = now
+            AuditRepository(s).record(
+                triggered_by,
+                "trading.cycle",
+                now,
+                "worker_run",
+                result.run_id,
+                {k: v for k, v in summary.items() if k != "proposals"},
+            )
+        log.info(
+            "trading cycle finished",
+            extra={k: v for k, v in summary.items() if k not in ("proposals", "errors")},
+        )

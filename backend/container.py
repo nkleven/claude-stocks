@@ -1,13 +1,14 @@
 """Application container: builds and owns every long-lived component.
 
-Used by the API, the CLI and (Phase 6) the worker so they all wire components the
-same way. Tests build a container with fakes injected.
+Used by the API, the CLI and the worker so they all wire components the same
+way. Tests build a container with fakes injected (including the broker).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from backend import __version__
 from backend.ai.service import AIService
@@ -26,6 +27,11 @@ from backend.data.providers.sec_edgar import SecEdgarClient
 from backend.data.service import MarketDataService
 from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database
+from backend.execution.brokers import build_broker
+from backend.execution.live_gate import LiveGate
+from backend.execution.records import TradingRecords
+from backend.execution.reports import DailyReporter
+from backend.execution.service import TradingService
 from backend.risk.service import RiskService
 from backend.strategies.base import Strategy
 from backend.strategies.registry import build_strategies
@@ -73,6 +79,11 @@ class AppContainer:
     risk: RiskService
     ai: AIService
     text: TextAnalysisService
+    live_gate: LiveGate
+    reports: DailyReporter
+    records: TradingRecords
+    broker: Any = None  # the broker adapter, or None with BROKER=none
+    trader: TradingService | None = None
 
     @classmethod
     def build(
@@ -85,6 +96,7 @@ class AppContainer:
         cache: Cache | None = None,
         registry: ProviderRegistry | None = None,
         jobs: JobManager | None = None,
+        broker: Any = None,
         configure_logs: bool = True,
     ) -> AppContainer:
         if configure_logs:
@@ -116,6 +128,27 @@ class AppContainer:
             )
         ai = AIService(db, trading, clock, calendar, key, key_persistent)
         text = TextAnalysisService(db, trading, clock, edgar)
+        live_gate = LiveGate(db, settings, trading, clock, calendar)
+        reports = DailyReporter(db, trading, clock, calendar, account_mode)
+        records = TradingRecords(db, account_mode)
+        if broker is None:
+            broker = build_broker(settings, trading, clock, calendar, db, market_data)
+        trader = (
+            TradingService(
+                db=db,
+                trading=trading,
+                clock=clock,
+                calendar=calendar,
+                cache=cache,
+                risk=risk,
+                signals=signals,
+                market_data=market_data,
+                broker=broker,
+                live_gate=live_gate,
+            )
+            if broker is not None
+            else None
+        )
         return cls(
             settings,
             trading,
@@ -133,6 +166,11 @@ class AppContainer:
             risk,
             ai,
             text,
+            live_gate,
+            reports,
+            records,
+            broker,
+            trader,
         )
 
     def record_startup(self, component: str) -> None:
@@ -143,6 +181,7 @@ class AppContainer:
             "environment": self.settings.environment.value,
             "trading_mode": self.settings.trading_mode.value,
             "live_trading_enabled": self.settings.live_trading_enabled,
+            "broker": self.settings.broker.value,
             "trading_config_path": self.trading.path,
             "trading_config_sha256": self.trading.sha256,
             "providers": sorted(self.registry.providers),
@@ -159,6 +198,8 @@ class AppContainer:
 
     def close(self) -> None:
         self.jobs.shutdown()
+        if self.broker is not None:
+            self.broker.close()
         self.registry.close()
         self.db.dispose()
 

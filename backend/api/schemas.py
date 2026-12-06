@@ -992,3 +992,218 @@ class FilingsIngestRequest(BaseModel):
             if not 1 <= len(v) <= 16 or not all(c.isalnum() or c in " -/" for c in v):
                 raise ValueError(f"invalid form type {v!r}")
         return values
+
+
+# -- Phase 6: orders, trades, reconciliation, worker, live gate ------------------------------
+
+
+class OrderOut(BaseModel):
+    id: int
+    mode: str
+    broker: str
+    client_order_id: str
+    broker_order_id: str | None
+    parent_id: int | None
+    leg: str
+    decision_id: int | None
+    signal_id: int | None
+    signal_ref: str | None
+    trade_id: int | None
+    strategy: str | None
+    symbol: str
+    side: str
+    intent: str
+    qty: int
+    order_type: str
+    order_class: str
+    time_in_force: str
+    stop_price: float | None
+    limit_price: float | None
+    status: str
+    broker_status: str | None
+    filled_qty: int
+    filled_avg_price: float | None
+    error: str | None
+    details: dict[str, Any]
+    created_at: datetime
+    submitted_at: datetime | None
+    updated_at: datetime
+
+
+class OrderDetailOut(OrderOut):
+    legs: list[OrderOut]
+
+
+class TradeOut(BaseModel):
+    id: int
+    mode: str
+    symbol: str
+    strategy: str | None
+    direction: str
+    status: str
+    entry_order_id: int
+    qty: int
+    entry_price: float
+    entry_at: datetime
+    stop_price: float | None
+    target_price: float | None
+    exit_qty: int
+    exit_price: float | None
+    exit_at: datetime | None
+    exit_reason: str | None
+    realized_pnl: float | None
+    closed_at: datetime | None
+    updated_at: datetime
+
+
+class TradeDetailOut(TradeOut):
+    orders: list[OrderOut]
+
+
+class ReconciliationSummaryOut(BaseModel):
+    id: int
+    mode: str
+    broker: str
+    status: str
+    equity: float | None
+    positions_count: int
+    orders_checked: int
+    orders_updated: int
+    discrepancy_count: int
+    halt_triggered: str | None
+    error: str | None
+    triggered_by: str
+    started_at: datetime
+    finished_at: datetime | None
+
+
+class ReconciliationOut(ReconciliationSummaryOut):
+    account: dict[str, Any]
+    positions: list[dict[str, Any]]
+    discrepancies: list[dict[str, Any]]
+    snapshot_id: int | None
+
+
+class ReconcileResultOut(BaseModel):
+    reconciliation_id: int
+    status: str
+    equity: float | None
+    positions: int
+    orders_checked: int
+    orders_updated: int
+    trades_opened: int
+    trades_closed: int
+    discrepancies: list[dict[str, Any]]
+    halt_triggered: str | None
+    error: str | None
+
+
+class WorkerRunOut(BaseModel):
+    id: int
+    mode: str
+    kind: str
+    slot: datetime
+    status: str
+    summary: dict[str, Any]
+    error: str | None
+    triggered_by: str
+    started_at: datetime
+    finished_at: datetime | None
+
+
+class CycleRequest(BaseModel):
+    """Run one trading cycle now (the worker does this on its schedule). In paper
+    mode orders go to the paper account; in live mode only with every live gate
+    passed. Needs an explicit confirmation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    confirm: Literal[True] = Field(
+        description="must be true: acknowledges that this cycle may place orders"
+    )
+
+
+class CycleOut(BaseModel):
+    run_id: int
+    mode: str
+    as_of: datetime
+    status: str
+    skipped_reason: str | None
+    signals_run_id: int | None
+    signals: int
+    actionable: int
+    submitted: int
+    rejected: int
+    skipped: int
+    failed: int
+    proposals: list[dict[str, Any]]
+    reconciliations: list[int]
+    errors: list[str]
+
+
+class BrokerAccountOut(BaseModel):
+    broker: str
+    paper: bool
+    account: dict[str, Any]
+    positions: list[dict[str, Any]]
+    clock: dict[str, Any]
+
+
+class TradingStatusOut(BaseModel):
+    mode: str
+    broker: str
+    broker_configured: bool
+    broker_paper: bool | None
+    open_orders: int
+    unsettled_orders: int
+    open_trades: int
+    latest_reconciliation: ReconciliationSummaryOut | None
+    latest_cycle: WorkerRunOut | None
+    live_orders_allowed: bool
+    trading_allowed: bool
+    note: str
+
+
+class LiveRevokeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class LiveAuthorizeRequest(BaseModel):
+    """Record an administrator's authorization for live trading under the trading
+    config in force. It switches nothing on: the operator must also start the
+    system with the live settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=3, max_length=500)
+    confirm: Literal[True] = Field(
+        description="must be true: acknowledges that live orders use real money"
+    )
+
+
+class LiveAuthorizationOut(BaseModel):
+    id: int
+    config_sha256: str
+    authorized_by: str
+    reason: str
+    track_record: dict[str, Any]
+    created_at: datetime
+    revoked_at: datetime | None
+    revoked_by: str | None
+    revoke_reason: str | None
+
+
+class LiveStatusOut(BaseModel):
+    settings_gate: dict[str, Any]
+    authorization: LiveAuthorizationOut | None
+    void_authorizations: list[LiveAuthorizationOut]
+    config_sha256: str
+    track_record: dict[str, Any]
+    live_orders_allowed: bool
+    blocking: list[str]
+
+
+class LiveRevokedOut(BaseModel):
+    revoked: list[LiveAuthorizationOut]
