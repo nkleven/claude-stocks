@@ -9,6 +9,7 @@ from backend.api.schemas import (
     BarIngestRequest,
     EarningsIngestRequest,
     EconomicIngestRequest,
+    FilingsIngestRequest,
     FinancialsIngestRequest,
     IngestionRunOut,
     JobOut,
@@ -16,6 +17,7 @@ from backend.api.schemas import (
 )
 from backend.container import AppContainer
 from backend.core.enums import Capability
+from backend.data.providers.sec_edgar import USER_AGENT_HELP
 from backend.database.repositories.system import AuditRepository, IngestionRunRepository
 
 router = APIRouter(prefix="/api/v1/ingestion", tags=["ingestion"])
@@ -169,6 +171,36 @@ def ingest_economic(
             series, provider=body.provider, triggered_by=user.username
         ),
     )
+
+
+@router.post("/filings", response_model=JobOut, status_code=status.HTTP_202_ACCEPTED)
+def ingest_filings(
+    body: FilingsIngestRequest,
+    user: CurrentUser = Depends(require_trader),
+    container: AppContainer = Depends(get_container),
+):
+    """Filing metadata from SEC EDGAR (needs SEC_EDGAR_USER_AGENT)."""
+    if container.ingestion.edgar is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, USER_AGENT_HELP)
+    symbols = body.symbols or container.trading.config.universe.symbols
+    forms = body.forms or container.trading.config.ai.sec_edgar.forms
+    params = {"symbols": symbols, "forms": list(forms), "provider": "sec_edgar"}
+    with container.db.session() as s:
+        AuditRepository(s).record(
+            user.username,
+            "ingestion.requested",
+            container.clock.now(),
+            details={"kind": "filings", **params},
+        )
+    record = container.jobs.submit(
+        "filings",
+        params,
+        lambda: container.ingestion.ingest_filings(
+            symbols, forms=forms, triggered_by=user.username
+        ),
+        user.username,
+    )
+    return JobOut.model_validate(record)
 
 
 @router.get("/jobs/{job_id}", response_model=JobOut)

@@ -2,6 +2,7 @@
 
 Phase 1: market data, ingestion audit, users, audit log. Phase 2: strategy runs, signals.
 Phase 3: backtests. Phase 4: risk controls, risk decisions, account snapshots.
+Phase 5: model registry, comparisons, article sentiment, SEC filings, detected events.
 
 Every table that stores external information records *where* it came from
 (``provider``) and *when it became available* (``available_at``) so that historical
@@ -21,9 +22,11 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -559,3 +562,207 @@ class RiskDecisionRecord(Base):
     decided_at: Mapped[datetime] = mapped_column(UTCDateTime())
     evaluated_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
     actor: Mapped[str] = mapped_column(String(64))
+
+
+# -- Phase 5: models, text analysis, filings ----------------------------------------------
+
+ML_MODEL_STATUSES = ("candidate", "approved", "production", "retired")
+
+
+class MLModel(Base):
+    """A trained model version in the registry.
+
+    Status moves candidate -> approved -> production -> retired, each step by an
+    administrator. The database itself refuses an approved or production model
+    that did not pass validation or has no approver, and a second production
+    model in the same family (``name``). The artifact is stored with its SHA-256
+    and an HMAC signature; it is never deserialized unless the signature verifies.
+    """
+
+    __tablename__ = "ml_models"
+    __table_args__ = (
+        UniqueConstraint("name", "version"),
+        CheckConstraint(
+            "status IN ('candidate', 'approved', 'production', 'retired')", name="valid_status"
+        ),
+        CheckConstraint("kind IN ('classification', 'regression')", name="valid_kind"),
+        CheckConstraint("horizon >= 1", name="positive_horizon"),
+        CheckConstraint(
+            "status NOT IN ('approved', 'production') "
+            "OR (validation_passed AND approved_by IS NOT NULL AND approved_at IS NOT NULL)",
+            name="approved_only_if_validated",
+        ),
+        CheckConstraint(
+            "status <> 'production' OR (promoted_by IS NOT NULL AND promoted_at IS NOT NULL)",
+            name="production_only_if_promoted",
+        ),
+        Index(
+            "uq_ml_models_one_production",
+            "name",
+            unique=True,
+            postgresql_where=text("status = 'production'"),
+            sqlite_where=text("status = 'production'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(64), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    target: Mapped[str] = mapped_column(String(16))
+    kind: Mapped[str] = mapped_column(String(16))
+    horizon: Mapped[int] = mapped_column(Integer)
+    algorithm: Mapped[str] = mapped_column(String(32))
+    feature_set: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    calibrated: Mapped[bool] = mapped_column(Boolean)
+    calibration_method: Mapped[str | None] = mapped_column(String(16))
+    spec: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    data: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    evaluation: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    validation: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    validation_passed: Mapped[bool] = mapped_column(Boolean)
+    final_fit: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    explain: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    library_versions: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    artifact: Mapped[bytes] = mapped_column(LargeBinary)
+    artifact_sha256: Mapped[str] = mapped_column(String(64))
+    artifact_signature: Mapped[str] = mapped_column(String(64))
+    signing_key_persistent: Mapped[bool] = mapped_column(Boolean)
+    trained_as_of: Mapped[datetime] = mapped_column(UTCDateTime())
+    created_by: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    approved_by: Mapped[str | None] = mapped_column(String(64))
+    approved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    approval_reason: Mapped[str | None] = mapped_column(Text)
+    promoted_by: Mapped[str | None] = mapped_column(String(64))
+    promoted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    retired_by: Mapped[str | None] = mapped_column(String(64))
+    retired_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    retired_reason: Mapped[str | None] = mapped_column(Text)
+    # The production model this one replaced when promoted (rollback restores it).
+    replaces_id: Mapped[int | None] = mapped_column(ForeignKey("ml_models.id", ondelete="SET NULL"))
+
+
+class MLModelEvent(Base):
+    """Every registry action on a model, with who did it and why."""
+
+    __tablename__ = "ml_model_events"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    model_id: Mapped[int] = mapped_column(
+        ForeignKey("ml_models.id", ondelete="CASCADE"), index=True
+    )
+    action: Mapped[str] = mapped_column(String(32))
+    from_status: Mapped[str | None] = mapped_column(String(16))
+    to_status: Mapped[str] = mapped_column(String(16))
+    actor: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str | None] = mapped_column(Text)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    ts: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+
+
+class MLModelComparison(Base):
+    """Champion/challenger comparison: both specifications evaluated on identical
+    rows and walk-forward folds. A promotion needs a comparison against the
+    current champion that the challenger won."""
+
+    __tablename__ = "ml_model_comparisons"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(64), index=True)
+    challenger_id: Mapped[int] = mapped_column(
+        ForeignKey("ml_models.id", ondelete="CASCADE"), index=True
+    )
+    champion_id: Mapped[int | None] = mapped_column(
+        ForeignKey("ml_models.id", ondelete="CASCADE"), index=True
+    )
+    primary_metric: Mapped[str] = mapped_column(String(16))
+    challenger_loss: Mapped[float] = mapped_column(Float)
+    champion_loss: Mapped[float | None] = mapped_column(Float)
+    baseline_loss: Mapped[float] = mapped_column(Float)
+    improvement: Mapped[float | None] = mapped_column(Float)
+    challenger_better: Mapped[bool] = mapped_column(Boolean)
+    rows: Mapped[int] = mapped_column(Integer)
+    folds: Mapped[int] = mapped_column(Integer)
+    data: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    created_by: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+
+
+class ArticleSentiment(Base):
+    """Local NLP score of a news article (one row per method and version)."""
+
+    __tablename__ = "article_sentiments"
+    __table_args__ = (
+        UniqueConstraint("article_id", "method", "version"),
+        CheckConstraint("score >= -1 AND score <= 1", name="score_range"),
+        CheckConstraint("label IN ('positive', 'negative', 'neutral')", name="valid_label"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    article_id: Mapped[int] = mapped_column(
+        ForeignKey("news_articles.id", ondelete="CASCADE"), index=True
+    )
+    method: Mapped[str] = mapped_column(String(32))
+    version: Mapped[str] = mapped_column(String(16))
+    score: Mapped[float] = mapped_column(Float)
+    label: Mapped[str] = mapped_column(String(8))
+    positive: Mapped[int] = mapped_column(Integer, default=0)
+    negative: Mapped[int] = mapped_column(Integer, default=0)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    computed_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class SecFiling(Base):
+    """A filing from SEC EDGAR. ``available_at`` is EDGAR's acceptance time read as
+    US/Eastern (the conservative reading); filings are point-in-time by it."""
+
+    __tablename__ = "sec_filings"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[int] = mapped_column(
+        ForeignKey("instruments.id", ondelete="CASCADE"), index=True
+    )
+    cik: Mapped[str] = mapped_column(String(10), index=True)
+    accession_number: Mapped[str] = mapped_column(String(20), unique=True)
+    form: Mapped[str] = mapped_column(String(16), index=True)
+    filing_date: Mapped[date] = mapped_column(Date)
+    report_date: Mapped[date | None] = mapped_column(Date)
+    accepted_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    available_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    items: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    primary_document: Mapped[str | None] = mapped_column(String(256))
+    document_url: Mapped[str | None] = mapped_column(Text)
+    description: Mapped[str | None] = mapped_column(Text)
+    sentiment: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
+    ingested_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class DetectedEvent(Base):
+    """A corporate event found by the rule-based detectors in news, earnings
+    records or SEC filings. ``available_at`` is when its source became available."""
+
+    __tablename__ = "detected_events"
+    __table_args__ = (
+        UniqueConstraint("source", "source_ref", "symbol", "event_type", "detector_version"),
+        CheckConstraint("direction IN (-1, 0, 1)", name="valid_direction"),
+        CheckConstraint("confidence >= 0 AND confidence <= 1", name="confidence_range"),
+        CheckConstraint("source IN ('news', 'earnings', 'sec_filing')", name="valid_source"),
+        Index("ix_detected_events_symbol_available", "symbol", "available_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(16))
+    event_type: Mapped[str] = mapped_column(String(32), index=True)
+    direction: Mapped[int] = mapped_column(Integer)
+    source: Mapped[str] = mapped_column(String(16))
+    source_ref: Mapped[str] = mapped_column(String(64))
+    title: Mapped[str] = mapped_column(Text)
+    occurred_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    available_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    confidence: Mapped[float] = mapped_column(Float)
+    detector_version: Mapped[str] = mapped_column(String(16))
+    details: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())

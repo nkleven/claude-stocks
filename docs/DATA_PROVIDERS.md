@@ -22,6 +22,7 @@ config change, not a code change.
 | Finnhub | `FINNHUB_API_KEY` | earnings calendar (estimates/actuals, before/after market), company news, last-price quotes, company profile, candles (paid plans) | `X-Finnhub-Token` header |
 | Alpha Vantage | `ALPHA_VANTAGE_API_KEY` | economic series (CPI, Fed funds, unemployment, payrolls, GDP, Treasury yields), news with sentiment scores, earnings history, financial statements, daily bars | `apikey` query parameter (redacted from all logs and errors) |
 | CSV files | `CSV_DATA_DIR` | bars from files you provide | local files |
+| SEC EDGAR | `SEC_EDGAR_USER_AGENT` | filing metadata (form, 8-K items, acceptance time) and filing documents for sentiment | none (a User-Agent naming you is required) |
 
 Default routing (`config/trading.yaml`): bars, quotes, news → Alpaca; earnings →
 Finnhub; financial statements and instrument metadata → Polygon; economic series →
@@ -53,6 +54,17 @@ plan's request rate in `data.rate_limits_per_minute` and your plan's latency in
    (`TIME_SERIES_DAILY_ADJUSTED`) is a premium endpoint. Economic series are on
    the free tier and are cheap to keep current (a few calls per day).
 
+5. **SEC EDGAR** — free, no account or key. The SEC's fair-access policy requires
+   every automated client to send a User-Agent with a name and contact e-mail
+   address and to stay under 10 requests per second. Set
+   `SEC_EDGAR_USER_AGENT="Your Name or Company you@example.com"`; the client
+   refuses to start without it and is limited to `ai.sec_edgar.requests_per_second`
+   (default 5). Endpoints: `www.sec.gov/files/company_tickers.json` (ticker →
+   CIK), `data.sec.gov/submissions/CIK##########.json` (recent filings; about the
+   last 1,000 per company — older pages are not read) and
+   `www.sec.gov/Archives/...` (primary documents, downloaded only for scoring,
+   capped at `ai.sec_edgar.max_document_bytes`, never stored).
+
 Put keys in `.env` (git-ignored) or your secrets manager — never in the repository,
 `config/trading.yaml`, or command lines that end up in shell history.
 
@@ -67,6 +79,8 @@ Put keys in `.env` (git-ignored) or your secrets manager — never in the reposi
 | Alpha Vantage financials | period end + 45 days (quarterly) / + 90 days (annual) | **yes** — the API gives no filing date |
 | Alpha Vantage economic series | observation date + a conservative release lag per series (e.g. CPI +45 days, GDP +125 days) at 08:30 ET | **yes** |
 | Alpha Vantage news times | interpreted as US/Eastern, which can only make an item available *later* than reality, never earlier | — |
+| SEC filing | EDGAR acceptance time, read as US/Eastern (EDGAR writes it with a `Z` but its indexes show the same clock time as Eastern; Eastern is never earlier under either reading) | no |
+| Earnings actual (event detection) | report date at 09:30 ET (before open), 16:00 (during market), 18:00 (after close) or 23:59 (unknown) | **yes** |
 
 Estimated availability is stored with `available_at_estimated = true` so analyses can
 exclude or treat it separately.
@@ -120,11 +134,15 @@ source, and check the ingestion run (`GET /api/v1/ingestion/runs`) for rejected 
 or warnings. Repeat with `ingest news`, `ingest earnings`, `ingest financials`,
 `ingest economic` for the providers routed to those capabilities.
 
+For SEC EDGAR: `trading ingest filings --symbols AAPL` then `trading ai filings list
+--symbol AAPL`, and compare a few accession numbers and acceptance times with the
+company's filing index on sec.gov.
+
 ## Network access from Claude Code cloud sessions
 
 The development sessions that built this code ran with a network policy that blocks
 these hosts: `data.alpaca.markets`, `paper-api.alpaca.markets`, `api.polygon.io`,
-`finnhub.io`, `www.alphavantage.co`. To verify providers from such a session, add
+`finnhub.io`, `www.alphavantage.co`, `www.sec.gov`, `data.sec.gov`. To verify providers from such a session, add
 those hosts to the environment's allowed domains (or save the API key for the host
 through the session, which also allows it). Running the system anywhere else (your
 machine, a server, Docker) needs no special configuration.

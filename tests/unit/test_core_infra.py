@@ -245,3 +245,26 @@ def test_role_ordering():
     assert Role.ADMIN.allows(Role.TRADER)
     assert Role.TRADER.allows(Role.VIEWER)
     assert not Role.VIEWER.allows(Role.TRADER)
+
+
+def test_log_calls_never_overwrite_reserved_record_attributes():
+    """``extra={"name": ...}`` raises KeyError inside logging, but only when the level
+    is enabled, so tests running at WARNING would miss an info call. Checked statically
+    for every ``extra=`` dict literal in backend/."""
+    import ast
+    import logging
+    from pathlib import Path
+
+    reserved = set(vars(logging.LogRecord("x", logging.INFO, "f", 1, "m", None, None)))
+    reserved |= {"message", "asctime"}
+    bad = []
+    for path in (Path(__file__).resolve().parents[2] / "backend").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(node, ast.Call):
+                continue
+            for kw in node.keywords:
+                if kw.arg == "extra" and isinstance(kw.value, ast.Dict):
+                    keys = {k.value for k in kw.value.keys if isinstance(k, ast.Constant)}
+                    if keys & reserved:
+                        bad.append(f"{path.name}:{node.lineno} {sorted(keys & reserved)}")
+    assert not bad, bad

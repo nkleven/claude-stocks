@@ -12,7 +12,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from backend import __version__
-from backend.api.routers import auth, backtests, ingestion, market_data, risk, signals, system
+from backend.api.routers import (
+    ai,
+    auth,
+    backtests,
+    ingestion,
+    market_data,
+    risk,
+    signals,
+    system,
+)
 from backend.container import AppContainer
 from backend.core.config import get_settings
 from backend.core.errors import (
@@ -122,6 +131,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     app.include_router(signals.router)
     app.include_router(backtests.router)
     app.include_router(risk.router)
+    app.include_router(ai.router)
     return app
 
 

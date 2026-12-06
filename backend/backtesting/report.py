@@ -5,28 +5,21 @@ result and shown by the API and CLI next to any metric.
 
 from __future__ import annotations
 
-import hashlib
-import math
-from collections.abc import Mapping
-from typing import Any
-
-import numpy as np
-import pandas as pd
-
 from backend.backtesting.costs import CostModel
 from backend.backtesting.engine import HaltPolicy
 from backend.core.config import RiskConfig
 from backend.core.enums import Adjustment
+from backend.core.provenance import (  # noqa: F401  (re-exported)
+    SYNTHETIC_PROVIDER_PREFIXES,
+    data_fingerprint,
+    is_synthetic,
+    json_safe,
+)
 
-SYNTHETIC_PROVIDER_PREFIXES = ("synthetic",)
 SYNTHETIC_WARNING = (
     "COMPUTED ON SYNTHETIC TEST DATA: these figures are not market results and say "
     "nothing about how the strategy would have performed."
 )
-
-
-def is_synthetic(providers: Mapping[str, int]) -> bool:
-    return any(p.lower().startswith(SYNTHETIC_PROVIDER_PREFIXES) for p in providers)
 
 
 def assumptions(
@@ -109,32 +102,3 @@ def assumptions(
         "A backtest is not a forecast: past simulated performance does not predict future results.",
     ]
     return items
-
-
-def data_fingerprint(frames: Mapping[str, pd.DataFrame]) -> str:
-    """SHA-256 over every bar used (symbol, timestamp, OHLCV, availability)."""
-    h = hashlib.sha256()
-    for symbol in sorted(frames):
-        frame = frames[symbol]
-        h.update(symbol.encode() + b"\0")
-        if len(frame) == 0:
-            continue
-        h.update(pd.DatetimeIndex(frame.index).as_unit("ns").asi8.tobytes())
-        for column in ("open", "high", "low", "close", "volume"):
-            h.update(frame[column].to_numpy(dtype=np.float64).tobytes())
-        available = pd.DatetimeIndex(pd.to_datetime(frame["available_at"], utc=True))
-        h.update(available.as_unit("ns").asi8.tobytes())
-    return h.hexdigest()
-
-
-def json_safe(value: Any) -> Any:
-    """Recursively replace NaN/inf with None and numpy scalars with Python ones."""
-    if isinstance(value, Mapping):
-        return {str(k): json_safe(v) for k, v in value.items()}
-    if isinstance(value, list | tuple):
-        return [json_safe(v) for v in value]
-    if isinstance(value, np.generic):
-        value = value.item()
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    return value

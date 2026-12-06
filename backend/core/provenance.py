@@ -1,0 +1,51 @@
+"""Data provenance shared by every result computed from stored data (backtests,
+model training): a fingerprint of the exact bars used, a synthetic-data flag and
+JSON-safe conversion of results.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from collections.abc import Mapping
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+SYNTHETIC_PROVIDER_PREFIXES = ("synthetic",)
+
+
+def is_synthetic(providers: Mapping[str, int]) -> bool:
+    return any(p.lower().startswith(SYNTHETIC_PROVIDER_PREFIXES) for p in providers)
+
+
+def data_fingerprint(frames: Mapping[str, pd.DataFrame]) -> str:
+    """SHA-256 over every bar used (symbol, timestamp, OHLCV, availability)."""
+    h = hashlib.sha256()
+    for symbol in sorted(frames):
+        frame = frames[symbol]
+        h.update(symbol.encode() + b"\0")
+        if len(frame) == 0:
+            continue
+        h.update(pd.DatetimeIndex(frame.index).as_unit("ns").asi8.tobytes())
+        for column in ("open", "high", "low", "close", "volume"):
+            h.update(frame[column].to_numpy(dtype=np.float64).tobytes())
+        available = pd.DatetimeIndex(pd.to_datetime(frame["available_at"], utc=True))
+        h.update(available.as_unit("ns").asi8.tobytes())
+    return h.hexdigest()
+
+
+def json_safe(value: Any) -> Any:
+    """Recursively replace NaN/inf with None and numpy scalars with Python ones."""
+    if isinstance(value, Mapping):
+        return {str(k): json_safe(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [json_safe(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return [json_safe(v) for v in value.tolist()]
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value

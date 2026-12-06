@@ -103,6 +103,18 @@ class Settings(BaseSettings):
 
     csv_data_dir: Path | None = None
 
+    # SEC EDGAR asks every client to identify itself with a User-Agent naming the
+    # operator and a contact address ("Example Corp ops@example.com"). EDGAR needs
+    # no API key; ingestion is refused until this is set.
+    sec_edgar_user_agent: str | None = None
+    sec_edgar_base_url: str = "https://www.sec.gov"
+    sec_edgar_data_url: str = "https://data.sec.gov"
+
+    # Signs stored model artifacts (HMAC-SHA256). A model whose signature does not
+    # verify is never deserialized. Required in production; in development an
+    # ephemeral key is used, so models trained then cannot be loaded after a restart.
+    model_signing_key: SecretStr | None = None
+
     http_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
     http_max_retries: int = Field(default=4, ge=0, le=10)
 
@@ -116,6 +128,8 @@ class Settings(BaseSettings):
         "alpha_vantage_api_key",
         "csv_data_dir",
         "redis_url",
+        "sec_edgar_user_agent",
+        "model_signing_key",
         mode="before",
     )
     @classmethod
@@ -150,7 +164,27 @@ class Settings(BaseSettings):
         if self.environment is Environment.PRODUCTION:
             if self.jwt_secret is None or len(self.jwt_secret.get_secret_value()) < 32:
                 raise ValueError("JWT_SECRET of at least 32 characters is required in production")
+            key = self.model_signing_key
+            if key is None or len(key.get_secret_value()) < 32:
+                raise ValueError(
+                    "MODEL_SIGNING_KEY of at least 32 characters is required in production"
+                )
         return self
+
+    @field_validator("sec_edgar_user_agent")
+    @classmethod
+    def _edgar_user_agent(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not re.fullmatch(r"[\x20-\x7e]{5,200}", value) or not re.search(
+            r"[^@\s]+@[^@\s]+\.[^@\s]+", value
+        ):
+            raise ValueError(
+                "SEC_EDGAR_USER_AGENT must be printable ASCII naming the operator and a "
+                "contact e-mail address, e.g. 'Example Corp ops@example.com'"
+            )
+        return value
 
     # -- helpers ---------------------------------------------------------------------
 
@@ -177,6 +211,12 @@ class Settings(BaseSettings):
             return self.jwt_secret.get_secret_value()
         return _ephemeral_jwt_secret()
 
+    def effective_model_signing_key(self) -> tuple[bytes, bool]:
+        """The model-artifact signing key and whether it is persistent (configured)."""
+        if self.model_signing_key is not None:
+            return self.model_signing_key.get_secret_value().encode(), True
+        return _ephemeral_model_key(), False
+
     def configured_providers(self) -> list[str]:
         providers: list[str] = []
         if self.alpaca_api_key_id and self.alpaca_api_secret_key:
@@ -201,6 +241,12 @@ def _password_in_url(url: str) -> str | None:
 def _ephemeral_jwt_secret() -> str:
     # Development only: tokens become invalid on restart. Production requires JWT_SECRET.
     return secrets.token_urlsafe(48)
+
+
+@lru_cache(maxsize=1)
+def _ephemeral_model_key() -> bytes:
+    # Development only: artifacts signed with it cannot be loaded after a restart.
+    return secrets.token_bytes(32)
 
 
 # --------------------------------------------------------------------------------------
@@ -412,6 +458,96 @@ class StrategyEntry(_Strict):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class AIWalkForwardConfig(_Strict):
+    """Walk-forward folds for model validation. Training rows whose label window
+    reaches into a test block are purged; ``embargo_sessions`` more are dropped
+    before each test block (and before the calibration holdout)."""
+
+    n_splits: int = Field(default=5, ge=2, le=20)
+    min_train_sessions: int = Field(default=252, ge=60, le=5000)
+    test_sessions: int = Field(default=63, ge=10, le=1260)
+    embargo_sessions: int = Field(default=5, ge=0, le=60)
+
+
+class AICalibrationConfig(_Strict):
+    """Probability calibration, always fitted on held-out data (the most recent
+    ``holdout_fraction`` of each training window, purged). ``auto`` uses isotonic
+    regression with at least ``isotonic_min_samples`` holdout rows, else Platt
+    scaling. ``none`` leaves scores uncalibrated; they are labelled as such."""
+
+    method: Literal["auto", "isotonic", "platt", "none"] = "auto"
+    holdout_fraction: float = Field(default=0.2, ge=0.05, le=0.5)
+    isotonic_min_samples: int = Field(default=1000, ge=100, le=1_000_000)
+    reliability_bins: int = Field(default=10, ge=5, le=50)
+
+
+class AIValidationConfig(_Strict):
+    """A model must pass every check before it can be approved.
+
+    ``min_skill`` is the pooled out-of-sample improvement over the baseline
+    (1 - loss / baseline loss) that must be exceeded; ``min_fold_win_rate`` the
+    share of folds in which the model must beat the baseline. A daily direction
+    model with an out-of-sample AUC above ``max_plausible_auc`` is treated as
+    suspected leakage, not as skill. Models trained on synthetic data are never
+    eligible unless ``allow_synthetic_data`` (tests and demos only).
+    """
+
+    min_oos_samples: int = Field(default=500, ge=50, le=10_000_000)
+    min_skill: float = Field(default=0.0, ge=0, le=0.5)
+    min_fold_win_rate: float = Field(default=0.6, ge=0.5, le=1)
+    max_plausible_auc: float = Field(default=0.75, gt=0.5, le=1)
+    max_calibration_error: float = Field(default=0.05, gt=0, le=0.5)
+    allow_synthetic_data: bool = False
+
+
+class AISentimentConfig(_Strict):
+    lookback_hours: int = Field(default=72, ge=1, le=24 * 30)
+    half_life_hours: float = Field(default=24.0, gt=0, le=24 * 30)
+
+
+class SecEdgarConfig(_Strict):
+    forms: list[str] = Field(
+        default_factory=lambda: ["8-K", "10-Q", "10-K", "6-K", "20-F", "S-4", "SC 13D"],
+        min_length=1,
+        max_length=50,
+    )
+    # SEC's fair-access limit is 10 requests per second per client.
+    requests_per_second: float = Field(default=5.0, gt=0, le=10)
+    # Filing documents fetched and scored for sentiment (text, size-capped).
+    document_forms: list[str] = Field(default_factory=lambda: ["8-K"], max_length=50)
+    max_document_bytes: int = Field(default=2_000_000, ge=10_000, le=20_000_000)
+
+
+class AIConfig(_Strict):
+    """Prediction models and text analysis. Model outputs are inputs to strategies
+    (features and filters) only; every order still passes the risk engine, and no
+    model is used for anything until an administrator promotes it."""
+
+    feature_set: Literal["tech-v1", "tech-sent-v1"] = "tech-v1"
+    default_horizons: dict[Literal["direction", "volatility", "trend", "momentum"], int] = Field(
+        default_factory=lambda: {"direction": 5, "volatility": 10, "trend": 10, "momentum": 20}
+    )
+    max_training_symbols: int = Field(default=500, ge=1, le=5000)
+    seed: int = Field(default=7, ge=0, le=2**31 - 1)
+    walk_forward: AIWalkForwardConfig = Field(default_factory=AIWalkForwardConfig)
+    calibration: AICalibrationConfig = Field(default_factory=AICalibrationConfig)
+    validation: AIValidationConfig = Field(default_factory=AIValidationConfig)
+    # A challenger replaces the champion only if its pooled out-of-sample loss on
+    # identical folds is lower by more than this fraction of the champion's.
+    min_challenger_improvement: float = Field(default=0.0, ge=0, le=0.5)
+    sentiment: AISentimentConfig = Field(default_factory=AISentimentConfig)
+    sec_edgar: SecEdgarConfig = Field(default_factory=SecEdgarConfig)
+
+    @field_validator("default_horizons")
+    @classmethod
+    def _horizons(cls, values: dict[str, int]) -> dict[str, int]:
+        for target, h in values.items():
+            low = 2 if target == "volatility" else 1
+            if not low <= h <= 126:
+                raise ValueError(f"horizon for {target} must be between {low} and 126 sessions")
+        return values
+
+
 class TradingConfig(_Strict):
     universe: UniverseConfig
     data: DataConfig = Field(default_factory=DataConfig)
@@ -420,6 +556,7 @@ class TradingConfig(_Strict):
     paper_trading: PaperTradingConfig = Field(default_factory=PaperTradingConfig)
     strategies: dict[str, StrategyEntry] = Field(default_factory=dict)
     backtest: BacktestConfig = Field(default_factory=BacktestConfig)
+    ai: AIConfig = Field(default_factory=AIConfig)
 
 
 class LoadedTradingConfig(BaseModel):

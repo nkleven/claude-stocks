@@ -39,6 +39,18 @@ kill_switch_app = typer.Typer(
     help="Block (on) or allow again (off) every order.", no_args_is_help=True
 )
 risk_app.add_typer(kill_switch_app, name="kill-switch")
+ai_app = typer.Typer(
+    help="Prediction models, sentiment, events and filings (research outputs; "
+    "nothing here places or sizes an order).",
+    no_args_is_help=True,
+)
+app.add_typer(ai_app, name="ai")
+sentiment_app = typer.Typer(help="News sentiment scores.", no_args_is_help=True)
+ai_app.add_typer(sentiment_app, name="sentiment")
+events_app = typer.Typer(help="Rule-based corporate event detection.", no_args_is_help=True)
+ai_app.add_typer(events_app, name="events")
+filings_app = typer.Typer(help="SEC EDGAR filings and their sentiment.", no_args_is_help=True)
+ai_app.add_typer(filings_app, name="filings")
 
 RESUME_PHRASE = "RESUME TRADING"
 
@@ -310,6 +322,22 @@ def ingest_instruments(symbols: str | None = None, provider: str | None = None) 
         _print_result(
             c.ingestion.ingest_instruments(
                 _symbols(c, symbols), provider=provider, triggered_by="cli"
+            )
+        )
+
+
+@ingest.command("filings")
+def ingest_filings(
+    symbols: str | None = None,
+    forms: Annotated[str | None, typer.Option(help="Comma-separated, e.g. 8-K,10-Q")] = None,
+) -> None:
+    """Filing metadata from SEC EDGAR (needs SEC_EDGAR_USER_AGENT)."""
+    with _container() as c:
+        _print_result(
+            c.ingestion.ingest_filings(
+                _symbols(c, symbols, True),
+                forms=[f.strip() for f in forms.split(",") if f.strip()] if forms else None,
+                triggered_by="cli",
             )
         )
 
@@ -701,7 +729,9 @@ ReasonOpt = Annotated[str, typer.Option(help="Why (stored in the audit log)")]
 def _confirm_resume(action: str) -> None:
     """Re-enabling trading needs the operator to type the phrase; there is no bypass flag."""
     typer.secho(f"{action} allows trading again.", fg=typer.colors.YELLOW, err=True)
-    typed = typer.prompt(f"Type {RESUME_PHRASE!r} to confirm", default="", show_default=False)
+    typed = typer.prompt(
+        f"Type {RESUME_PHRASE!r} to confirm", default="", show_default=False, err=True
+    )
     if typed.strip() != RESUME_PHRASE:
         typer.secho("not confirmed; nothing changed", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
@@ -861,6 +891,247 @@ def risk_decision(decision_id: int) -> None:
         typer.secho("risk decision not found", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
     typer.echo(json.dumps(out, indent=2, default=str))
+
+
+# -- AI: models, sentiment, events, filings ---------------------------------------------
+
+
+def _echo(out) -> None:
+    typer.echo(json.dumps(out, indent=2, default=str))
+
+
+def _ai_call(fn, *args, **kwargs):
+    from backend.core.errors import ModelArtifactError, ModelRegistryError
+
+    try:
+        return fn(*args, **kwargs)
+    except (ModelRegistryError, ModelArtifactError, LookupError, ValueError) as exc:
+        message = str(exc.args[0]) if isinstance(exc, LookupError) and exc.args else str(exc)
+        typer.secho(f"error: {message}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1) from None
+
+
+def _confirm_model_change(phrase: str, what: str) -> None:
+    """Changing which model strategies may use needs the operator to type a phrase
+    naming the action and the model; there is no bypass flag."""
+    typer.secho(what, fg=typer.colors.YELLOW, err=True)
+    typed = typer.prompt(f"Type {phrase!r} to confirm", default="", show_default=False, err=True)
+    if typed.strip() != phrase:
+        typer.secho("not confirmed; nothing changed", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+
+
+def _model_or_exit(c, model_id: int) -> dict:
+    model = c.ai.get_model(model_id)
+    if model is None:
+        typer.secho("model not found", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+    return model
+
+
+def _warn_synthetic(model: dict) -> None:
+    for warning in model.get("warnings", []):
+        typer.secho(f"warning: {warning}", fg=typer.colors.YELLOW, err=True)
+
+
+@ai_app.command("train")
+def ai_train(
+    target: Annotated[str, typer.Argument(help="direction | volatility | trend | momentum")],
+    algorithm: Annotated[str, typer.Argument(help="baseline | logistic | ridge | gbm")],
+    start: Start,
+    end: End,
+    horizon: Annotated[int | None, typer.Option(help="Sessions ahead; default per target")] = None,
+    symbols: SymbolsOpt = None,
+    param: ParamOpt = None,
+    calibration: Annotated[
+        str | None, typer.Option(help="auto | isotonic | platt | none (classifiers)")
+    ] = None,
+    feature_set: Annotated[str | None, typer.Option(help="tech-v1 | tech-sent-v1")] = None,
+) -> None:
+    """Train with purged walk-forward validation and store a *candidate* model.
+
+    Nothing uses it until an administrator approves and promotes it."""
+    with _container() as c:
+        plan = _ai_call(
+            c.ai.plan,
+            target=target,
+            algorithm=algorithm,
+            start=_date(start, "start"),
+            end=_date(end, "end"),
+            horizon=horizon,
+            symbols=_symbols(c, symbols, universe_only=True) if symbols else None,
+            params=_parse_params(param) or None,
+            calibration=calibration,
+            feature_set=feature_set,
+        )
+        typer.secho(f"training: {json.dumps(plan.describe())}", err=True)
+        result = _ai_call(c.ai.train, plan, "cli")
+    _warn_synthetic(result.model)
+    _echo(result.summary())
+
+
+@ai_app.command("models")
+def ai_models(
+    name: Annotated[str | None, typer.Option(help="Family, e.g. direction-5d")] = None,
+    status: Annotated[
+        str | None, typer.Option(help="candidate | approved | production | retired")
+    ] = None,
+    target: str | None = None,
+    limit: int = 50,
+) -> None:
+    """Stored models, newest first."""
+    with _container() as c:
+        _echo(_ai_call(c.ai.list_models, name=name, status=status, target=target, limit=limit))
+
+
+@ai_app.command("model")
+def ai_model(model_id: int) -> None:
+    """One model: specification, data, out-of-sample evaluation, calibration,
+    validation checks, history and comparisons."""
+    with _container() as c:
+        _echo(_model_or_exit(c, model_id))
+
+
+@ai_app.command("compare")
+def ai_compare(model_id: int) -> None:
+    """Compare a model with its family's production model (or the baseline when there
+    is none) on identical rows and folds. Promotion needs a won comparison."""
+    with _container() as c:
+        _echo(_ai_call(c.ai.compare, model_id, "cli"))
+
+
+@ai_app.command("approve")
+def ai_approve(model_id: int, reason: ReasonOpt) -> None:
+    """Approve a candidate that passed validation (asks for confirmation)."""
+    with _container() as c:
+        model = _model_or_exit(c, model_id)
+        _warn_synthetic(model)
+        failed = [ch["name"] for ch in model["validation"]["checks"] if not ch["passed"]]
+        if failed:
+            typer.secho(
+                f"error: model failed validation ({', '.join(failed)}); it cannot be approved",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(1)
+        _confirm_model_change(
+            f"APPROVE {model_id}",
+            f"Approving {model['name']} v{model['version']} lets it be promoted.",
+        )
+        _echo(_ai_call(c.ai.approve, model_id, "cli", reason))
+
+
+@ai_app.command("promote")
+def ai_promote(model_id: int, reason: ReasonOpt) -> None:
+    """Make an approved model its family's production model (asks for confirmation)."""
+    with _container() as c:
+        model = _model_or_exit(c, model_id)
+        _warn_synthetic(model)
+        _confirm_model_change(
+            f"PROMOTE {model_id}",
+            f"Promoting {model['name']} v{model['version']} makes strategies that use "
+            f"{model['name']} use it; the current production model is retired.",
+        )
+        _echo(_ai_call(c.ai.promote, model_id, "cli", reason))
+
+
+@ai_app.command("retire")
+def ai_retire(model_id: int, reason: ReasonOpt) -> None:
+    """Retire a model (asks for confirmation). Retiring a production model leaves its
+    family without one."""
+    with _container() as c:
+        model = _model_or_exit(c, model_id)
+        _confirm_model_change(
+            f"RETIRE {model_id}", f"Retiring {model['name']} v{model['version']}."
+        )
+        _echo(_ai_call(c.ai.retire, model_id, "cli", reason))
+
+
+@ai_app.command("rollback")
+def ai_rollback(
+    name: Annotated[str, typer.Argument(help="Model family, e.g. direction-5d")],
+    reason: ReasonOpt,
+) -> None:
+    """Retire the family's production model and restore the one it replaced
+    (asks for confirmation)."""
+    with _container() as c:
+        _confirm_model_change(
+            f"ROLLBACK {name}", f"Rolling back {name} to its previous production model."
+        )
+        _echo(_ai_call(c.ai.rollback, name, "cli", reason))
+
+
+@ai_app.command("predict")
+def ai_predict(
+    symbol: str,
+    name: Annotated[str | None, typer.Option(help="Model family, e.g. direction-5d")] = None,
+    model_id: Annotated[int | None, typer.Option("--model-id")] = None,
+    as_of: Annotated[str | None, typer.Option(help="YYYY-MM-DD or ISO timestamp")] = None,
+) -> None:
+    """A model's output for SYMBOL from the bars available at --as-of (default now).
+    Without --model-id, the family's production model. Not a recommendation."""
+    with _container() as c:
+        out = _ai_call(c.ai.predict, symbol, name=name, model_id=model_id, as_of=_parse_dt(as_of))
+    for warning in out["warnings"]:
+        typer.secho(f"warning: {warning}", fg=typer.colors.YELLOW, err=True)
+    _echo(out)
+
+
+@sentiment_app.command("score")
+def sentiment_score(limit: int = 5000) -> None:
+    """Store local (lexicon) scores for news articles that have none."""
+    with _container() as c:
+        _echo(c.text.score_articles(limit=limit, actor="cli"))
+
+
+@sentiment_app.command("show")
+def sentiment_show(
+    symbol: str,
+    as_of: Annotated[str | None, typer.Option(help="YYYY-MM-DD or ISO timestamp")] = None,
+    hours: Annotated[int | None, typer.Option(help="Look-back window in hours")] = None,
+) -> None:
+    """Point-in-time sentiment for SYMBOL: decayed news score, articles, filings, events."""
+    with _container() as c:
+        _echo(
+            _ai_call(c.text.symbol_sentiment, symbol, as_of=_parse_dt(as_of), lookback_hours=hours)
+        )
+
+
+@events_app.command("detect")
+def events_detect(
+    since: Annotated[str | None, typer.Option(help="Only sources available after this")] = None,
+) -> None:
+    """Run the event detectors over news, earnings and filings (idempotent)."""
+    with _container() as c:
+        _echo(c.text.detect_events(since=_parse_dt(since), actor="cli"))
+
+
+@events_app.command("list")
+def events_list(
+    symbol: str | None = None,
+    event_type: Annotated[str | None, typer.Option("--type")] = None,
+    source: Annotated[str | None, typer.Option(help="news | earnings | sec_filing")] = None,
+    limit: int = 50,
+) -> None:
+    with _container() as c:
+        _echo(
+            _ai_call(
+                c.text.list_events, symbol=symbol, event_type=event_type, source=source, limit=limit
+            )
+        )
+
+
+@filings_app.command("score")
+def filings_score(limit: int = 50) -> None:
+    """Download and score unscored filing documents (needs SEC_EDGAR_USER_AGENT)."""
+    with _container() as c:
+        _echo(c.text.score_filings(limit=limit, actor="cli"))
+
+
+@filings_app.command("list")
+def filings_list(symbol: str | None = None, form: str | None = None, limit: int = 50) -> None:
+    with _container() as c:
+        _echo(c.text.list_filings(symbol=symbol, form=form, limit=limit))
 
 
 @app.command("serve")

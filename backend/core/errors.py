@@ -79,3 +79,13 @@ class DuplicateOrderError(RiskViolationError):
 class RiskControlStateError(TradingSystemError):
     """A risk-control change does not apply to the current state (e.g. resetting a
     halt when trading is not halted)."""
+
+
+class ModelRegistryError(TradingSystemError):
+    """A model-registry action is not allowed in the model's current state
+    (e.g. promoting a model that failed validation or was not approved)."""
+
+
+class ModelArtifactError(TradingSystemError):
+    """A stored model artifact failed its signature or integrity check, or was
+    written by an incompatible library version. It is never deserialized."""

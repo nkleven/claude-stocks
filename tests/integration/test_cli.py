@@ -312,3 +312,107 @@ def test_cli_risk_controls(env, tmp_path):
     shown = json.loads(runner.invoke(app, ["risk", "decision", str(out["id"])]).stdout)
     assert shown["checks"] and shown["actor"] == "cli"
     assert runner.invoke(app, ["risk", "decision", "999"]).exit_code == 1
+
+
+def prompted(result) -> dict:
+    """JSON output of a command that prompted: CliRunner echoes the typed input to stdout
+    (in a terminal that is the terminal's echo; the prompt itself goes to stderr)."""
+    return json.loads(result.stdout.split("\n", 1)[1])
+
+
+def test_cli_ai(env, tmp_path, monkeypatch):
+    """Model workflow from the CLI on SYNTHETIC bars; admin actions need a typed phrase."""
+    from datetime import UTC, date, datetime
+
+    import yaml
+
+    from backend.core.calendar import TradingCalendar
+    from backend.database.session import Database
+    from tests.fixtures import ar1_frame, start_for, store_frame
+    from tests.integration.test_ai_service import SYMBOLS, config
+
+    cfg = tmp_path / "trading.yaml"
+    cfg.write_text(yaml.safe_dump(config().config.model_dump(mode="json")))
+    monkeypatch.setenv("TRADING_CONFIG_PATH", str(cfg))
+    monkeypatch.setenv("MODEL_SIGNING_KEY", "s" * 40)
+    assert runner.invoke(app, ["init-db"]).exit_code == 0
+    calendar = TradingCalendar()
+    db = Database(f"sqlite:///{tmp_path / 'cli.db'}")
+    start = start_for(calendar, date(2024, 7, 10), 420)
+    for i, symbol in enumerate(SYMBOLS):
+        frame = ar1_frame(calendar, 420, phi=-0.3, seed=200 + i, start=start)
+        store_frame(db, symbol, frame, datetime(2024, 7, 11, tzinfo=UTC))
+    db.engine.dispose()
+
+    train = ["ai", "train", "direction", "logistic", "--horizon", "1"]
+    train += ["--start", start.isoformat(), "--end", "2024-07-09", "--symbols", ",".join(SYMBOLS)]
+    r = runner.invoke(app, train)
+    assert r.exit_code == 0, r.output
+    out = json.loads(r.stdout)
+    assert out["status"] == "candidate" and out["validation_passed"] is True
+    assert "SYNTHETIC" in r.stderr
+    model_id = out["model_id"]
+
+    r = runner.invoke(app, ["ai", "train", "profit", "logistic", "--start", "x", "--end", "y"])
+    assert r.exit_code != 0
+
+    # A baseline is never a candidate: refused before any confirmation is asked for.
+    r = runner.invoke(app, ["ai", "train", "direction", "baseline", *train[4:]])
+    assert r.exit_code == 0, r.output
+    baseline_id = json.loads(r.stdout)["model_id"]
+    r = runner.invoke(app, ["ai", "approve", str(baseline_id), "--reason", "no"])
+    assert r.exit_code == 1 and "failed validation (candidate_model" in r.stderr
+    assert "Type" not in r.stderr
+
+    r = runner.invoke(app, ["ai", "model", str(model_id)])
+    assert json.loads(r.stdout)["evaluation"]["pooled"]["skill"] > 0
+    assert runner.invoke(app, ["ai", "model", "999"]).exit_code == 1
+
+    approve = ["ai", "approve", str(model_id), "--reason", "validation reviewed"]
+    r = runner.invoke(app, approve, input="yes\n")
+    assert r.exit_code == 1 and "not confirmed" in r.stderr
+    r = runner.invoke(app, ["ai", "models", "--status", "approved"])
+    assert json.loads(r.stdout) == []
+    r = runner.invoke(app, ["ai", "models", "--status", "candidate"])
+    assert [m["id"] for m in json.loads(r.stdout)] == [baseline_id, model_id]
+    r = runner.invoke(app, approve, input=f"APPROVE {model_id}\n")
+    assert r.exit_code == 0, r.output
+    assert prompted(r)["status"] == "approved"
+
+    promote = ["ai", "promote", str(model_id), "--reason", "first model"]
+    r = runner.invoke(app, promote, input=f"PROMOTE {model_id}\n")
+    assert r.exit_code == 1 and "no comparison" in r.stderr
+    r = runner.invoke(app, ["ai", "compare", str(model_id)])
+    assert r.exit_code == 0 and json.loads(r.stdout)["challenger_better"] is True
+    r = runner.invoke(app, promote, input=f"PROMOTE {model_id}\n")
+    assert r.exit_code == 0 and prompted(r)["status"] == "production"
+
+    r = runner.invoke(
+        app, ["ai", "predict", "AR0", "--name", "direction-1d", "--as-of", "2024-07-10"]
+    )
+    assert r.exit_code == 0, r.output
+    pred = json.loads(r.stdout)
+    assert 0 < pred["probability"] < 1 and pred["model"]["id"] == model_id
+    r = runner.invoke(app, ["ai", "predict", "AR0", "--name", "volatility-10d"])
+    assert r.exit_code == 1 and "no production model" in r.stderr
+
+    rollback = ["ai", "rollback", "direction-1d", "--reason", "test"]
+    r = runner.invoke(app, rollback, input="ROLLBACK direction-1d\n")
+    assert r.exit_code == 1 and "replaced no earlier" in r.stderr
+    retire = ["ai", "retire", str(model_id), "--reason", "done"]
+    r = runner.invoke(app, retire, input=f"RETIRE {model_id}\n")
+    assert r.exit_code == 0 and prompted(r)["status"] == "retired"
+
+    # Text analysis commands run on an empty news table; filings need a User-Agent.
+    r = runner.invoke(app, ["ai", "sentiment", "score"])
+    assert r.exit_code == 0 and json.loads(r.stdout)["scored"] == 0
+    r = runner.invoke(app, ["ai", "sentiment", "show", "AR0", "--as-of", "2024-07-10"])
+    assert r.exit_code == 0 and json.loads(r.stdout)["news"]["count"] == 0
+    r = runner.invoke(app, ["ai", "events", "detect"])
+    assert r.exit_code == 0 and json.loads(r.stdout)["inserted"] == 0
+    r = runner.invoke(app, ["ai", "events", "list", "--source", "tweets"])
+    assert r.exit_code == 1
+    r = runner.invoke(app, ["ai", "filings", "list"])
+    assert r.exit_code == 0 and json.loads(r.stdout) == []
+    r = runner.invoke(app, ["ingest", "filings", "--symbols", "AR0"])
+    assert r.exit_code != 0 and "SEC_EDGAR_USER_AGENT" in str(r.exception)
