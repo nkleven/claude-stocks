@@ -341,12 +341,22 @@ class PaperTradingConfig(_Strict):
     min_closed_trades: int = Field(default=50, ge=30)
 
 
+class StrategyEntry(_Strict):
+    """One strategy's switch and parameters. Parameters are validated against the
+    strategy's own schema when strategies are built (process start), so a typo or
+    an out-of-range value stops the process instead of being ignored."""
+
+    enabled: bool = True
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 class TradingConfig(_Strict):
     universe: UniverseConfig
     data: DataConfig = Field(default_factory=DataConfig)
     risk: RiskConfig = Field(default_factory=RiskConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     paper_trading: PaperTradingConfig = Field(default_factory=PaperTradingConfig)
+    strategies: dict[str, StrategyEntry] = Field(default_factory=dict)
 
 
 class LoadedTradingConfig(BaseModel):
@@ -369,7 +379,8 @@ def load_trading_config(path: Path | str) -> LoadedTradingConfig:
     try:
         config = TradingConfig.model_validate(raw)
     except ValidationError as exc:
-        raise ConfigurationError(f"invalid trading config {p}:\n{_format_errors(exc)}") from None
+        details = format_validation_errors(exc)
+        raise ConfigurationError(f"invalid trading config {p}:\n{details}") from None
     return LoadedTradingConfig(
         config=config, path=str(p), sha256=hashlib.sha256(raw_bytes).hexdigest()
     )
@@ -383,13 +394,13 @@ def load_settings(**overrides: Any) -> Settings:
     try:
         return Settings(**overrides)
     except ValidationError as exc:
-        message = _format_errors(exc)
+        message = format_validation_errors(exc)
         if "TRADING_MODE=live" in message:
             raise LiveTradingNotAuthorizedError(message) from None
         raise ConfigurationError(f"invalid settings:\n{message}") from None
 
 
-def _format_errors(exc: ValidationError) -> str:
+def format_validation_errors(exc: ValidationError) -> str:
     lines = []
     for err in exc.errors(include_input=False, include_url=False, include_context=False):
         loc = ".".join(str(part) for part in err["loc"]) or "(root)"

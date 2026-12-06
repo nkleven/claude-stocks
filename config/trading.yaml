@@ -90,3 +90,90 @@ paper_trading:
   # Minimum paper track record before live trading can even be requested.
   min_trading_days: 60
   min_closed_trades: 50
+
+# Strategies propose signals only; every signal must pass the risk engine before
+# anything is traded. Parameters are validated against each strategy's schema at
+# startup (unknown keys or out-of-range values stop the process) and hashed into
+# every stored signal. All values below are the documented defaults, listed
+# explicitly so changes are deliberate and visible in review. None of these
+# defaults has been shown to be profitable; Phase 3 backtests evaluate them.
+strategies:
+  momentum:
+    enabled: true
+    params:
+      lookback: 126          # ~6 months of daily bars
+      skip: 21               # ignore the most recent month (short-term reversal)
+      min_return: 0.10
+      trend_sma: 200
+      rsi_period: 14
+      rsi_overbought: 75
+      rsi_oversold: 25
+      atr_period: 14
+      stop_atr: 2.5
+      reward_risk: 2.0
+  trend_following:
+    enabled: true
+    params:
+      fast: 50
+      slow: 200
+      slope_window: 20
+      adx_period: 14
+      adx_threshold: 25
+      atr_period: 14
+      stop_atr: 3.0
+      reward_risk: 2.0
+  ma_crossover:
+    enabled: true
+    params:
+      fast: 20
+      slow: 50
+      average: sma           # sma | ema
+      min_relative_volume: 0.0   # 0 disables the volume filter
+      volume_period: 20
+      atr_period: 14
+      stop_atr: 2.0
+      reward_risk: 2.0
+  breakout:
+    enabled: true
+    params:
+      channel: 20
+      volume_period: 20
+      min_relative_volume: 1.5
+      max_extension_atr: 1.5
+      atr_period: 14
+      stop_atr: 2.0
+      reward_risk: 2.0
+  mean_reversion:
+    enabled: true
+    params:
+      bb_period: 20
+      bb_k: 2.0
+      rsi_period: 14
+      rsi_oversold: 30
+      rsi_overbought: 70
+      trend_sma: 200
+      min_reward_risk: 1.0   # target is the middle band
+      atr_period: 14
+      stop_atr: 2.0
+  relative_strength:
+    enabled: true
+    params:
+      lookback: 63           # ~3 months
+      top_n: 3
+      bottom_n: 3
+      trend_sma: 50
+      min_universe: 5
+      atr_period: 14
+      stop_atr: 2.5
+      reward_risk: 2.0
+  volume:
+    enabled: true
+    params:
+      volume_period: 20
+      min_relative_volume: 2.0
+      close_location: 0.75
+      obv_sma: 20
+      trend_sma: 50
+      atr_period: 14
+      stop_atr: 2.0
+      reward_risk: 2.0

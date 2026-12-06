@@ -20,6 +20,9 @@ from backend.data.providers.registry import ProviderRegistry, build_registry
 from backend.data.service import MarketDataService
 from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database
+from backend.strategies.base import Strategy
+from backend.strategies.registry import build_strategies
+from backend.strategies.service import SignalService
 
 log = get_logger(__name__)
 
@@ -36,6 +39,8 @@ class AppContainer:
     ingestion: IngestionService
     market_data: MarketDataService
     jobs: JobManager
+    strategies: list[Strategy]
+    signals: SignalService
 
     @classmethod
     def build(
@@ -62,8 +67,22 @@ class AppContainer:
         ingestion = IngestionService(db, registry, trading.config, clock, calendar, cache)
         market_data = MarketDataService(db, registry, trading.config, clock, calendar, cache)
         jobs = jobs or JobManager(cache, clock)
+        # Invalid strategy names or parameters stop the process here (ConfigurationError).
+        strategies = build_strategies(trading.config.strategies)
+        signals = SignalService(db, trading, strategies, clock, calendar, cache)
         return cls(
-            settings, trading, clock, calendar, db, cache, registry, ingestion, market_data, jobs
+            settings,
+            trading,
+            clock,
+            calendar,
+            db,
+            cache,
+            registry,
+            ingestion,
+            market_data,
+            jobs,
+            strategies,
+            signals,
         )
 
     def record_startup(self, component: str) -> None:
@@ -77,6 +96,7 @@ class AppContainer:
             "trading_config_path": self.trading.path,
             "trading_config_sha256": self.trading.sha256,
             "providers": sorted(self.registry.providers),
+            "strategies": {s.name: f"{s.version}:{s.params_hash[:12]}" for s in self.strategies},
         }
         try:
             with self.db.session() as s:
