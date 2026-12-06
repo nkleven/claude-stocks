@@ -259,3 +259,31 @@ def store_frame(db, symbol: str, frame, now: datetime, provider: str = "syntheti
         inst = InstrumentRepository(s).get_or_create(symbol, now)
         available = [a.to_pydatetime() for a in frame["available_at"]]
         return BarRepository(s).upsert(inst.id, bars, available, now)
+
+
+def ar1_frame(
+    calendar: TradingCalendar,
+    count: int,
+    *,
+    phi: float,
+    seed: int = 1,
+    start: date = date(2018, 1, 2),
+    volatility: float = 0.015,
+):
+    """Daily bars whose log returns follow an AR(1) process, r[t] = phi * r[t-1] + noise
+    (SYNTHETIC, test use only).
+
+    With ``phi != 0`` the next return is partly predictable from the last one, so a
+    model *should* find out-of-sample skill: used to check that the training
+    pipeline can detect a real (injected) effect, never as evidence about markets.
+    """
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    noise = rng.normal(0.0, volatility, count)
+    returns = np.zeros(count)
+    for t in range(1, count):
+        returns[t] = phi * returns[t - 1] + noise[t]
+    closes = 100.0 * np.exp(np.cumsum(returns))
+    volumes = rng.integers(500_000, 3_000_000, count).astype(float)
+    return frame_from_closes(closes, calendar, start=start, volumes=volumes)

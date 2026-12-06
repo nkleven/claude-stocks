@@ -58,9 +58,43 @@ def test_live_env_vars(monkeypatch):
 
 def test_production_requires_jwt_secret():
     with pytest.raises(ConfigurationError, match="JWT_SECRET"):
-        settings(environment="production")
-    s = settings(environment="production", jwt_secret="x" * 40)
+        settings(environment="production", model_signing_key="m" * 32)
+    s = settings(environment="production", jwt_secret="x" * 40, model_signing_key="m" * 32)
     assert s.effective_jwt_secret() == "x" * 40
+
+
+def test_production_requires_a_model_signing_key():
+    with pytest.raises(ConfigurationError, match="MODEL_SIGNING_KEY"):
+        settings(environment="production", jwt_secret="x" * 40)
+    with pytest.raises(ConfigurationError, match="MODEL_SIGNING_KEY") as exc:
+        settings(environment="production", jwt_secret="x" * 40, model_signing_key="shortkey123")
+    assert "shortkey123" not in str(exc.value)
+    s = settings(environment="production", jwt_secret="x" * 40, model_signing_key="m" * 32)
+    assert s.effective_model_signing_key() == (b"m" * 32, True)
+    assert "m" * 32 in s.secret_values() and "m" * 32 not in repr(s)
+
+
+def test_development_uses_an_ephemeral_model_signing_key():
+    key, persistent = settings().effective_model_signing_key()
+    assert persistent is False and len(key) == 32
+    assert settings(model_signing_key="").effective_model_signing_key() == (key, False)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["Example Corp ops@example.com", "  Jane Doe jane.doe@example.org  "],
+)
+def test_sec_edgar_user_agent_accepted(value):
+    assert settings(sec_edgar_user_agent=value).sec_edgar_user_agent == value.strip()
+
+
+@pytest.mark.parametrize(
+    "value", ["Example Corp", "ops@example", "Name \u00e9 ops@example.com", "x@y.z\nInjected: 1"]
+)
+def test_sec_edgar_user_agent_needs_a_contact_address(value):
+    with pytest.raises(ConfigurationError, match="SEC_EDGAR_USER_AGENT"):
+        settings(sec_edgar_user_agent=value)
+    assert settings(sec_edgar_user_agent="").sec_edgar_user_agent is None
 
 
 def test_validation_errors_never_contain_secret_values():
@@ -163,6 +197,40 @@ def test_backtest_settings_validated(tmp_path, path, value):
     node = data["backtest"]
     for key in path[:-1]:
         node = node[key]
+    node[path[-1]] = value
+    with pytest.raises(ConfigurationError):
+        load_trading_config(_write(tmp_path, data))
+
+
+def test_repository_ai_section_matches_documented_defaults():
+    from backend.core.config import AIConfig
+
+    cfg = load_trading_config(DEFAULT_TRADING_CONFIG).config.ai
+    assert cfg == AIConfig()
+    assert cfg.validation.allow_synthetic_data is False
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("walk_forward", "n_splits"), 1),
+        (("walk_forward", "embargo_sessions"), -1),
+        (("calibration", "method"), "magic"),
+        (("calibration", "holdout_fraction"), 0.9),
+        (("validation", "min_fold_win_rate"), 0.4),  # must beat the baseline in most folds
+        (("validation", "max_plausible_auc"), 0.5),
+        (("validation", "min_skill"), -0.1),  # a model worse than the baseline never passes
+        (("sec_edgar", "requests_per_second"), 20),  # SEC fair-access limit is 10/s
+        (("default_horizons", "profit"), 5),
+        (("feature_set",), "everything"),
+        (("validation", "alow_synthetic_data"), True),  # typo: unknown key
+    ],
+)
+def test_ai_settings_validated(tmp_path, path, value):
+    data = _base()
+    node = data.setdefault("ai", {})
+    for key in path[:-1]:
+        node = node.setdefault(key, {})
     node[path[-1]] = value
     with pytest.raises(ConfigurationError):
         load_trading_config(_write(tmp_path, data))

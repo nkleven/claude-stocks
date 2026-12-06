@@ -780,3 +780,215 @@ class RiskStatusOut(BaseModel):
     limits: dict[str, Any]
     config_sha256: str
     changed: bool | None = None
+
+
+# -- Phase 5: models, sentiment, events, filings ------------------------------------------
+
+
+class TrainModelRequest(BaseModel):
+    """Train a model and store it as a candidate. Nothing is used until an
+    administrator approves and promotes it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target: Literal["direction", "volatility", "trend", "momentum"]
+    algorithm: Literal["baseline", "logistic", "ridge", "gbm"]
+    start: date
+    end: date
+    horizon: int | None = Field(default=None, ge=1, le=126)
+    symbols: list[str] | None = Field(default=None, description="Defaults to the universe.")
+    params: dict[str, Any] | None = None
+    calibration: Literal["auto", "isotonic", "platt", "none"] | None = None
+    feature_set: Literal["tech-v1", "tech-sent-v1"] | None = None
+
+    @field_validator("symbols")
+    @classmethod
+    def _symbols(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        if not values or len(values) > 5000:
+            raise ValueError("symbols must contain 1-5000 tickers")
+        return [normalize_symbol(v) for v in values]
+
+
+class ModelSummaryOut(BaseModel):
+    id: int
+    name: str
+    version: int
+    target: str
+    kind: str
+    horizon: int
+    algorithm: str
+    feature_set: str
+    status: Literal["candidate", "approved", "production", "retired"]
+    calibrated: bool
+    calibration_method: str | None
+    output: str
+    validation_passed: bool
+    primary_metric: str | None
+    skill: float | None
+    synthetic_data: bool
+    trained_as_of: datetime
+    created_by: str
+    created_at: datetime
+    approved_by: str | None
+    promoted_by: str | None
+    promoted_at: datetime | None
+    retired_at: datetime | None
+
+
+class ModelEventOut(BaseModel):
+    action: str
+    from_status: str | None
+    to_status: str
+    actor: str
+    reason: str | None
+    details: dict[str, Any]
+    ts: datetime
+
+
+class ComparisonOut(BaseModel):
+    id: int
+    name: str
+    challenger_id: int
+    champion_id: int | None
+    primary_metric: str
+    challenger_loss: float
+    champion_loss: float | None
+    baseline_loss: float
+    improvement: float | None
+    challenger_better: bool
+    rows: int
+    folds: int
+    data: dict[str, Any]
+    details: dict[str, Any]
+    created_by: str
+    created_at: datetime
+
+
+class ModelOut(ModelSummaryOut):
+    spec: dict[str, Any]
+    data: dict[str, Any]
+    evaluation: dict[str, Any]
+    validation: dict[str, Any]
+    final_fit: dict[str, Any]
+    explain: dict[str, Any]
+    library_versions: dict[str, Any]
+    artifact_sha256: str
+    approved_at: datetime | None
+    approval_reason: str | None
+    retired_by: str | None
+    retired_reason: str | None
+    replaces_id: int | None
+    warnings: list[str]
+    events: list[ModelEventOut]
+    comparisons: list[ComparisonOut] = Field(default_factory=list)
+
+
+class PredictionOut(BaseModel):
+    symbol: str
+    as_of: datetime
+    bar_ts: datetime
+    model: dict[str, Any]
+    target: str
+    horizon: int
+    meaning: str
+    output: str
+    calibrated: bool | None
+    probability: float | None = None
+    score: float | None = None
+    value: float | None = None
+    interval_80: list[float] | None = None
+    stale: bool
+    features: dict[str, Any]
+    explanation: dict[str, Any]
+    warnings: list[str]
+    disclaimer: str
+
+
+class SentimentOut(BaseModel):
+    symbol: str
+    as_of: datetime
+    lookback_hours: int
+    half_life_hours: float
+    news: dict[str, Any]
+    articles: list[dict[str, Any]]
+    filings: list[dict[str, Any]]
+    events: list[dict[str, Any]]
+    note: str
+
+
+class EventOut(BaseModel):
+    id: int
+    symbol: str
+    event_type: str
+    direction: int
+    source: str
+    source_ref: str
+    title: str
+    occurred_at: datetime
+    available_at: datetime
+    confidence: float
+    detector_version: str
+    details: dict[str, Any]
+
+
+class FilingOut(BaseModel):
+    id: int
+    symbol: str
+    cik: str
+    accession_number: str
+    form: str
+    items: list[str]
+    filing_date: date
+    report_date: date | None
+    accepted_at: datetime
+    available_at: datetime
+    primary_document: str | None
+    document_url: str | None
+    description: str | None
+    sentiment: dict[str, Any] | None
+
+
+class ModelDecisionRequest(BaseModel):
+    """Approving, promoting, retiring and rolling back a model change what strategies
+    may use: each needs a reason and an explicit confirmation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=3, max_length=500)
+    confirm: Literal[True] = Field(
+        description="must be true: acknowledges that this changes which model is used"
+    )
+
+
+class DetectEventsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    since: datetime | None = Field(default=None, description="Only sources available after this")
+
+
+class FilingsIngestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbols: list[str] | None = Field(default=None, description="Defaults to the universe.")
+    forms: list[str] | None = Field(default=None, max_length=50)
+
+    @field_validator("symbols")
+    @classmethod
+    def _symbols(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        if not values or len(values) > 500:
+            raise ValueError("symbols must contain 1-500 tickers")
+        return [normalize_symbol(v) for v in values]
+
+    @field_validator("forms")
+    @classmethod
+    def _forms(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        for v in values:
+            if not 1 <= len(v) <= 16 or not all(c.isalnum() or c in " -/" for c in v):
+                raise ValueError(f"invalid form type {v!r}")
+        return values

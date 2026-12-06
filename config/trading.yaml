@@ -213,3 +213,45 @@ backtest:
       min_oos_sharpe: 0.0
       max_sharpe_degradation: 0.5  # reject if OOS Sharpe < mean IS Sharpe x (1 - 0.5)
       max_oos_drawdown_pct: 0.20
+
+# Prediction models and text analysis (Phase 5). Research outputs only: a model is
+# never used by anything until an administrator approves it (after it passed every
+# validation check below) and promotes it (after it beat the current production
+# model on identical data). Model outputs are inputs to strategies; every order
+# still passes the risk engine, and nothing here can change a risk limit.
+# Training never changes this file. See docs/ML.md.
+ai:
+  feature_set: tech-v1             # tech-v1 | tech-sent-v1 (adds news sentiment features)
+  default_horizons:                # sessions ahead, per target
+    direction: 5
+    volatility: 10
+    trend: 10
+    momentum: 20
+  max_training_symbols: 500
+  seed: 7                          # fixed, so retraining on the same data is reproducible
+  walk_forward:                    # purged walk-forward validation
+    n_splits: 5
+    min_train_sessions: 252        # ~1 year before the first test block
+    test_sessions: 63              # ~3 months per test block
+    embargo_sessions: 5            # dropped before each test block, after purging
+  calibration:                     # always fitted on held-out data, never on training rows
+    method: auto                   # auto | isotonic | platt | none (none is labelled uncalibrated)
+    holdout_fraction: 0.2
+    isotonic_min_samples: 1000     # auto uses Platt scaling below this
+    reliability_bins: 10
+  validation:                      # every check must pass before approval is possible
+    min_oos_samples: 500
+    min_skill: 0.0                 # must beat the baseline out of sample (1 - loss / baseline loss)
+    min_fold_win_rate: 0.6         # ... in at least 60% of folds
+    max_plausible_auc: 0.75        # higher daily-direction AUC is treated as suspected leakage
+    max_calibration_error: 0.05    # expected calibration error (probabilities)
+    allow_synthetic_data: false    # NEVER true outside tests and demos
+  min_challenger_improvement: 0.0  # fraction of the champion's loss a challenger must beat it by
+  sentiment:
+    lookback_hours: 72
+    half_life_hours: 24.0          # exponential decay of older articles
+  sec_edgar:                       # needs SEC_EDGAR_USER_AGENT (see .env.example)
+    forms: ["8-K", "10-Q", "10-K", "6-K", "20-F", "S-4", "SC 13D"]
+    requests_per_second: 5.0       # SEC fair-access limit is 10
+    document_forms: ["8-K"]        # documents downloaded and scored for sentiment
+    max_document_bytes: 2000000

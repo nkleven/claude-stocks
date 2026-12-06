@@ -1,5 +1,5 @@
 # Local / single-host deployment. Usage (from the repository root):
-#   cp .env.example .env   # then set POSTGRES_PASSWORD, JWT_SECRET and provider keys
+#   cp .env.example .env   # then set POSTGRES_PASSWORD, JWT_SECRET, MODEL_SIGNING_KEY and provider keys
 #   docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 #   docker compose --env-file .env -f docker/docker-compose.yml run --rm api create-user admin --role admin
 # (--env-file is needed because Compose otherwise looks for .env next to this file.)

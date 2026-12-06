@@ -34,6 +34,7 @@ from backend.core.enums import (
 )
 from backend.core.errors import (
     CapabilityNotSupportedError,
+    ConfigurationError,
     ProviderAuthError,
     ProviderError,
 )
@@ -41,6 +42,7 @@ from backend.core.logging import get_logger, redact
 from backend.data.models import NewsItem
 from backend.data.providers.base import MarketDataProvider
 from backend.data.providers.registry import ProviderRegistry
+from backend.data.providers.sec_edgar import USER_AGENT_HELP, SecEdgarClient, document_url
 from backend.data.quality import classify_feed_type, missing_sessions
 from backend.data.validation import ValidationIssue, validate_bars
 from backend.database.repositories.market import (
@@ -56,6 +58,7 @@ from backend.database.repositories.system import (
     AuditRepository,
     IngestionRunRepository,
 )
+from backend.database.repositories.text import SecFilingRepository
 from backend.database.session import Database
 
 log = get_logger(__name__)
@@ -126,6 +129,7 @@ class IngestionService:
         clock: Clock,
         calendar: TradingCalendar,
         cache: Cache | None = None,
+        edgar: Callable[[], SecEdgarClient] | None = None,
     ):
         self.db = db
         self.registry = registry
@@ -133,13 +137,15 @@ class IngestionService:
         self.clock = clock
         self.calendar = calendar
         self.cache = cache
+        # Builds an EDGAR client; None when SEC_EDGAR_USER_AGENT is not configured.
+        self.edgar = edgar
 
     # -- run lifecycle ---------------------------------------------------------------
 
     def _run(
         self,
         dataset: Dataset,
-        provider: MarketDataProvider,
+        provider: MarketDataProvider | SecEdgarClient,
         parameters: dict[str, Any],
         triggered_by: str,
         work: Callable[[IngestionResult], None],
@@ -153,7 +159,7 @@ class IngestionService:
     def _execute(
         self,
         dataset: Dataset,
-        provider: MarketDataProvider,
+        provider: MarketDataProvider | SecEdgarClient,
         parameters: dict[str, Any],
         triggered_by: str,
         work: Callable[[IngestionResult], None],
@@ -548,3 +554,68 @@ class IngestionService:
             work,
             f"ingest:instruments:{prov.name}",
         )
+
+    # -- SEC filings -----------------------------------------------------------------
+
+    def edgar_client(self) -> SecEdgarClient:
+        if self.edgar is None:
+            raise ConfigurationError(USER_AGENT_HELP)
+        return self.edgar()
+
+    def ingest_filings(
+        self,
+        symbols: Sequence[str],
+        *,
+        forms: Sequence[str] | None = None,
+        triggered_by: str = "system",
+    ) -> IngestionResult:
+        """Filing metadata (form, items, acceptance time, primary document) from EDGAR's
+        recent-filings list of each symbol's company. Documents are not stored."""
+        symbols = [normalize_symbol(s) for s in symbols]
+        cfg = self.config.ai.sec_edgar
+        wanted = set(forms or cfg.forms)
+        client = self.edgar_client()
+        params = {"symbols": symbols, "forms": sorted(wanted)}
+
+        def work(result: IngestionResult) -> None:
+            def handle(symbol: str) -> None:
+                cik = client.cik_for(symbol)
+                if cik is None:
+                    result.warn("no_cik", f"{symbol} is not in EDGAR's ticker list", symbol)
+                    return
+                filings = client.recent_filings(cik, wanted)
+                result.rows_received += len(filings)
+                now = self.clock.now()
+                with self.db.session() as s:
+                    inst = InstrumentRepository(s).get_or_create(symbol, now)
+                    rows = [
+                        {
+                            "instrument_id": inst.id,
+                            "cik": f.cik,
+                            "accession_number": f.accession_number,
+                            "form": f.form,
+                            "filing_date": f.filing_date,
+                            "report_date": f.report_date,
+                            "accepted_at": f.accepted_at,
+                            "available_at": f.available_at,
+                            "items": list(f.items),
+                            "primary_document": f.primary_document,
+                            "document_url": document_url(client.base_url, f),
+                            "description": f.description,
+                            # "sentiment" is left out: SQL NULL until scored (a Python
+                            # None would be stored as JSON null).
+                            "ingested_at": now,
+                            "updated_at": now,
+                        }
+                        for f in filings
+                    ]
+                    result.rows_inserted += SecFilingRepository(s).upsert(rows)
+
+            self._for_each_symbol(result, symbols, handle)
+
+        try:
+            return self._run(
+                Dataset.FILINGS, client, params, triggered_by, work, "ingest:filings:sec_edgar"
+            )
+        finally:
+            client.close()

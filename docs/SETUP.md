@@ -12,8 +12,9 @@
 
 ```bash
 cp .env.example .env
-# Edit .env: set POSTGRES_PASSWORD, JWT_SECRET (>= 32 chars) and any provider keys.
-python -c "import secrets; print(secrets.token_urlsafe(48))"   # a JWT_SECRET
+# Edit .env: set POSTGRES_PASSWORD, JWT_SECRET and MODEL_SIGNING_KEY (each >= 32
+# chars, different values) and any provider keys.
+python -c "import secrets; print(secrets.token_urlsafe(48))"   # run once per secret
 
 docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 docker compose --env-file .env -f docker/docker-compose.yml run --rm api create-user admin --role admin
@@ -23,7 +24,7 @@ curl http://127.0.0.1:8000/ready
 The stack runs PostgreSQL, Redis, a one-shot `migrate` service and the API (bound to
 `127.0.0.1:8000`; put a TLS reverse proxy in front for remote access). The image runs
 as a non-root user with `ENVIRONMENT=production`, which refuses to start without
-`JWT_SECRET`. Any CLI command can be run in the container:
+`JWT_SECRET` and `MODEL_SIGNING_KEY`. Any CLI command can be run in the container:
 
 ```bash
 docker compose --env-file .env -f docker/docker-compose.yml run --rm api ingest bars --symbols SPY,AAPL
@@ -206,6 +207,45 @@ the latest stored daily bars; it never places an order and never sets or clears
 a halt. Halts trip automatically from account snapshots, which the Phase 6
 broker integration records; until then use the kill switch to stop trading.
 
+## Prediction models, sentiment and filings
+
+Research outputs only; details, the validation gate and limitations are in
+[ML.md](ML.md). Two settings in `.env`:
+
+* `MODEL_SIGNING_KEY` (>= 32 characters, required in production) signs stored
+  models; a model whose signature does not verify is never loaded. Keep it
+  stable and secret: changing it makes every stored model unloadable (retrain),
+  and anyone holding it plus database write access could plant a model.
+* `SEC_EDGAR_USER_AGENT` enables SEC EDGAR filings. The SEC requires a name and
+  a contact e-mail address, e.g. `Example Corp ops@example.com`; no account or
+  key is needed.
+
+```bash
+trading ingest bars --start 2015-01-02                     # real bars first
+trading ai train direction logistic --start 2016-01-04 --end 2024-06-28 --horizon 5
+trading ai model 1                                         # evaluation and validation checks
+trading ai approve 1 --reason "reviewed"                   # admin; type APPROVE 1
+trading ai compare 1                                       # vs the production model or baseline
+trading ai promote 1 --reason "beats champion"             # admin; type PROMOTE 1
+trading ai predict AAPL --name direction-5d
+trading ai rollback direction-5d --reason "..."            # admin; type ROLLBACK direction-5d
+
+trading ingest news --start 2024-06-01 && trading ai sentiment score
+trading ingest filings --symbols AAPL,MSFT && trading ai filings score
+trading ai events detect && trading ai sentiment show AAPL
+```
+
+Training and comparisons use every CPU core (gradient boosting and BLAS) and run
+one at a time per process. If more than one process may train at once (the API
+and a CLI command, several API replicas), give each a share of the cores with
+`OMP_NUM_THREADS` (e.g. `2` for two processes on 4 cores): oversubscribed
+gradient boosting slowed down more than 20-fold in testing.
+
+Most model specifications should be expected to fail validation on real daily
+data; a failed candidate stays in the registry and cannot be approved. Nothing
+is promoted, retrained or used automatically, and no model output can change a
+risk limit.
+
 ## Tests
 
 ```bash
@@ -233,3 +273,13 @@ paths. They are not market data and are never written outside test databases.
 | backtest `end ... is after the last completed session` | backtests use completed sessions only; pick an earlier end date |
 | walk-forward `needs at least N sessions` | widen the range or pass smaller `--train` / `--test` |
 | warning `fewer than the N bars the strategy needs at the start` | ingest more history before the start date; early decisions were HOLD |
+| `MODEL_SIGNING_KEY of at least 32 characters is required in production` | set `MODEL_SIGNING_KEY` (keep it stable) |
+| warning `MODEL_SIGNING_KEY is not set` (development) | models trained by this process cannot be loaded after it exits; set the key |
+| `model artifact signature does not verify` | the model was signed with another key (or tampered); retrain it with the current key |
+| `model was trained with scikit-learn X` | the installed version changed; retrain the model |
+| training `walk-forward validation needs at least N sessions` | widen the range or lower `ai.walk_forward` sizes |
+| approve `failed validation` | intended: the model did not pass every check (`trading ai model ID` lists them) |
+| promote `no comparison against champion N` | run `trading ai compare ID` first (comparisons older than the champion's promotion do not count) |
+| `SEC EDGAR requires SEC_EDGAR_USER_AGENT` | set `SEC_EDGAR_USER_AGENT` to a name and contact e-mail |
+| training or a comparison seems to hang, every core busy | another process is training at the same time; set `OMP_NUM_THREADS` per process so their sum is at most the number of cores |
+| `no production model for direction-5d` | none promoted yet, or it was retired; predictions never fall back to candidates |

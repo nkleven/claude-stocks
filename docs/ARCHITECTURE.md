@@ -88,7 +88,8 @@ backend/
                   walk-forward, provenance report, backtest service
   risk/           (Phase 4) pure risk engine and its value objects, sealed approvals,
                   risk service (kill switch, halts, account snapshots, dry runs)
-  ai/             (Phase 5) features, ML models, calibration, sentiment, model registry
+  ai/             (Phase 5) features, labels, purged walk-forward training, calibration,
+                  model registry, predictions, sentiment, event detection
   brokerages/     broker interface (Phase 4); Alpaca adapter, simulated broker (Phase 6)
   execution/      order gateway: the only caller of a broker (Phase 4); order manager,
                   reconciliation, paper trading loop (Phase 6)
@@ -99,7 +100,6 @@ config/           trading.yaml: universe, providers, risk limits, schedule (no s
 docker/           Dockerfile, docker-compose.yml, entrypoint
 docs/             this document, roadmap, risks, setup, data providers
 frontend/         (Phase 7) Next.js + TypeScript dashboard
-models/           (Phase 5) serialized model artifacts (registry metadata lives in Postgres)
 tests/            unit/, integration/, api/ ... ; fixtures are synthetic and labelled as such
 ```
 
@@ -362,27 +362,48 @@ Details, every check and its limits: [RISK_ENGINE.md](RISK_ENGINE.md).
   minting or the risk service; only the gateway calls `submit_order`; only the
   approval module builds approvals; the backtester sizes through the engine.
 
-### 4.8 AI layer (Phase 5)
+### 4.8 AI layer (Phase 5) — implemented
 
-* Features built from point-in-time data only; labels are forward returns
-  computed strictly after the feature timestamp, with a purge/embargo gap in
-  cross-validation.
-* Models: gradient boosting (XGBoost) and logistic baselines for direction
-  probability; volatility regression; optional PyTorch sequence model only if
-  it beats the baselines out of sample. Probabilities are calibrated
-  (isotonic / Platt) on held-out data and reported with Brier score and
-  reliability curves; uncalibrated scores are never presented as
-  probabilities.
-* Sentiment: provider sentiment where available plus a local NLP classifier
-  (finance-tuned transformer or lexicon fallback) over news, earnings and
-  filings; event detection for earnings, guidance changes, M&A, analyst
-  revisions.
-* Model registry: versioned artifacts with training data range, features,
-  metrics and status (`candidate` → `approved` → `production` → `retired`);
-  promotion requires a champion/challenger comparison and an admin approval;
-  rollback is a status change.
-* AI output enters strategies as features or as a filter; it never reaches
-  the broker without passing the risk engine.
+Details, validation rules and limitations: `docs/ML.md`.
+
+* **Features** (`ai/features.py`): versioned sets (`tech-v1`, `tech-sent-v1`)
+  computed from bars cut at `as_of` before anything is computed; fixed windows
+  only (no EMA/Wilder), so training and prediction compute identical values.
+  Sentiment features use only articles available at the bar's `available_at`.
+* **Labels** (`ai/labels.py`): direction, volatility, trend
+  continuation/reversal and risk-adjusted momentum, trading at the next open;
+  each label records when its window ends and when that was known.
+* **Validation** (`ai/splits.py`, `ai/training.py`): purged walk-forward
+  folds with an embargo; calibration on a purged held-out tail of each
+  training window; every metric is out of sample and compared with a baseline
+  fitted on the same window. A validation gate (skill vs baseline, fold
+  consistency, calibration error, AUC plausibility as a leakage alarm, real
+  data) decides whether a model *may* be approved.
+* **Models** (`ai/estimators.py`): baselines (base rate; mean; volatility
+  persistence), logistic/ridge, scikit-learn histogram gradient boosting
+  (instead of the XGBoost originally planned; see ML.md §5). Classifier outputs
+  are calibrated (Platt / bounded isotonic) or labelled "uncalibrated score"
+  and refused approval.
+* **Registry** (`ai/service.py`, tables `ml_models`, `ml_model_events`,
+  `ml_model_comparisons`): `candidate` → `approved` (admin, passed checks only)
+  → `production` (admin, won a champion/challenger comparison on identical
+  rows and folds) → `retired`; rollback restores the replaced champion. Database
+  constraints repeat the rules (approved/production only if validated; one
+  production model per family). Artifacts are pickled, HMAC-signed with
+  `MODEL_SIGNING_KEY` and verified before loading.
+* **Predictions** return a calibrated probability, a labelled score, or a value
+  with an 80 % interval, plus staleness, feature values, an explanation,
+  warnings and a disclaimer. Only production models are used by name.
+* **Text** (`ai/sentiment.py`, `ai/events.py`, `ai/text.py`): provider
+  sentiment plus a transparent finance lexicon (`lex-v1`, no transformer
+  bundled); point-in-time decayed symbol sentiment; rule-based event detection
+  over headlines, earnings records and SEC filings (`rules-v1`); SEC EDGAR
+  filing ingestion (`data/providers/sec_edgar.py`) and filing-document scoring.
+* **Boundaries**: `backend.ai` cannot reach any risk module, strategies, the
+  backtest engine, the API, brokers or the gateway (architecture tests), and the
+  data layer does not depend on it. Nothing is promoted, retrained or retuned
+  automatically. Model outputs are not yet consumed by strategies; when they
+  are, they enter as features or filters and orders still pass the risk engine.
 
 ### 4.9 Brokerage and execution (Phase 6)
 
@@ -478,3 +499,6 @@ re-promoting the previous version.
 | Prices in DB | `NUMERIC` (returned as float for analytics) | exact storage; money accounting (Phase 6) uses `Decimal` end to end |
 | Job coordination | Redis locks + single active worker | prevents double ingestion and double order submission |
 | Index data | ETF proxies | universally available, tradable, same pipeline |
+| ML library | scikit-learn only (incl. histogram gradient boosting) | one pinned dependency; deterministic; no native GPU stack; artifacts tied to one version |
+| Model artifacts | signed pickles in PostgreSQL | backed up with the registry; HMAC verified before unpickling; no shared file volume |
+| Local sentiment | finance lexicon with negation | transparent and auditable; no model download; replaceable by a transformer behind the same interface |

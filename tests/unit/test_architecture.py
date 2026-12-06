@@ -9,7 +9,10 @@ convention:
 * only the order gateway imports broker code or calls ``submit_order``;
 * only the approval module can build an ``ApprovedOrder``, and the gateway
   refuses anything that is not a valid, unexpired, unused approval;
-* the backtester sizes orders through the risk engine, not by itself.
+* the backtester sizes orders through the risk engine, not by itself;
+* model and text-analysis code (backend.ai) reaches no risk module at all, so a
+  model output cannot change a limit, a halt or the kill switch, and the data
+  layer does not depend on it.
 """
 
 from __future__ import annotations
@@ -160,6 +163,34 @@ def test_strategy_code_cannot_reach_a_broker_or_the_risk_controls():
     for module in sources:
         bad = {d for d in closure(module) if in_package(d, *forbidden)}
         assert not bad, f"{module} can reach {bad}"
+
+
+def test_ai_code_cannot_reach_risk_controls_strategies_or_the_api():
+    """Model outputs are inputs to strategies, which pass the risk engine like any
+    other signal. No chain of imports from backend.ai reaches risk code (limits,
+    halts, the kill switch, approvals), strategies, the backtester or the API."""
+    forbidden = (
+        "backend.risk",
+        "backend.database.repositories.risk",
+        "backend.execution",
+        "backend.brokerages",
+        "backend.strategies",
+        "backend.backtesting.engine",
+        "backend.api",
+        "backend.container",
+    )
+    sources = [m for m in MODULES if in_package(m, "backend.ai")]
+    assert {"backend.ai.service", "backend.ai.training", "backend.ai.text"} <= set(sources)
+    for module in sources:
+        bad = {d for d in closure(module) if in_package(d, *forbidden)}
+        assert not bad, f"{module} can reach {bad}"
+
+
+def test_the_data_layer_does_not_depend_on_ai_code():
+    for module in MODULES:
+        if in_package(module, "backend.data", "backend.database", "backend.core"):
+            bad = {d for d in closure(module) if in_package(d, "backend.ai")}
+            assert not bad, f"{module} can reach {bad}"
 
 
 def test_the_backtester_cannot_reach_a_broker_either():

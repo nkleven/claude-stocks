@@ -11,7 +11,7 @@ as done only when it is implemented **and** tested. Status values:
 | 2 | Technical indicators and initial strategies | done (see [report](#phase-2-report)) |
 | 3 | Backtesting and performance analytics | done (see [report](#phase-3-report)) |
 | 4 | Risk management and position sizing | done (see [report](#phase-4-report)) |
-| 5 | AI prediction and sentiment analysis | not started |
+| 5 | AI prediction and sentiment analysis | done (see [report](#phase-5-report)) |
 | 6 | Paper trading and brokerage integration | not started |
 | 7 | Web dashboard and notifications | not started |
 | 8 | Optimization, security hardening, monitoring, deployment | not started |
@@ -512,3 +512,157 @@ takes almost all the time.
 - **One account per deployment:** the kill switch and halt are global.
 - **No market data has been used.** As in earlier phases, every test uses
   synthetic prices; nothing here says anything about profitability.
+
+---
+
+## Phase 5 report
+
+Completed 2026-12-06. Design, validation rules and limitations are in
+[ML.md](ML.md). **Every model result below comes from synthetic data**; no
+model has been trained on market data, and nothing here says any model would
+be profitable.
+
+**Built**
+- Point-in-time feature store (`backend/ai/features.py`): versioned sets
+  `tech-v1` (20 fixed-window technical features) and `tech-sent-v1` (+ decayed
+  news sentiment and article count). Bars are cut at `as_of` before anything is
+  computed; no recursive smoothing, so training and serving compute identical
+  values from any history start.
+- Labels (`labels.py`) for direction, volatility, trend continuation/reversal and
+  risk-adjusted momentum, trading at the next open, each with its label-end time.
+- Purged, embargoed walk-forward folds and a purged calibration holdout
+  (`splits.py`); evaluation against a baseline fitted on the same window
+  (`training.py`); baselines, logistic/ridge and scikit-learn histogram gradient
+  boosting (`estimators.py`); Platt and bounded isotonic calibration, log loss,
+  Brier, AUC, ECE, reliability tables, regression metrics and residual
+  quantiles (`metrics.py`).
+- A validation gate of eight named checks, including AUC plausibility as a
+  leakage alarm and a refusal of synthetic training data (overridable only by
+  `ai.validation.allow_synthetic_data`, `false` in the shipped config).
+- Model registry (`service.py`, migration 0005: `ml_models`, `ml_model_events`,
+  `ml_model_comparisons`): candidate → approved → production → retired;
+  champion/challenger comparison on identical rows and folds; admin-only
+  approval, promotion, retirement and rollback with reason and confirmation;
+  database CHECK constraints and a partial unique index repeat the rules.
+  Artifacts are pickled, signed (HMAC-SHA256, `MODEL_SIGNING_KEY`, required in
+  production) and verified before loading; other scikit-learn versions are
+  refused.
+- Predictions with calibrated probability, labelled uncalibrated score, or value
+  with an 80 % interval; staleness; feature values with descriptions;
+  linear contributions or permutation importance; warnings and a disclaimer.
+- Text analysis (`sentiment.py`, `events.py`, `text.py`): provider sentiment and
+  a transparent finance lexicon (`lex-v1`, negation-aware, every score lists its
+  words); point-in-time decayed symbol sentiment; rule-based event detection
+  (`rules-v1`) over headlines, earnings records and SEC filings; filing-document
+  scoring that stores only the score.
+- SEC EDGAR client (`backend/data/providers/sec_edgar.py`): required
+  User-Agent (validated name + e-mail), rate limit ≤ 10 req/s, ticker → CIK,
+  recent filings, size-capped documents; acceptance times read as US/Eastern.
+  `ingest filings` stores filing metadata point in time (migration 0005:
+  `sec_filings`, `article_sentiments`, `detected_events`).
+- API (`/api/v1/ai/...`, `/api/v1/ingestion/filings`) and CLI (`trading ai ...`,
+  `trading ingest filings`); admin decisions in the CLI need a typed phrase
+  (`APPROVE 12`, `PROMOTE 12`, `RETIRE 12`, `ROLLBACK direction-5d`) and have no
+  bypass flag; prompts go to stderr so stdout stays JSON.
+- Architecture tests: `backend.ai` reaches no risk module, strategies, backtest
+  engine, API, broker or gateway; the data, database and core layers do not
+  depend on it.
+
+### Test results
+
+| Run | Result |
+|---|---|
+| `pytest` on SQLite (`-W error::ResourceWarning`) | 657 passed, 3 skipped (the 3 need Redis) |
+| `pytest` on PostgreSQL 16 + Redis 7 | 660 passed |
+| New Phase 5 tests | 120: features, labels and splits (22 unit); training, calibration, validation and signed artifacts (20 unit); sentiment, events and EDGAR parsing/client (23 unit); training, registry, predictions and fit serialization against the database (16); text analysis and EDGAR ingestion against the database with mocked HTTP (8); API (7); CLI (1); configuration (20); architecture (2); logging (1) |
+| Line coverage (`backend/`) | 94% overall; `ai/features.py` 99%, `ai/labels.py` 100%, `ai/splits.py` 98%, `ai/training.py` 98%, `ai/metrics.py` 98%, `ai/estimators.py` 99%, `ai/service.py` 97%, `ai/artifacts.py` 100%, `ai/sentiment.py` 99%, `ai/events.py` 98%, `ai/text.py` 99%, `data/providers/sec_edgar.py` 96%, `repositories/ml.py` 97%, `repositories/text.py` 95%, `routers/ai.py` 100%, `cli.py` 88% |
+| `ruff check .`, `ruff format --check .` | clean |
+| `alembic check` | no drift on PostgreSQL and SQLite; upgrade → downgrade to 0004 → upgrade clean on both, and base → head on PostgreSQL |
+| Container smoke test | see below |
+
+Container smoke test: image built from `docker/Dockerfile` (scikit-learn and
+SciPy wheels included) and run with `ENVIRONMENT=production` against PostgreSQL
+16 + Redis 7, with **synthetic** AR(1) bars (φ = −0.3, an injected effect) for 6
+symbols over 700 sessions. Without `MODEL_SIGNING_KEY` the container refused to
+start. With a config allowing synthetic data, the CLI trained a gradient-boosting
+and a logistic direction-1d model (out-of-sample log-loss skill +0.036 and
++0.033 against the base rate, both passed validation); with the image's own
+config a direction-5d model failed only the `real_data` check and its approval
+was refused (CLI and API, 409). A wrong confirmation phrase changed nothing.
+Promotion before a comparison was refused; after a won comparison against the
+baseline model 1 was promoted; model 2 then beat it on identical rows (3,834
+rows, 5 folds, improvement 0.77 %) and was promoted; a rollback restored
+model 1 with the full event history. Predictions loaded the signed artifact in
+fresh container processes (bar of the last completed session, `stale: false`;
+`stale: true` when asked "now"). Over HTTP: role checks (403), naive timestamps
+(422), missing `confirm` (422), volatility, momentum and uncalibrated direction
+models trained as jobs (the last labelled "UNCALIBRATED score: not a
+probability"), sentiment and event endpoints on an empty news table, filing
+ingestion without a User-Agent (503 with instructions) and with one but EDGAR
+unreachable from the sandbox (a recorded failed run with a `provider_error`
+issue). No errors in the server log; every action audited with its actor.
+
+Found and fixed during verification:
+- **Training jobs at INFO log level failed after storing the model**: a log call
+  passed `name` in `extra`, which `logging` reserves. Tests log at WARNING, so
+  only the container smoke test (INFO) caught it. Fixed, and a static test now
+  checks every `extra=` dict in `backend/` against the reserved attributes (it
+  fails without the fix).
+- Filings stored with a Python `None` sentiment became JSON `null`, so "unscored"
+  filings were never found; the column is now left out on insert (SQL `NULL`).
+- Isotonic calibration on small holdouts produced 0/1 probabilities and
+  negative skill; outputs are bounded to 0.01–0.99 and `auto` uses Platt scaling
+  below 1,000 holdout rows.
+- The CLI asked for the typed approval phrase before telling the operator that
+  the model had failed validation; it now refuses first.
+- **Concurrent fits oversubscribed the CPU**: running the SQLite and PostgreSQL
+  suites side by side stalled for over 10 minutes in a gradient-boosting test.
+  Two concurrent fits on 4 cores went from 6 s to more than 120 s (with 2
+  OpenMP threads each: 6.4 s). Trainings and comparisons are now serialized
+  within a process (`test_fits_run_one_at_a_time_per_process` fails without the
+  lock), and SETUP.md tells operators to set `OMP_NUM_THREADS` when several
+  processes train.
+
+Not rebuilt after the last fix: Docker Hub rate-limited (HTTP 429) every
+rebuild of the image after the first. The changed modules (`ai/service.py`, `cli.py`)
+were mounted over the installed ones in the built image for the API part of the
+smoke test (before the fit lock was added); CI rebuilds the image on push.
+
+### Acceptance criteria
+
+| Criterion | Evidence |
+|---|---|
+| Leakage tests: shuffled future | `test_shuffled_future_does_not_change_features` (permuting every bar after *t* leaves features at or before *t* unchanged, several *t*), `test_sentiment_feature_shuffled_future`, `test_features_do_not_depend_on_where_history_starts`, `test_label_uses_only_its_own_window`, `test_shuffled_labels_destroy_the_effect` (skill < 0.005, AUC < 0.53, validation fails) |
+| Leakage tests: timestamp shift | `test_timestamp_shift_hides_bars_until_available` (a bar whose `available_at` moves past the decision time is not used), `test_sentiment_features_respect_availability_and_decay`, `test_symbol_sentiment_is_point_in_time`, `test_timestamp_shifted_features_are_flagged_as_leakage` (features shifted one bar: AUC > 0.9 and the `plausibility` check fails) |
+| Labels with purge/embargo | `test_folds_are_purged_and_embargoed` (several horizons and embargoes: no training label reaches `test_start − embargo`), `test_label_ends_between_sessions_are_purged_conservatively`, `test_calibration_holdout_is_later_and_purged`, `test_direction_labels_trade_at_the_next_open` |
+| Baselines first | every evaluation reports skill against a baseline fitted on the same window; baselines cannot be approved (`test_baselines_are_not_candidates`); on random walks no model shows skill (`test_no_skill_on_a_random_walk`) |
+| Calibration metrics reported | log loss, Brier, AUC, ECE and reliability tables per fold and pooled (`test_metrics_match_reference_implementations` against scikit-learn, `test_calibration_repairs_distorted_probabilities`, `test_final_model_predicts_calibrated_probabilities`, `test_training_stores_a_validated_candidate`) |
+| Uncalibrated outputs labelled | `test_uncalibrated_models_are_labelled_and_not_eligible` and `test_candidate_and_uncalibrated_predictions_are_labelled` (output "UNCALIBRATED score: not a probability", returned as `score`, never `probability`; validation fails) |
+| Never promoted without validation and approval | service: `test_full_promotion_workflow`, `test_no_skill_cannot_be_approved`, `test_default_validation_refuses_synthetic_data`, `test_a_worse_or_equal_challenger_is_not_promoted`, `test_comparisons_must_be_newer_than_the_champion`; database: `test_database_refuses_unvalidated_or_duplicate_production` (CHECK constraints and the one-production index reject direct writes); API: `test_model_workflow_over_http`, `test_default_config_refuses_to_approve_synthetic_models`; CLI: `test_cli_ai` |
+| Model registry: versions, champion/challenger, manual approval, rollback | `test_full_promotion_workflow` (versions per family, comparison on identical folds, rollback restores the replaced champion, events and audit); `test_tampered_or_foreign_artifacts_are_never_loaded`, `test_artifacts_are_loaded_only_when_signed_intact_and_compatible` (wrong key, altered bytes, wrong checksum, foreign object, other scikit-learn version) |
+| Sentiment, event detection, EDGAR ingestion | `tests/unit/test_ai_text.py` (lexicon, negation, provider scores, decay, headline rules, earnings surprises and availability, 8-K items, EDGAR parsing, client User-Agent, rate limit and errors), `tests/integration/test_ai_text.py` (scoring once, point-in-time sentiment, filing ingestion and scoring with mocked HTTP, event detection from every source, a model with sentiment features) |
+| AI cannot override risk controls | `test_ai_code_cannot_reach_risk_controls_strategies_or_the_api`, `test_strategy_code_cannot_reach_a_broker_or_the_risk_controls`; no AI endpoint or command touches a limit |
+
+### Not verified / remaining work
+
+- **No market data has been used.** Every model result is on synthetic series.
+  On real daily data most specifications should be expected to fail validation.
+- **SEC EDGAR has not been reached live** (blocked by this environment's
+  network policy); the client follows EDGAR's documented formats and was tested
+  against mocked responses. Verify with `trading ingest filings --symbols AAPL`
+  and compare with sec.gov. Provider sentiment fields likewise come from the
+  providers' documented formats (Phase 1 status).
+- **Model outputs are not consumed by any strategy yet.** Wiring a production
+  model in as a feature or filter (still behind the risk engine) is future work.
+- **No live drift monitoring** of production models; only the stale flag.
+- **Local NLP is a lexicon**, not a language model; no transformer is bundled.
+  Headline event rules are keyword matches and will mislabel some stories.
+- **Earnings availability is estimated** from the time-of-day code; filings
+  older than EDGAR's recent-filings list (about 1,000 per company) are not read.
+- **Training runs inside the API process** (background job thread, one fit at a
+  time); a separate worker arrives with Phase 6. Several processes training at
+  once must split the cores with `OMP_NUM_THREADS`. Large universes (up to 500
+  symbols × years) are memory-bound in one process.
+- **Deviations from the plan:** scikit-learn histogram gradient boosting instead
+  of XGBoost; no PyTorch sequence model (optional in the plan); model artifacts
+  live in PostgreSQL rather than a `models/` directory.

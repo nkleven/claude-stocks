@@ -103,6 +103,7 @@ class Dataset(StrEnum):
     FINANCIALS = "financials"
     ECONOMIC = "economic"
     INSTRUMENTS = "instruments"
+    FILINGS = "filings"
 
 
 class StatementType(StrEnum):

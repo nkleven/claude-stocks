@@ -100,6 +100,21 @@ class ProviderHTTPClient:
         return urlsplit(url).path or "/"
 
     def get_json(self, url: str, params: dict[str, Any] | None = None) -> Any:
+        response = self._get(url, params)
+        try:
+            return response.json()
+        except ValueError:
+            raise ProviderError(
+                self.provider, f"invalid JSON from {self._safe_path(url)}"
+            ) from None
+
+    def get_text(self, url: str, *, max_bytes: int) -> tuple[str, bool]:
+        """The body decoded as text, cut at ``max_bytes``; and whether it was cut."""
+        body = self._get(url, None).content
+        truncated = len(body) > max_bytes
+        return body[:max_bytes].decode("utf-8", errors="replace"), truncated
+
+    def _get(self, url: str, params: dict[str, Any] | None) -> httpx.Response:
         path = self._safe_path(url)
         if not self.breaker.allow():
             raise ProviderUnavailableError(
@@ -183,7 +198,4 @@ class ProviderHTTPClient:
                 raise ProviderError(
                     self.provider, f"unexpected HTTP {status} on {path}", status_code=status
                 )
-            try:
-                return response.json()
-            except ValueError:
-                raise ProviderError(self.provider, f"invalid JSON from {path}") from None
+            return response
