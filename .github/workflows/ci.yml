@@ -67,3 +67,15 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build -f docker/Dockerfile -t ai-trading-system-backend:ci .
       - run: docker build -f docker/frontend.Dockerfile -t ai-trading-system-frontend:ci .
+      - run: docker build -f docker/backup.Dockerfile -t ai-trading-system-backup:ci .
+      - name: Production compose file is valid
+        run: >
+          ATS_DOMAIN=ats.example.com POSTGRES_PASSWORD=ci
+          docker compose -f docker/docker-compose.yml -f docker/docker-compose.prod.yml
+          --profile trading config -q
+      - name: Alert rules and Prometheus config are valid
+        run: |
+          echo ci-token > /tmp/metrics_token
+          docker run --rm -v "$PWD/docker/monitoring:/etc/prometheus" \
+            -v /tmp/metrics_token:/run/secrets/metrics_token \
+            --entrypoint promtool prom/prometheus:v3.5.0 check config /etc/prometheus/prometheus.yml
