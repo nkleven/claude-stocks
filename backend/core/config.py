@@ -24,7 +24,7 @@ import re
 import secrets
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 
 import yaml
@@ -37,7 +37,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from backend.core.enums import (
     Adjustment,
@@ -58,6 +58,7 @@ ALPACA_PAPER_TRADING_URL = "https://paper-api.alpaca.markets"
 ALPACA_LIVE_TRADING_URL = "https://api.alpaca.markets"
 ALPACA_LIVE_HOST = "api.alpaca.markets"
 _LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+_EMAIL = re.compile(r"[^@\s,<>]+@[^@\s,<>]+\.[^@\s,<>]+")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TRADING_CONFIG = PROJECT_ROOT / "config" / "trading.yaml"
@@ -150,6 +151,19 @@ class Settings(BaseSettings):
     http_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
     http_max_retries: int = Field(default=4, ge=0, le=10)
 
+    # E-mail notifications (Phase 7). Disabled unless SMTP_HOST, SMTP_FROM and
+    # NOTIFY_EMAIL_TO are set. Recipients and credentials live here, never in
+    # the trading config or the source.
+    smtp_host: str | None = None
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_security: Literal["starttls", "ssl", "none"] = "starttls"
+    smtp_username: SecretStr | None = None
+    smtp_password: SecretStr | None = None
+    smtp_from: str | None = None
+    smtp_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    # Comma-separated in the environment: NOTIFY_EMAIL_TO=ops@example.com,me@example.com
+    notify_email_to: Annotated[list[str], NoDecode] = Field(default_factory=list, max_length=20)
+
     @field_validator(
         "jwt_secret",
         "live_trading_confirmation",
@@ -167,6 +181,10 @@ class Settings(BaseSettings):
         "redis_url",
         "sec_edgar_user_agent",
         "model_signing_key",
+        "smtp_host",
+        "smtp_username",
+        "smtp_password",
+        "smtp_from",
         mode="before",
     )
     @classmethod
@@ -210,6 +228,33 @@ class Settings(BaseSettings):
                     "TRADING_MODE=live requires live API keys that differ from the paper keys"
                 )
         return self
+
+    @field_validator("notify_email_to", mode="before")
+    @classmethod
+    def _split_recipients(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return [part.strip() for part in value.split(",") if part.strip()]
+        return value
+
+    @model_validator(mode="after")
+    def _check_email(self) -> Self:
+        for address in [*self.notify_email_to, *([self.smtp_from] if self.smtp_from else [])]:
+            if not _EMAIL.fullmatch(address):
+                raise ValueError(f"not an e-mail address: {address!r}")
+        if self.smtp_host:
+            if not self.smtp_from or not self.notify_email_to:
+                raise ValueError("SMTP_HOST is set: SMTP_FROM and NOTIFY_EMAIL_TO are required")
+            if self.smtp_security == "none" and self.smtp_host.lower() not in _LOCAL_HOSTS:
+                raise ValueError(
+                    "SMTP_SECURITY=none is allowed only for a local relay (localhost); "
+                    "use starttls or ssl"
+                )
+            if (self.smtp_username is None) != (self.smtp_password is None):
+                raise ValueError("set both SMTP_USERNAME and SMTP_PASSWORD, or neither")
+        return self
+
+    def email_configured(self) -> bool:
+        return bool(self.smtp_host and self.smtp_from and self.notify_email_to)
 
     @model_validator(mode="after")
     def _check_broker(self) -> Self:
@@ -664,6 +709,38 @@ class AIConfig(_Strict):
         return values
 
 
+NotificationKindName = Literal[
+    "opportunity",
+    "order_executed",
+    "stop_loss_hit",
+    "target_hit",
+    "daily_summary",
+    "risk_breach",
+    "emergency_shutdown",
+    "broker_failure",
+    "provider_failure",
+    "reconciliation",
+    "job_failure",
+    "live_gate",
+]
+
+
+class NotificationsConfig(_Strict):
+    """Which events are sent, and how often. Where they go (SMTP server,
+    recipients) is a deployment setting, never in this file. Every event is
+    also logged and stored, whatever is sent."""
+
+    enabled: bool = True
+    # Events below this severity are stored but not sent.
+    min_severity: Literal["info", "warning", "critical"] = "info"
+    # Kinds not sent at all (stored as skipped).
+    disabled_kinds: list[NotificationKindName] = Field(default_factory=list)
+    # The same event (same de-duplication key) is sent at most once per window.
+    dedup_minutes: int = Field(default=60, ge=0, le=24 * 60)
+    # At most this many non-critical messages per hour; critical ones always go.
+    max_per_hour: int = Field(default=30, ge=1, le=1000)
+
+
 class TradingConfig(_Strict):
     universe: UniverseConfig
     data: DataConfig = Field(default_factory=DataConfig)
@@ -674,6 +751,7 @@ class TradingConfig(_Strict):
     strategies: dict[str, StrategyEntry] = Field(default_factory=dict)
     backtest: BacktestConfig = Field(default_factory=BacktestConfig)
     ai: AIConfig = Field(default_factory=AIConfig)
+    notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
 
 
 class LoadedTradingConfig(BaseModel):

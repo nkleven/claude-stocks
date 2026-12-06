@@ -40,6 +40,7 @@ from backend.core.clock import Clock, ensure_utc
 from backend.core.config import LoadedTradingConfig, normalize_symbol
 from backend.core.enums import OrderIntent, OrderSide, Timeframe
 from backend.core.errors import DuplicateOrderError, RiskControlStateError
+from backend.core.events import EventKind, EventSink, Severity, safe_emit
 from backend.core.logging import get_logger
 from backend.data.quality import bar_series_freshness
 from backend.database.models import RiskDecisionRecord, RiskState
@@ -182,6 +183,7 @@ class RiskService:
         clock: Clock,
         calendar: TradingCalendar,
         account_mode: str = "paper",
+        events: EventSink | None = None,
     ):
         if account_mode not in ("paper", "live"):
             raise ValueError("account_mode must be 'paper' or 'live'")
@@ -191,6 +193,7 @@ class RiskService:
         self.clock = clock
         self.calendar = calendar
         self.account_mode = account_mode
+        self.events = events
         self.engine = RiskEngine(self.config.risk, trading.sha256)
 
     # -- reading ---------------------------------------------------------------------
@@ -309,6 +312,15 @@ class RiskService:
                 )
         if changed:
             log.warning("kill switch activated", extra={"actor": actor, "reason": text})
+            safe_emit(
+                self.events,
+                EventKind.EMERGENCY_SHUTDOWN,
+                "Kill switch activated: all orders blocked",
+                f"{actor} activated the kill switch at {now.isoformat()}.\nReason: {text}\n\n"
+                "No order (entries or exits) passes the risk engine until an administrator "
+                "turns it off. Broker-side stop-loss orders already placed stay active.",
+                details={"actor": actor, "reason": text},
+            )
         return {**self.status(), "changed": changed}
 
     def deactivate_kill_switch(self, actor: str, reason: str) -> dict[str, Any]:
@@ -338,6 +350,14 @@ class RiskService:
                 {"reason": text, "previous": previous},
             )
         log.warning("kill switch deactivated", extra={"actor": actor, "reason": text})
+        safe_emit(
+            self.events,
+            EventKind.EMERGENCY_SHUTDOWN,
+            "Kill switch turned off: trading allowed again",
+            f"{actor} turned the kill switch off.\nReason: {text}",
+            severity=Severity.WARNING,
+            details={"actor": actor, "reason": text},
+        )
         return {**self.status(), "changed": True}
 
     # -- halts -----------------------------------------------------------------------
@@ -395,6 +415,14 @@ class RiskService:
                 json_safe({"reason": text, "previous": previous, "rebased": rebased}),
             )
         log.warning("trading halt reset", extra={"actor": actor, "reason": text})
+        safe_emit(
+            self.events,
+            EventKind.RISK_BREACH,
+            "Trading halt reset: new entries allowed again",
+            f"{actor} reset the trading halt.\nReason: {text}",
+            severity=Severity.WARNING,
+            details={"actor": actor, "reason": text},
+        )
         return {**self.status(), "changed": True}
 
     def record_account_snapshot(
@@ -514,6 +542,19 @@ class RiskService:
             log.error(
                 "trading halted: loss limit reached",
                 extra={"reason": triggered.value, **details},
+            )
+            name = "daily loss" if triggered is HaltReason.DAILY_LOSS else "drawdown"
+            safe_emit(
+                self.events,
+                EventKind.RISK_BREACH,
+                f"Trading halted: {name} limit reached",
+                f"The {name} limit was reached; no new positions are opened until an "
+                "administrator resets the halt.\n"
+                f"Equity: {equity:,.2f}  reference: {details.get('reference_equity')}  "
+                f"loss: {100 * (details.get('loss_pct') or 0):.2f}%  "
+                f"limit: {100 * details['limit_pct']:.2f}%",
+                details={"reason": triggered.value, **details},
+                dedup_key=f"halt:{triggered.value}:{session}",
             )
         return result
 

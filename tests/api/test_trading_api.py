@@ -209,3 +209,17 @@ def test_report_dates_must_be_valid(sim):
     trader = token(client, "trader")
     assert client.post(f"{T}/reports/not-a-date", headers=trader).status_code == 422
     assert client.get(f"{T}/reports/2024-13-01", headers=trader).status_code == 422
+
+
+def test_notification_endpoints(client):
+    viewer, admin = token(client, "viewer"), token(client, "admin")
+    st = client.get("/api/v1/notifications/status", headers=viewer).json()
+    assert st["channels"] == ["log"] and st["email_configured"] is False
+    assert client.post("/api/v1/notifications/test", headers=viewer).status_code == 403
+    r = client.post("/api/v1/notifications/test", headers=admin)
+    assert r.status_code == 201
+    assert r.json()["status"] == "skipped" and "no delivery channel" in r.json()["reason"]
+    listed = client.get("/api/v1/notifications?kind=test", headers=viewer).json()
+    assert [n["id"] for n in listed] == [r.json()["id"]]
+    assert client.get("/api/v1/notifications?kind=bogus", headers=viewer).status_code == 422
+    assert client.get("/api/v1/notifications").status_code == 401

@@ -207,3 +207,48 @@ class DailyReporter:
                 }
                 for r in rows
             ]
+
+
+def _money(value: Any) -> str:
+    return f"{value:,.2f}" if isinstance(value, int | float) else "n/a"
+
+
+def summary_text(report: dict[str, Any]) -> str:
+    """Plain-text daily summary for e-mail, from a stored report only."""
+    account = report.get("account")
+    trades = report["trades"]
+    orders = report["orders"]
+    decisions = report["risk_decisions"]
+    recs = report["reconciliations"]
+    controls = report["controls"]
+    lines = [f"Session {report['session_date']} ({report['mode']} mode)", ""]
+    if account:
+        pct = account.get("change_pct")
+        lines.append(
+            f"Equity: {_money(account['last_equity'])} (change {_money(account.get('change'))}"
+            + (f", {100 * pct:+.2f}%" if isinstance(pct, int | float) else "")
+            + f"); cash {_money(account['cash'])}; positions {account['positions']}"
+        )
+    else:
+        lines.append("Equity: no account snapshot recorded for this session")
+    lines += [
+        f"Trades: {len(trades['opened'])} opened, {len(trades['closed'])} closed "
+        f"({trades['winners']} winners, {trades['losers']} losers); realized P&L "
+        f"{_money(trades['realized_pnl'])}; {trades['still_open']} still open",
+        f"Orders: {orders['total']} ({
+            ', '.join(f'{k} {v}' for k, v in orders['by_status'].items()) or 'none'
+        })",
+        f"Risk decisions: {decisions['approved']} approved, {decisions['rejected']} rejected",
+        f"Reconciliations: {recs['runs']} runs, {recs['failed']} failed; latest "
+        f"{recs['latest_status'] or 'n/a'}",
+        f"Controls: kill switch {'ON' if controls['kill_switch'] else 'off'}; "
+        f"halted {'YES (' + str(controls['halt_reason']) + ')' if controls['halted'] else 'no'}",
+    ]
+    for t in trades["closed"]:
+        pnl = t.get("realized_pnl")
+        lines.append(
+            f"  closed {t['symbol']} x{t['qty']} ({t.get('exit_reason')}): "
+            + (_money(pnl) if pnl is not None else "no exit price")
+        )
+    lines += ["", report["disclaimer"]]
+    return "\n".join(lines)

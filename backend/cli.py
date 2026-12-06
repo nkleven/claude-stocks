@@ -66,6 +66,11 @@ live_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(live_app, name="live")
+notify_app = typer.Typer(
+    help="Notifications: delivery status, stored events, a test message.",
+    no_args_is_help=True,
+)
+app.add_typer(notify_app, name="notify")
 
 RESUME_PHRASE = "RESUME TRADING"
 
@@ -1213,6 +1218,7 @@ def worker_run(
             reporter=c.reports,
             leader=LeaderLock(c.cache),
             poll_seconds=poll_seconds,
+            events=c.notifications,
         )
         if once:
             try:
@@ -1412,6 +1418,40 @@ def live_revoke(reason: ReasonOpt) -> None:
             typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
             raise typer.Exit(1) from None
     _echo(out)
+
+
+@notify_app.command("status")
+def notify_status() -> None:
+    """Channels configured and the routing rules in force."""
+    with _container() as c:
+        _echo(c.notifications.status())
+
+
+@notify_app.command("list")
+def notify_list(
+    kind: Annotated[str | None, typer.Option(help="e.g. stop_loss_hit, risk_breach")] = None,
+    status: Annotated[str | None, typer.Option(help="sent|failed|suppressed|skipped")] = None,
+    limit: Annotated[int, typer.Option(min=1, max=500)] = 20,
+) -> None:
+    """Stored notifications, newest first (sent or not)."""
+    with _container() as c:
+        _echo(c.notifications.list(kind=kind, status=status, limit=limit))
+
+
+@notify_app.command("test")
+def notify_test() -> None:
+    """Send a test message through every configured channel."""
+    from backend.core.events import EventKind
+
+    with _container() as c:
+        out = c.notifications.emit(
+            EventKind.TEST,
+            "Test notification",
+            "Test message from the CLI. If you received this, e-mail notifications work.",
+        )
+    _echo(out)
+    if out is None or out["status"] != "sent":
+        raise typer.Exit(1)
 
 
 @app.command("serve")

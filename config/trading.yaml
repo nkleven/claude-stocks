@@ -274,3 +274,19 @@ ai:
     requests_per_second: 5.0       # SEC fair-access limit is 10
     document_forms: ["8-K"]        # documents downloaded and scored for sentiment
     max_document_bytes: 2000000
+
+# E-mail notifications (Phase 7). The SMTP server and recipients are deployment
+# settings (.env: SMTP_*, NOTIFY_EMAIL_TO), never in this file. Every event is
+# logged and stored (`trading notify list`) whether or not it is sent.
+notifications:
+  enabled: true
+  # info | warning | critical: events below this are stored, not sent.
+  min_severity: info
+  # Kinds never sent, e.g. [opportunity]. Kinds: opportunity, order_executed,
+  # stop_loss_hit, target_hit, daily_summary, risk_breach, emergency_shutdown,
+  # broker_failure, provider_failure, reconciliation, job_failure, live_gate.
+  disabled_kinds: []
+  # The same event is sent at most once per window (e.g. a broker outage).
+  dedup_minutes: 60
+  # Non-critical messages per hour at most; critical ones are always sent.
+  max_per_hour: 30

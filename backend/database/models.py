@@ -989,3 +989,35 @@ class LiveAuthorization(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     revoked_by: Mapped[str | None] = mapped_column(String(64))
     revoke_reason: Mapped[str | None] = mapped_column(Text)
+
+
+# -- Phase 7: notifications ------------------------------------------------------------------
+
+
+class Notification(Base):
+    """Every operational event (fill, stop, halt, failure, summary), whether or not
+    it was sent. ``status``: sent | failed | suppressed (duplicate or rate limit) |
+    skipped (disabled kind, below the minimum severity, or no channel)."""
+
+    __tablename__ = "notifications"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('sent', 'failed', 'suppressed', 'skipped')", name="valid_status"
+        ),
+        CheckConstraint("severity IN ('info', 'warning', 'critical')", name="valid_severity"),
+        Index("ix_notifications_dedup", "dedup_key", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    kind: Mapped[str] = mapped_column(String(32), index=True)
+    severity: Mapped[str] = mapped_column(String(8))
+    mode: Mapped[str] = mapped_column(String(8))
+    title: Mapped[str] = mapped_column(String(200))
+    body: Mapped[str] = mapped_column(Text)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    dedup_key: Mapped[str | None] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(16))
+    channels: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    sent_at: Mapped[datetime | None] = mapped_column(UTCDateTime())

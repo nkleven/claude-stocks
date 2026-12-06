@@ -1207,3 +1207,33 @@ class LiveStatusOut(BaseModel):
 
 class LiveRevokedOut(BaseModel):
     revoked: list[LiveAuthorizationOut]
+
+
+# -- Phase 7: notifications ----------------------------------------------------------------
+
+
+class NotificationOut(BaseModel):
+    id: int
+    kind: str
+    severity: str
+    mode: str
+    title: str
+    body: str
+    details: dict[str, Any]
+    dedup_key: str | None
+    status: str
+    channels: list[str]
+    reason: str | None
+    created_at: datetime
+    sent_at: datetime | None
+
+
+class NotificationStatusOut(BaseModel):
+    enabled: bool
+    channels: list[str]
+    email_configured: bool
+    min_severity: str
+    disabled_kinds: list[str]
+    dedup_minutes: int
+    max_per_hour: int
+    circuit: str
