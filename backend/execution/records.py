@@ -4,9 +4,13 @@ everything here comes from the database, never from the broker."""
 
 from __future__ import annotations
 
+from collections import defaultdict
+from datetime import datetime
 from typing import Any
 
-from backend.database.models import Order, Reconciliation, Trade, WorkerRun
+from sqlalchemy import select
+
+from backend.database.models import AccountSnapshot, Order, Reconciliation, Trade, WorkerRun
 from backend.database.repositories.trading import (
     OrderRepository,
     ReconciliationRepository,
@@ -219,6 +223,83 @@ class TradingRecords:
                 mode=self.mode, kind=kind, limit=limit, offset=offset
             )
             return [worker_run_dict(r) for r in rows]
+
+    def performance(self) -> dict[str, Any]:
+        """Realized results per strategy from the trades ledger. Win rates and
+        averages come with their sample size: a handful of trades says little."""
+        with self.db.session() as s:
+            rows = list(s.scalars(select(Trade).where(Trade.mode == self.mode)))
+        by: dict[str, dict[str, Any]] = defaultdict(
+            lambda: {
+                "trades": 0,
+                "open": 0,
+                "closed": 0,
+                "closed_with_price": 0,
+                "winners": 0,
+                "losers": 0,
+                "realized_pnl": 0.0,
+                "exit_reasons": defaultdict(int),
+            }
+        )
+        for t in rows:
+            b = by[t.strategy or "(none)"]
+            b["trades"] += 1
+            if t.status == "open":
+                b["open"] += 1
+                continue
+            b["closed"] += 1
+            b["exit_reasons"][t.exit_reason or "unknown"] += 1
+            if t.realized_pnl is not None:
+                b["closed_with_price"] += 1
+                b["realized_pnl"] += t.realized_pnl
+                b["winners"] += t.realized_pnl > 0
+                b["losers"] += t.realized_pnl < 0
+        out = []
+        for name, b in sorted(by.items()):
+            n = b["closed_with_price"]
+            out.append(
+                {
+                    "strategy": name,
+                    **{k: v for k, v in b.items() if k != "exit_reasons"},
+                    "exit_reasons": dict(b["exit_reasons"]),
+                    "win_rate": b["winners"] / n if n else None,
+                    "avg_pnl": b["realized_pnl"] / n if n else None,
+                }
+            )
+        return json_safe(
+            {
+                "mode": self.mode,
+                "strategies": out,
+                "note": (
+                    "Realized results of closed trades only (paper fills are simulated). "
+                    "Small samples are noise; past results do not predict future results."
+                ),
+            }
+        )
+
+    def equity(self, since: datetime | None = None, limit: int = 5000) -> list[dict[str, Any]]:
+        """Broker account snapshots (one point per reconciliation), oldest first."""
+        q = select(AccountSnapshot).where(
+            AccountSnapshot.mode == self.mode, AccountSnapshot.source.like("broker:%")
+        )
+        if since is not None:
+            q = q.where(AccountSnapshot.ts >= since)
+        q = q.order_by(AccountSnapshot.ts.desc(), AccountSnapshot.id.desc()).limit(limit)
+        with self.db.session() as s:
+            rows = list(s.scalars(q))
+        return json_safe(
+            [
+                {
+                    "ts": r.ts,
+                    "equity": r.equity,
+                    "cash": r.cash,
+                    "drawdown_pct": (
+                        (r.peak_equity - r.equity) / r.peak_equity if r.peak_equity else None
+                    ),
+                }
+                for r in reversed(rows)
+            ]
+        )
 
     def overview(self) -> dict[str, Any]:
         """Counts and the latest runs, from the database only."""

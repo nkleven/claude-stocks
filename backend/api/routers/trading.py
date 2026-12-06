@@ -11,7 +11,7 @@ settings, and nothing here can change the trading mode.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -224,6 +224,26 @@ def list_worker_runs(
     container: AppContainer = Depends(get_container),
 ):
     return _bad_request(container.records.worker_runs, kind=kind, limit=limit, offset=offset)
+
+
+@router.get("/performance")
+def performance(
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Realized results per strategy from the trades ledger (with sample sizes)."""
+    return container.records.performance()
+
+
+@router.get("/equity")
+def equity(
+    days: int = Query(default=90, ge=1, le=3650),
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+) -> list[dict[str, Any]]:
+    """Broker account equity over time (one point per reconciliation)."""
+    since = container.clock.now() - timedelta(days=days)
+    return container.records.equity(since=since)
 
 
 # -- actions -------------------------------------------------------------------------------
