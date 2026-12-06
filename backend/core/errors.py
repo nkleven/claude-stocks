@@ -1,0 +1,64 @@
+"""Exception hierarchy. Messages must never contain secrets."""
+
+from __future__ import annotations
+
+
+class TradingSystemError(Exception):
+    """Base class for all application errors."""
+
+
+class ConfigurationError(TradingSystemError):
+    """Configuration is missing or invalid. Startup must stop."""
+
+
+class LiveTradingNotAuthorizedError(ConfigurationError):
+    """Live trading was requested without satisfying every gate."""
+
+
+class DataValidationError(TradingSystemError):
+    """Data failed validation and must not be used."""
+
+
+class StaleDataError(DataValidationError):
+    """Data is older than the allowed age for its use."""
+
+
+class ProviderError(TradingSystemError):
+    """A market data provider call failed."""
+
+    def __init__(self, provider: str, message: str, *, status_code: int | None = None):
+        self.provider = provider
+        self.status_code = status_code
+        super().__init__(f"[{provider}] {message}")
+
+
+class ProviderAuthError(ProviderError):
+    """Credentials rejected (401/403). Not retried."""
+
+
+class ProviderNotFoundError(ProviderError):
+    """Requested resource does not exist (404)."""
+
+
+class ProviderRequestError(ProviderError):
+    """Request rejected as invalid (400/422) or not permitted by the plan."""
+
+
+class ProviderRateLimitError(ProviderError):
+    """Rate limit still exceeded after retries."""
+
+
+class ProviderUnavailableError(ProviderError):
+    """Network failure, 5xx after retries, or circuit breaker open."""
+
+
+class CapabilityNotSupportedError(TradingSystemError):
+    """No configured provider offers the requested capability."""
+
+
+class LockNotAcquiredError(TradingSystemError):
+    """A distributed lock is held by another worker."""
+
+
+class AuthenticationError(TradingSystemError):
+    """Invalid credentials or token."""

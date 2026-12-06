@@ -1,1 +1,65 @@
-# claude-stocks
+# AI Trading System
+
+An AI-assisted stock trading platform built for capital preservation first: market
+data ingestion with validation and point-in-time storage, quantitative and ML
+analysis, strategy signals, an independent risk engine, backtesting, paper trading,
+and (explicitly gated, disabled by default) live execution.
+
+> **No promise of profit.** No strategy in this system is assumed to work. Model
+> outputs are probabilistic inputs that can be wrong; every order must pass a
+> deterministic risk engine that AI code cannot override. Paper trading is the
+> default and the system never promotes itself to live trading.
+> This software is not investment, legal or tax advice.
+
+## Status
+
+| Phase | Scope | Status |
+|---|---|---|
+| 1 | Core infrastructure, database, configuration, market data | **done** — see [Phase 1 report](docs/ROADMAP.md#phase-1-report) |
+| 2 | Technical indicators and strategies | next |
+| 3 | Backtesting and performance analytics | planned |
+| 4 | Risk management and position sizing | planned |
+| 5 | AI prediction and sentiment | planned |
+| 6 | Paper trading and brokerage integration | planned |
+| 7 | Dashboard and notifications | planned |
+| 8 | Optimization, security hardening, monitoring, deployment | planned |
+
+No market data is bundled. Connect providers with your own API keys
+([docs/DATA_PROVIDERS.md](docs/DATA_PROVIDERS.md)) or load your own CSV files.
+
+## Quick start
+
+```bash
+cp .env.example .env    # set POSTGRES_PASSWORD, JWT_SECRET, provider keys
+docker compose --env-file .env -f docker/docker-compose.yml up -d --build
+docker compose --env-file .env -f docker/docker-compose.yml run --rm api create-user admin --role admin
+open http://127.0.0.1:8000/docs
+```
+
+Local development, configuration, the live-trading gate, API overview and operations:
+[docs/SETUP.md](docs/SETUP.md).
+
+## Documentation
+
+* [Architecture](docs/ARCHITECTURE.md) — principles, components, data flows, security model
+* [Roadmap](docs/ROADMAP.md) — phases, acceptance criteria, status and phase reports
+* [Risk register](docs/RISKS.md) — financial and technical risks and mitigations
+* [Data providers](docs/DATA_PROVIDERS.md) — API keys, capabilities, point-in-time rules
+* [Setup and operations](docs/SETUP.md)
+
+## Repository layout
+
+```
+backend/
+  core/        config + live gate, NYSE calendar, clock, logging/redaction, cache/locks,
+               rate limiting, circuit breaker, security, background jobs
+  database/    SQLAlchemy models, repositories, Alembic migrations
+  data/        providers (Alpaca, Polygon, Finnhub, Alpha Vantage, CSV), validation,
+               data quality, ingestion, read service
+  api/         FastAPI app and routers
+  cli.py       `trading` operator CLI
+config/        trading.yaml (rules; no secrets)
+docker/        Dockerfile, docker-compose.yml, entrypoint
+docs/          architecture, roadmap, risks, providers, setup
+tests/         unit, integration, api
+```

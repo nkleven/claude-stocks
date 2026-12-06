@@ -1,0 +1,127 @@
+"""FastAPI application factory."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from backend import __version__
+from backend.api.routers import auth, ingestion, market_data, system
+from backend.container import AppContainer
+from backend.core.config import get_settings
+from backend.core.errors import (
+    CapabilityNotSupportedError,
+    LockNotAcquiredError,
+    ProviderError,
+    ProviderNotFoundError,
+    ProviderRateLimitError,
+)
+from backend.core.logging import get_logger, redact
+
+log = get_logger("backend.api")
+
+
+def create_app(container: AppContainer | None = None) -> FastAPI:
+    """Create the app. Pass a container in tests; otherwise one is built from settings."""
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        owned = container is None
+        c = container or AppContainer.build(get_settings())
+        app.state.container = c
+        if owned:
+            c.record_startup("api")
+        try:
+            yield
+        finally:
+            if owned:
+                c.close()
+
+    app = FastAPI(
+        title="AI Trading System API",
+        version=__version__,
+        description=(
+            "Market data, analysis and (paper) trading control plane. Paper trading is the "
+            "default; live trading is disabled unless explicitly authorized."
+        ),
+        lifespan=lifespan,
+    )
+    if container is not None:
+        app.state.container = container
+
+    origins = container.settings.cors_origins if container else get_settings().cors_origins
+    if origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "PATCH", "DELETE"],
+            allow_headers=["Authorization", "Content-Type"],
+        )
+
+    @app.middleware("http")
+    async def request_context(request: Request, call_next):
+        request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
+        started = time.perf_counter()
+        response = await call_next(request)
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        response.headers["X-Request-ID"] = request_id[:64]
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cache-Control"] = "no-store"
+        if request.url.path not in ("/health", "/ready"):
+            log.info(
+                "request",
+                extra={
+                    "request_id": request_id[:64],
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status": response.status_code,
+                    "duration_ms": round(elapsed_ms, 1),
+                },
+            )
+        return response
+
+    def _error(code: int, message: str) -> JSONResponse:
+        return JSONResponse(status_code=code, content={"detail": redact(message)})
+
+    @app.exception_handler(CapabilityNotSupportedError)
+    async def _capability(_: Request, exc: CapabilityNotSupportedError):
+        return _error(status.HTTP_400_BAD_REQUEST, str(exc))
+
+    @app.exception_handler(LockNotAcquiredError)
+    async def _locked(_: Request, exc: LockNotAcquiredError):
+        return _error(status.HTTP_409_CONFLICT, str(exc))
+
+    @app.exception_handler(ProviderError)
+    async def _provider(_: Request, exc: ProviderError):
+        if isinstance(exc, ProviderNotFoundError):
+            return _error(status.HTTP_404_NOT_FOUND, str(exc))
+        if isinstance(exc, ProviderRateLimitError):
+            return _error(status.HTTP_429_TOO_MANY_REQUESTS, str(exc))
+        # Everything else, including upstream credential errors (ProviderAuthError), is a
+        # bad gateway: our own API must not answer 401/403 for a provider's refusal.
+        return _error(status.HTTP_502_BAD_GATEWAY, str(exc))
+
+    @app.exception_handler(Exception)
+    async def _unhandled(request: Request, exc: Exception):
+        log.exception("unhandled error", extra={"path": request.url.path})
+        return _error(status.HTTP_500_INTERNAL_SERVER_ERROR, "internal error")
+
+    app.include_router(system.router)
+    app.include_router(auth.router)
+    app.include_router(market_data.router)
+    app.include_router(ingestion.router)
+    return app
+
+
+def app_factory() -> FastAPI:
+    """Entry point for ``uvicorn --factory backend.api.app:app_factory``."""
+    return create_app()

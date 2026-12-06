@@ -1,0 +1,239 @@
+"""ORM models (Phase 1: market data, ingestion audit, users, audit log).
+
+Every table that stores external information records *where* it came from
+(``provider``) and *when it became available* (``available_at``) so that historical
+reads can be made point-in-time and free of look-ahead.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Any
+
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Date,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from backend.database.base import Base, BigIntPK, JSONType, Price, UTCDateTime
+
+
+class Instrument(Base):
+    __tablename__ = "instruments"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(16), unique=True, index=True)
+    name: Mapped[str | None] = mapped_column(String(256))
+    exchange: Mapped[str | None] = mapped_column(String(32))
+    asset_class: Mapped[str] = mapped_column(String(32), default="us_equity")
+    instrument_type: Mapped[str | None] = mapped_column(String(32))  # CS, ETF, ADRC ...
+    sector: Mapped[str | None] = mapped_column(String(128))
+    industry: Mapped[str | None] = mapped_column(String(128))
+    currency: Mapped[str] = mapped_column(String(8), default="USD")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    listed_date: Mapped[date | None] = mapped_column(Date)
+    delisted_date: Mapped[date | None] = mapped_column(Date)  # kept: avoids survivorship bias
+    source: Mapped[str] = mapped_column(String(32), default="auto")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class UniverseMembership(Base):
+    """Point-in-time universe membership: a symbol belongs to a universe for a date range."""
+
+    __tablename__ = "universe_memberships"
+    __table_args__ = (
+        UniqueConstraint("universe", "instrument_id", "start_date"),
+        CheckConstraint("end_date IS NULL OR end_date >= start_date", name="valid_range"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    universe: Mapped[str] = mapped_column(String(64), index=True)
+    instrument_id: Mapped[int] = mapped_column(ForeignKey("instruments.id", ondelete="CASCADE"))
+    start_date: Mapped[date] = mapped_column(Date)
+    end_date: Mapped[date | None] = mapped_column(Date)
+    source: Mapped[str] = mapped_column(String(32))
+
+    instrument: Mapped[Instrument] = relationship()
+
+
+class PriceBar(Base):
+    __tablename__ = "price_bars"
+    __table_args__ = (
+        CheckConstraint("high >= low", name="high_gte_low"),
+        CheckConstraint("open > 0 AND high > 0 AND low > 0 AND close > 0", name="positive_prices"),
+        CheckConstraint("volume >= 0", name="non_negative_volume"),
+        Index("ix_price_bars_available_at", "instrument_id", "timeframe", "available_at"),
+    )
+
+    instrument_id: Mapped[int] = mapped_column(
+        ForeignKey("instruments.id", ondelete="CASCADE"), primary_key=True
+    )
+    timeframe: Mapped[str] = mapped_column(String(8), primary_key=True)
+    adjustment: Mapped[str] = mapped_column(String(8), primary_key=True)
+    ts: Mapped[datetime] = mapped_column(UTCDateTime(), primary_key=True)
+    open: Mapped[float] = mapped_column(Price)
+    high: Mapped[float] = mapped_column(Price)
+    low: Mapped[float] = mapped_column(Price)
+    close: Mapped[float] = mapped_column(Price)
+    volume: Mapped[float] = mapped_column(Float)
+    vwap: Mapped[float | None] = mapped_column(Price)
+    trade_count: Mapped[int | None] = mapped_column(Integer)
+    provider: Mapped[str] = mapped_column(String(32))
+    feed_type: Mapped[str] = mapped_column(String(16))
+    available_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    ingested_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class NewsArticle(Base):
+    __tablename__ = "news_articles"
+    __table_args__ = (UniqueConstraint("provider", "provider_id"),)
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String(32))
+    provider_id: Mapped[str] = mapped_column(String(256))
+    headline: Mapped[str] = mapped_column(Text)
+    summary: Mapped[str | None] = mapped_column(Text)
+    url: Mapped[str | None] = mapped_column(Text)
+    source: Mapped[str | None] = mapped_column(String(128))
+    author: Mapped[str | None] = mapped_column(String(256))
+    symbols: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    published_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    available_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    provider_sentiment: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
+    ingested_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+    symbol_links: Mapped[list[NewsArticleSymbol]] = relationship(
+        back_populates="article", cascade="all, delete-orphan"
+    )
+
+
+class NewsArticleSymbol(Base):
+    __tablename__ = "news_article_symbols"
+
+    article_id: Mapped[int] = mapped_column(
+        ForeignKey("news_articles.id", ondelete="CASCADE"), primary_key=True
+    )
+    symbol: Mapped[str] = mapped_column(String(16), primary_key=True, index=True)
+
+    article: Mapped[NewsArticle] = relationship(back_populates="symbol_links")
+
+
+class EarningsEvent(Base):
+    __tablename__ = "earnings_events"
+    __table_args__ = (UniqueConstraint("instrument_id", "provider", "report_date"),)
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[int] = mapped_column(
+        ForeignKey("instruments.id", ondelete="CASCADE"), index=True
+    )
+    provider: Mapped[str] = mapped_column(String(32))
+    report_date: Mapped[date] = mapped_column(Date, index=True)
+    time_of_day: Mapped[str] = mapped_column(String(8), default="unknown")
+    fiscal_year: Mapped[int | None] = mapped_column(Integer)
+    fiscal_quarter: Mapped[int | None] = mapped_column(Integer)
+    fiscal_period_end: Mapped[date | None] = mapped_column(Date)
+    eps_estimate: Mapped[float | None] = mapped_column(Float)
+    eps_actual: Mapped[float | None] = mapped_column(Float)
+    revenue_estimate: Mapped[float | None] = mapped_column(Float)
+    revenue_actual: Mapped[float | None] = mapped_column(Float)
+    ingested_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class FinancialStatement(Base):
+    __tablename__ = "financial_statements"
+    __table_args__ = (
+        UniqueConstraint(
+            "instrument_id", "provider", "statement_type", "period_end", "fiscal_period"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    instrument_id: Mapped[int] = mapped_column(
+        ForeignKey("instruments.id", ondelete="CASCADE"), index=True
+    )
+    provider: Mapped[str] = mapped_column(String(32))
+    statement_type: Mapped[str] = mapped_column(String(32))
+    fiscal_period: Mapped[str] = mapped_column(String(8))  # Q1..Q4, FY, TTM
+    fiscal_year: Mapped[int | None] = mapped_column(Integer)
+    period_start: Mapped[date | None] = mapped_column(Date)
+    period_end: Mapped[date] = mapped_column(Date)
+    filed_date: Mapped[date | None] = mapped_column(Date)
+    available_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    available_at_estimated: Mapped[bool] = mapped_column(Boolean)
+    currency: Mapped[str | None] = mapped_column(String(8))
+    line_items: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    ingested_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class EconomicObservation(Base):
+    __tablename__ = "economic_observations"
+    __table_args__ = (UniqueConstraint("series_id", "observation_date", "provider"),)
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    series_id: Mapped[str] = mapped_column(String(64), index=True)
+    observation_date: Mapped[date] = mapped_column(Date)
+    value: Mapped[float | None] = mapped_column(Float)
+    unit: Mapped[str | None] = mapped_column(String(64))
+    provider: Mapped[str] = mapped_column(String(32))
+    available_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    available_at_estimated: Mapped[bool] = mapped_column(Boolean)
+    ingested_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class IngestionRun(Base):
+    __tablename__ = "ingestion_runs"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    dataset: Mapped[str] = mapped_column(String(32), index=True)
+    provider: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    parameters: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    rows_received: Mapped[int] = mapped_column(Integer, default=0)
+    rows_inserted: Mapped[int] = mapped_column(Integer, default=0)
+    rows_rejected: Mapped[int] = mapped_column(Integer, default=0)
+    rows_warned: Mapped[int] = mapped_column(Integer, default=0)
+    issues: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list)
+    error: Mapped[str | None] = mapped_column(Text)
+    triggered_by: Mapped[str] = mapped_column(String(64))
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    email: Mapped[str | None] = mapped_column(String(256))
+    password_hash: Mapped[str] = mapped_column(String(256))
+    role: Mapped[str] = mapped_column(String(16))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    failed_login_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    last_login_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class AuditEvent(Base):
+    """Append-only audit trail. Rows are never updated or deleted by the application."""
+
+    __tablename__ = "audit_events"
+    __table_args__ = (Index("ix_audit_events_action_ts", "action", "ts"),)
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    ts: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    actor: Mapped[str] = mapped_column(String(64))
+    action: Mapped[str] = mapped_column(String(64))
+    entity_type: Mapped[str | None] = mapped_column(String(64))
+    entity_id: Mapped[str | None] = mapped_column(String(128))
+    details: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
