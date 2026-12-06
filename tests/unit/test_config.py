@@ -135,6 +135,35 @@ def test_risk_ceilings_enforced(tmp_path, key, value):
         load_trading_config(_write(tmp_path, data))
 
 
+def test_repository_backtest_section_matches_documented_defaults():
+    from backend.core.config import BacktestConfig
+
+    assert load_trading_config(DEFAULT_TRADING_CONFIG).config.backtest == BacktestConfig()
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("costs", "half_spread_bps"), -1),  # costs cannot be negative
+        (("costs", "slippage_bps"), 500),
+        (("max_participation_of_adv",), 0.5),
+        (("walk_forward", "train_sessions"), 10),
+        (("walk_forward", "max_param_combinations"), 1000),
+        (("walk_forward", "rejection", "max_sharpe_degradation"), 2),
+        (("walk_forward", "selection_metric"), "best"),
+        (("costs", "commision_per_share"), 0.01),  # typo: unknown key
+    ],
+)
+def test_backtest_settings_validated(tmp_path, path, value):
+    data = _base()
+    node = data["backtest"]
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+    with pytest.raises(ConfigurationError):
+        load_trading_config(_write(tmp_path, data))
+
+
 def test_risk_cross_field_consistency(tmp_path):
     data = _base()
     data["risk"]["max_position_pct"] = 0.5

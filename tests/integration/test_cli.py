@@ -150,3 +150,91 @@ def test_cli_rejects_invalid_strategy_config(env, tmp_path, monkeypatch):
     r = runner.invoke(app, ["config-check"])
     assert r.exit_code == 2
     assert "invalid parameters for strategy momentum" in r.output
+
+
+def test_cli_backtests(env, tmp_path):
+    """Backtest commands print figures only together with range, costs and assumptions."""
+    from datetime import UTC, date, datetime
+
+    from backend.backtesting.report import SYNTHETIC_WARNING
+    from backend.core.calendar import TradingCalendar
+    from backend.database.session import Database
+    from tests.fixtures import random_walk_frame, start_for, store_frame
+
+    assert runner.invoke(app, ["init-db"]).exit_code == 0
+    calendar = TradingCalendar()
+    db = Database(f"sqlite:///{tmp_path / 'cli.db'}")
+    start = start_for(calendar, date(2024, 7, 10), 400)
+    for i, symbol in enumerate(["SPY", "AAPL", "MSFT", "JPM"]):
+        frame = random_walk_frame(calendar, 400, seed=70 + i, start=start)
+        frame["volume"] *= 40
+        store_frame(db, symbol, frame, datetime(2024, 7, 11, tzinfo=UTC))
+    db.engine.dispose()
+
+    common = ["--start", "2024-02-01", "--end", "2024-07-10", "--symbols", "AAPL,MSFT,JPM"]
+    r = runner.invoke(app, ["backtest", "run", "breakout", *common, "--param", "channel=30"])
+    assert r.exit_code == 0, r.output
+    out = json.loads(r.stdout)
+    assert out["status"] == "succeeded" and out["params"]["channel"] == 30
+    assert out["start_date"] == "2024-02-01" and out["end_date"] == "2024-07-10"
+    assert out["data"]["providers"] == {"synthetic-test": out["data"]["bars"]}
+    assert out["costs"]["slippage_bps"] == 3.0 and out["assumptions"][0] == SYNTHETIC_WARNING
+    assert out["metrics"]["trades"] == out["trade_count"]
+    assert SYNTHETIC_WARNING in r.stderr
+    backtest_id = out["backtest_id"]
+
+    r = runner.invoke(app, ["backtest", "show", str(backtest_id), "--trades", "3", "--equity"])
+    assert r.exit_code == 0, r.output
+    shown = json.loads(r.stdout)
+    assert shown["metrics"] == out["metrics"] and len(shown["trades"]) <= 3
+    assert len(shown["equity_curve"]) == out["data"]["sessions"]
+    assert shown["assumptions"] == out["assumptions"]
+
+    r = runner.invoke(
+        app,
+        [
+            "backtest",
+            "walk-forward",
+            "breakout",
+            "--start",
+            "2024-01-02",
+            "--end",
+            "2024-07-10",
+            "--symbols",
+            "AAPL,MSFT,JPM",
+            "--grid",
+            "channel=10,20",
+            "--train",
+            "60",
+            "--test",
+            "20",
+        ],
+    )
+    assert r.exit_code == 0, r.output
+    wf = json.loads(r.stdout)
+    assert wf["kind"] == "walk_forward" and wf["trials"] == 6 and len(wf["windows"]) == 3
+    assert wf["verdict"] in ("rejected", "not_rejected") and wf["assumptions"]
+
+    r = runner.invoke(app, ["backtest", "compare", *common, "--strategies", "breakout,volume"])
+    assert r.exit_code == 0, r.output
+    compared = json.loads(r.stdout)
+    assert [b["strategy"] for b in compared] == ["breakout", "volume"]
+    assert all(b["costs"] and b["assumptions"] and b["data"]["first_session"] for b in compared)
+
+    listed = json.loads(runner.invoke(app, ["backtest", "list"]).stdout)
+    assert len(listed) == 4 and all("metrics" not in row for row in listed)
+    assert listed[0]["synthetic_data"] is True
+
+    # Validation errors are usage errors; nothing runs.
+    bad = [
+        ["backtest", "run", "nope", *common],
+        ["backtest", "run", "breakout", *common, "--param", "channel"],
+        ["backtest", "run", "breakout", "--start", "2024-02-01", "--end", "2030-01-02"],
+        ["backtest", "run", "breakout", "--start", "02/01/2024", "--end", "2024-07-10"],
+    ]
+    for args in bad:
+        assert runner.invoke(app, args).exit_code == 2, args
+    assert runner.invoke(app, ["backtest", "show", "999"]).exit_code == 1
+    r = runner.invoke(app, ["backtest", "run", "breakout", *common[:4], "--symbols", "ZZZZ"])
+    assert r.exit_code == 1 and "no stored bars" in r.stderr
+    assert len(json.loads(runner.invoke(app, ["backtest", "list"]).stdout)) == 5

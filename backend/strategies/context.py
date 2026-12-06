@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 
+import numpy as np
 import pandas as pd
 
 from backend.core.calendar import TradingCalendar
@@ -22,6 +23,12 @@ from backend.core.errors import LookAheadError
 from backend.data.quality import Freshness, bar_series_freshness
 
 BAR_COLUMNS = ("open", "high", "low", "close", "volume", "available_at")
+
+# Bars loaded beyond a strategy's minimum so recursive indicators (EMA, Wilder
+# smoothing) have converged: (13/14)**250 < 1e-8, so values no longer depend on
+# where the window starts. Live signals and backtests use the same window
+# (``Strategy.lookback_bars``), so they see identical inputs.
+WARMUP_BARS = 250
 
 
 @dataclass(frozen=True)
@@ -85,9 +92,15 @@ class MarketContext:
 
     @classmethod
     def from_history(
-        cls, frames: Mapping[str, pd.DataFrame], as_of: datetime, **kwargs
+        cls,
+        frames: Mapping[str, pd.DataFrame],
+        as_of: datetime,
+        *,
+        limit: int | None = None,
+        **kwargs,
     ) -> MarketContext:
-        """Build a context from full histories by keeping only rows available at ``as_of``."""
+        """Build a context from full histories by keeping only rows available at
+        ``as_of`` (the most recent ``limit`` of them, if given)."""
         cutoff = pd.Timestamp(as_of)
         sliced = {}
         for symbol, frame in frames.items():
@@ -95,8 +108,24 @@ class MarketContext:
                 sliced[symbol] = frame
                 continue
             mask = pd.to_datetime(frame["available_at"], utc=True) <= cutoff
-            sliced[symbol] = frame.loc[mask.to_numpy()]
+            kept = frame.loc[mask.to_numpy()]
+            sliced[symbol] = kept if limit is None else kept.iloc[-limit:]
         return cls(as_of=as_of, frames=sliced, **kwargs)
+
+    def window(self, limit: int) -> MarketContext:
+        """The same context restricted to the most recent ``limit`` bars per symbol."""
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        return MarketContext(
+            as_of=self.as_of,
+            timeframe=self.timeframe,
+            frames={s: f.iloc[-limit:] for s, f in self._frames.items()},
+            symbols=self.symbols,
+            calendar=self.calendar,
+            sizing=self.sizing,
+            quality=self.quality,
+            benchmark=self.benchmark,
+        )
 
     # -- accessors -------------------------------------------------------------------
 
@@ -124,4 +153,76 @@ class MarketContext:
     def freshness(self, symbol: str) -> Freshness:
         return bar_series_freshness(
             self.last_bar_ts(symbol), self.timeframe, self.as_of, self.calendar, self.quality
+        )
+
+
+class PointInTimeHistory:
+    """Complete bar histories from which point-in-time contexts are cut (backtests).
+
+    The histories may extend past any decision time. ``context(as_of, ...)``
+    returns a ``MarketContext`` holding only bars available at ``as_of`` (the
+    most recent ``limit`` of them, the same window live signal generation
+    loads), so the context's own look-ahead check still applies. Strategies
+    only ever receive the context, never this object.
+    """
+
+    def __init__(
+        self,
+        frames: Mapping[str, pd.DataFrame],
+        *,
+        timeframe: Timeframe,
+        calendar: TradingCalendar,
+        sizing: SizingLimits,
+        quality: DataQualityConfig | None = None,
+        benchmark: str | None = None,
+    ):
+        self.timeframe = timeframe
+        self.calendar = calendar
+        self.sizing = sizing
+        self.quality = quality or DataQualityConfig()
+        self.benchmark = benchmark
+        self.frames: dict[str, pd.DataFrame] = {}
+        self._available: dict[str, np.ndarray] = {}
+        for symbol, frame in frames.items():
+            if frame is None or len(frame) == 0:
+                self.frames[symbol] = _empty_frame()
+                self._available[symbol] = np.array([], dtype="int64")
+                continue
+            missing = [c for c in BAR_COLUMNS if c not in frame.columns]
+            if missing:
+                raise ValueError(f"{symbol}: bar frame lacks columns {missing}")
+            if not frame.index.is_monotonic_increasing or not frame.index.is_unique:
+                raise ValueError(f"{symbol}: bars must be sorted by timestamp without duplicates")
+            available = pd.DatetimeIndex(pd.to_datetime(frame["available_at"], utc=True))
+            if not available.is_monotonic_increasing:
+                raise ValueError(f"{symbol}: available_at must not decrease along the index")
+            self.frames[symbol] = frame
+            # Nanoseconds, whatever unit the frame stores (pandas allows us/ms too).
+            self._available[symbol] = available.as_unit("ns").asi8
+
+    def available_rows(self, symbol: str, as_of: datetime) -> int:
+        """Number of leading rows of ``symbol`` available at ``as_of``."""
+        stamps = self._available.get(symbol)
+        if stamps is None or len(stamps) == 0:
+            return 0
+        cutoff = pd.Timestamp(as_of).as_unit("ns").value
+        return int(np.searchsorted(stamps, cutoff, side="right"))
+
+    def context(
+        self, as_of: datetime, symbols: Sequence[str], limit: int | None = None
+    ) -> MarketContext:
+        frames = {}
+        for symbol, frame in self.frames.items():
+            end = self.available_rows(symbol, as_of)
+            start = 0 if limit is None else max(0, end - limit)
+            frames[symbol] = frame.iloc[start:end]
+        return MarketContext(
+            as_of=as_of,
+            timeframe=self.timeframe,
+            frames=frames,
+            symbols=symbols,
+            calendar=self.calendar,
+            sizing=self.sizing,
+            quality=self.quality,
+            benchmark=self.benchmark,
         )

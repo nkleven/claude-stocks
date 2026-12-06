@@ -39,15 +39,9 @@ def _float(x: pd.Series) -> pd.Series:
     return x.astype(float)
 
 
-def _seeded_recursive(x: pd.Series, n: int, alpha: float, name: str | None = None) -> pd.Series:
-    """y[s] = mean of the first n valid values; y[t] = alpha*x[t] + (1-alpha)*y[t-1].
-
-    ``s`` is the n-th valid row. Leading NaNs are skipped; a NaN after the first
-    valid value is a data gap and raises, because smoothing across it would invent
-    values.
-    """
+def _seeded_recursive_values(values: np.ndarray, n: int, alpha: float) -> np.ndarray:
+    """Array form of ``_seeded_recursive`` (no pandas objects on the hot path)."""
     _check_window(n)
-    values = x.to_numpy(dtype=float)
     out = np.full(len(values), np.nan)
     valid = np.flatnonzero(~np.isnan(values))
     if len(valid):
@@ -59,6 +53,17 @@ def _seeded_recursive(x: pd.Series, n: int, alpha: float, name: str | None = Non
             seed = values[first : seed_at + 1].mean()
             tail = np.concatenate(([seed], values[seed_at + 1 :]))
             out[seed_at:] = pd.Series(tail).ewm(alpha=alpha, adjust=False).mean().to_numpy()
+    return out
+
+
+def _seeded_recursive(x: pd.Series, n: int, alpha: float, name: str | None = None) -> pd.Series:
+    """y[s] = mean of the first n valid values; y[t] = alpha*x[t] + (1-alpha)*y[t-1].
+
+    ``s`` is the n-th valid row. Leading NaNs are skipped; a NaN after the first
+    valid value is a data gap and raises, because smoothing across it would invent
+    values.
+    """
+    out = _seeded_recursive_values(x.to_numpy(dtype=float), n, alpha)
     return pd.Series(out, index=x.index, name=name if name is not None else x.name)
 
 
@@ -91,14 +96,16 @@ def rsi(close: pd.Series, n: int = 14) -> pd.Series:
     not move at all.
     """
     _check_window(n)
-    delta = _float(close).diff()
-    avg_gain = wilder_smooth(delta.clip(lower=0), n)
-    avg_loss = wilder_smooth((-delta).clip(lower=0), n)
+    c = close.to_numpy(dtype=float)
+    delta = np.concatenate(([np.nan], np.diff(c)))
+    avg_gain = _seeded_recursive_values(np.clip(delta, 0, None), n, 1.0 / n)
+    avg_loss = _seeded_recursive_values(np.clip(-delta, 0, None), n, 1.0 / n)
     with np.errstate(divide="ignore", invalid="ignore"):
         out = 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
-    out = out.where(avg_loss != 0, 100.0)
-    out = out.where(~((avg_loss == 0) & (avg_gain == 0)), 50.0)
-    return out.where(avg_gain.notna()).rename("rsi")
+    out = np.where(avg_loss != 0, out, 100.0)
+    out = np.where((avg_loss == 0) & (avg_gain == 0), 50.0, out)
+    out[np.isnan(avg_gain)] = np.nan
+    return pd.Series(out, index=close.index, name="rsi")
 
 
 def macd(close: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> pd.DataFrame:
@@ -147,30 +154,45 @@ def bollinger(close: pd.Series, n: int = 20, k: float = 2.0) -> pd.DataFrame:
     if not k > 0:
         raise ValueError("k must be positive")
     c = _float(close)
-    mid = c.rolling(n, min_periods=n).mean()
-    std = c.rolling(n, min_periods=n).std(ddof=0)
-    std = std.where(std > 1e-12 * mid.abs(), 0.0).where(mid.notna())
+    roll = c.rolling(n, min_periods=n)
+    mid = roll.mean().to_numpy()
+    std = roll.std(ddof=0).to_numpy()
+    warm = np.isnan(mid)
+    with np.errstate(invalid="ignore"):
+        std = np.where(std > 1e-12 * np.abs(mid), std, 0.0)
+    std[warm] = np.nan
     upper, lower = mid + k * std, mid - k * std
     width = upper - lower
     with np.errstate(divide="ignore", invalid="ignore"):
-        pct_b = ((c - lower) / width).where(width > 0, 0.5).where(mid.notna())
+        pct_b = np.where(width > 0, (c.to_numpy() - lower) / width, 0.5)
+        bandwidth = width / mid
+    pct_b[warm] = np.nan
     return pd.DataFrame(
         {
             "middle": mid,
             "upper": upper,
             "lower": lower,
             "percent_b": pct_b,
-            "bandwidth": width / mid,
-        }
+            "bandwidth": bandwidth,
+        },
+        index=close.index,
     )
+
+
+def _true_range_values(high: np.ndarray, low: np.ndarray, close: np.ndarray) -> np.ndarray:
+    prev = np.concatenate(([np.nan], close[:-1]))
+    with np.errstate(invalid="ignore"):
+        tr = np.fmax(np.fmax(high - low, np.abs(high - prev)), np.abs(low - prev))
+    tr[np.isnan(prev)] = np.nan
+    return tr
 
 
 def true_range(high: pd.Series, low: pd.Series, close: pd.Series) -> pd.Series:
     """max(high-low, |high-prev close|, |low-prev close|); NaN on the first row."""
-    h, low_, c = _float(high), _float(low), _float(close)
-    prev = c.shift(1)
-    tr = pd.concat([h - low_, (h - prev).abs(), (low_ - prev).abs()], axis=1).max(axis=1)
-    return tr.where(prev.notna()).rename("true_range")
+    tr = _true_range_values(
+        high.to_numpy(dtype=float), low.to_numpy(dtype=float), close.to_numpy(dtype=float)
+    )
+    return pd.Series(tr, index=close.index, name="true_range")
 
 
 def atr(high: pd.Series, low: pd.Series, close: pd.Series, n: int = 14) -> pd.Series:
@@ -185,19 +207,32 @@ def adx(high: pd.Series, low: pd.Series, close: pd.Series, n: int = 14) -> pd.Da
     directional movement at all.
     """
     _check_window(n)
-    h, low_ = _float(high), _float(low)
-    up = h.diff()
-    down = -low_.diff()
-    plus_dm = up.where((up > down) & (up > 0), 0.0).where(up.notna())
-    minus_dm = down.where((down > up) & (down > 0), 0.0).where(down.notna())
-    tr_s = wilder_smooth(true_range(high, low, close), n)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        plus_di = (100.0 * wilder_smooth(plus_dm, n) / tr_s).where(tr_s != 0, 0.0)
-        minus_di = (100.0 * wilder_smooth(minus_dm, n) / tr_s).where(tr_s != 0, 0.0)
+    h, lo, c = (s.to_numpy(dtype=float) for s in (high, low, close))
+    up = np.concatenate(([np.nan], np.diff(h)))
+    down = np.concatenate(([np.nan], -np.diff(lo)))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        plus_dm = np.where((up > down) & (up > 0), up, 0.0)
+        minus_dm = np.where((down > up) & (down > 0), down, 0.0)
+        plus_dm[np.isnan(up)] = np.nan
+        minus_dm[np.isnan(down)] = np.nan
+        alpha = 1.0 / n
+        tr_s = _seeded_recursive_values(_true_range_values(h, lo, c), n, alpha)
+        plus_di = np.where(
+            tr_s != 0, 100.0 * _seeded_recursive_values(plus_dm, n, alpha) / tr_s, 0.0
+        )
+        minus_di = np.where(
+            tr_s != 0, 100.0 * _seeded_recursive_values(minus_dm, n, alpha) / tr_s, 0.0
+        )
         di_sum = plus_di + minus_di
-        dx = (100.0 * (plus_di - minus_di).abs() / di_sum).where(di_sum != 0, 0.0)
-    plus_di, minus_di, dx = (s.where(tr_s.notna()) for s in (plus_di, minus_di, dx))
-    return pd.DataFrame({"adx": wilder_smooth(dx, n), "plus_di": plus_di, "minus_di": minus_di})
+        dx = np.where(di_sum != 0, 100.0 * np.abs(plus_di - minus_di) / di_sum, 0.0)
+    warm = np.isnan(tr_s)
+    plus_di[warm] = np.nan
+    minus_di[warm] = np.nan
+    dx[warm] = np.nan
+    return pd.DataFrame(
+        {"adx": _seeded_recursive_values(dx, n, alpha), "plus_di": plus_di, "minus_di": minus_di},
+        index=close.index,
+    )
 
 
 def realized_volatility(
@@ -324,14 +359,17 @@ def trend_direction(
     if fast >= slow:
         raise ValueError("fast must be shorter than slow")
     c = _float(close)
-    f, s = sma(c, fast), sma(c, slow)
-    slope = f - f.shift(slope_window)
-    up = (c > s) & (f > s) & (slope > 0)
-    down = (c < s) & (f < s) & (slope < 0)
-    out = pd.Series(0.0, index=c.index)
-    out[up] = 1.0
-    out[down] = -1.0
-    return out.where(s.notna() & slope.notna()).rename("trend")
+    f = sma(c, fast).to_numpy()
+    s = sma(c, slow).to_numpy()
+    cv = c.to_numpy()
+    slope = np.full(len(f), np.nan)
+    slope[slope_window:] = f[slope_window:] - f[:-slope_window]
+    with np.errstate(invalid="ignore"):
+        up = (cv > s) & (f > s) & (slope > 0)
+        down = (cv < s) & (f < s) & (slope < 0)
+    out = np.where(up, 1.0, np.where(down, -1.0, 0.0))
+    out[np.isnan(s) | np.isnan(slope)] = np.nan
+    return pd.Series(out, index=c.index, name="trend")
 
 
 def donchian(high: pd.Series, low: pd.Series, n: int = 20) -> pd.DataFrame:

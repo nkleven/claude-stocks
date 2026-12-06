@@ -9,7 +9,7 @@ as done only when it is implemented **and** tested. Status values:
 |---|---|---|
 | 1 | Core infrastructure, database, configuration, market data | done (see [report](#phase-1-report)) |
 | 2 | Technical indicators and initial strategies | done (see [report](#phase-2-report)) |
-| 3 | Backtesting and performance analytics | not started |
+| 3 | Backtesting and performance analytics | done (see [report](#phase-3-report)) |
 | 4 | Risk management and position sizing | not started |
 | 5 | AI prediction and sentiment analysis | not started |
 | 6 | Paper trading and brokerage integration | not started |
@@ -292,3 +292,109 @@ dependency; CI builds the image from the Dockerfile on every pull request.
 - **No scheduler.** Signals are generated from the CLI/API; the scheduled
   after-close run arrives with the worker in Phase 6.
 
+## Phase 3 report
+
+Completed 2026-12-06. Rules, formulas and limitations are in
+[BACKTESTING.md](BACKTESTING.md).
+
+**Built**
+- Shared signal path: `Strategy.lookback_bars` (`required_bars` + 250
+  warm-up bars) is the exact window used by both `SignalService` and the
+  backtester. `PointInTimeHistory` hands out `MarketContext` objects that
+  contain only bars available at each decision time. Indicator internals
+  (ADX, RSI, Bollinger, trend direction, recursive smoothing) were rewritten
+  in NumPy for speed. Outputs were checked identical to the previous
+  implementation on 3,600 comparisons before the old code was removed.
+- Signal streams, computed once per strategy and parameter set and
+  optionally in parallel processes with identical results
+  (`backtest.signal_workers`).
+- Engine (`backend/backtesting/engine.py`): next-open fills; stop/target
+  handling within the bar, with gap fills; entry cancellation on gaps beyond
+  the levels or missing bars; exits when data ends; final liquidation;
+  portfolio accounting with whole shares and cash that can never go negative;
+  interim position rules taken from the `risk:` config plus an ADV
+  participation cap; counters for every skipped, reduced or ignored order.
+- Cost model: half-spread, slippage, square-root market impact on ADV, and
+  per-share/percentage commission with a minimum.
+- Metrics (total return, CAGR, volatility, Sharpe, Sortino, max drawdown and
+  its length, win rate, profit factor, average win/loss, expectancy, exposure,
+  trade count, costs) and benchmarks (SPY and an equal-weight universe, both
+  buy-and-hold with the same costs; excess return, beta and correlation versus
+  SPY).
+- Walk-forward: rolling train/test windows, grid selection on training windows
+  only, a chained out-of-sample curve, rejection rules, a trial count and a
+  grid-size cap.
+- Strategy comparison over shared data, dates, capital and costs (`group_id`).
+- Provenance report: data range, bar counts per provider, a SHA-256
+  fingerprint of every bar used, a synthetic-data flag and a plain-language
+  assumptions list, stored with every result and returned with every figure.
+- Persistence: `backtests` and `backtest_trades` tables (migration 0003) with
+  CHECK constraints; `BacktestService` with validation before queueing and
+  audit events (`backtest.requested`, `backtest.completed`,
+  `backtest.failed`).
+- API: `POST /api/v1/backtests`, `/backtests/walk-forward`,
+  `/backtests/compare` (trader, background jobs); `GET /api/v1/backtests`,
+  `/backtests/{id}`, `/backtests/{id}/trades`, `/backtests/{id}/equity`
+  (viewer).
+- CLI: `trading backtest run|walk-forward|compare|list|show`.
+- Config: an explicit `backtest:` section in `config/trading.yaml`. A test
+  checks it equals the documented defaults, and out-of-range values or
+  unknown keys stop the process.
+
+### Test results
+
+| Run | Result |
+|---|---|
+| `pytest` on SQLite (`-W error::ResourceWarning`) | 378 passed, 3 skipped (the 3 need Redis) |
+| `pytest` on PostgreSQL 16 + Redis 7 | 381 passed |
+| New Phase 3 tests | 80: engine, costs, metrics, benchmarks, walk-forward and look-ahead (40 unit); service against the database (18 integration); API (12); CLI (1); backtest config validation (9) |
+| Line coverage (`backend/`) | 93% overall; `backend/backtesting/` 87–100% per module (`signals.py` 87%: code run inside worker processes is not measured) |
+| `ruff check .`, `ruff format --check .` | clean |
+| `alembic check` | no drift on PostgreSQL and SQLite; upgrade → downgrade → upgrade clean on both, including 0003 ↔ 0002 |
+| Container smoke test | image built from `docker/Dockerfile` (with the proxy CA passed as a build secret); against PostgreSQL + Redis with **synthetic** random-walk bars for 5 symbols: migrations to 0003; API backtest job queued → finished; detail, trades and equity responses carried the data range, provider counts (`synthetic-test`), fingerprint, costs and assumptions, with the synthetic-data warning first; `trading backtest run` in the container printed the same and wrote the warning to stderr; no errors in the server log |
+
+### Acceptance criteria
+
+| Criterion | Evidence |
+|---|---|
+| Deterministic results on fixed inputs | `test_results_are_deterministic` (same equity, trades and statistics on two runs), `test_parallel_signal_generation_matches_in_process` (process pool gives the same result as in-process), `test_results_are_reproducible` (two stored runs in the database: identical metrics, equity curve, trades and data fingerprint) |
+| Known-answer tests | `test_constant_price_loses_exactly_the_costs`: on a constant price every round trip loses exactly its costs (−$22.00, then −$21.80; final equity 100,000 − 43.80). Also `test_buy_and_hold_on_a_constant_price_loses_only_costs`, hand-computed cost tests (`TestCosts`), parametrized stop/target/gap fill prices (`test_stop_and_target_fills`), `test_return_metrics_known_values`, `test_trade_metrics_known_values`, `test_relative_metrics` |
+| A peeking strategy cannot be expressed through the context API | Strategies receive only a `MarketContext`, which never holds a bar available after the decision time. `test_a_strategy_cannot_see_the_future_through_the_context`: a strategy that reads "tomorrow's" close made 0 trades and 0 errors over 260 sessions. `test_nothing_reachable_from_the_context_is_later_than_the_decision_time` searches every frame reachable from the context (over 1,000 checks). `test_a_leaking_history_is_refused_by_the_context`: if slicing handed over one bar too many, the context raises `LookAheadError`. Mutation check: making `PointInTimeHistory` hand out one future row made 4 tests fail, including the live-vs-backtest signal equality test |
+| Next-bar execution | `test_orders_fill_at_the_next_open_never_at_the_signal_close`. Mutation check: filling entries at the signal session's close made this test fail |
+| Same strategy code as live | `test_backtest_signals_equal_live_signals`: for 3 strategies and 2 dates, backtest signals equal what `SignalService` stores; `test_backtest_context_matches_live_context_construction` |
+| Results computed only on stored data | The service loads bars only from `price_bars`; there is no other input path. `test_missing_data_fails_cleanly_and_is_recorded`: with no stored bars the run fails and is recorded as failed; `test_partially_missing_symbols_are_reported` |
+| No figure without data range, costs and assumptions | Stored on every result (`test_backtest_is_stored_with_provenance_costs_and_assumptions`) and present in every API response that carries a figure (`_has_provenance` in `tests/api/test_backtests_api.py`: list, detail, trades, equity, compare) and every CLI output (`test_cli_backtests`). `trading backtest list` shows no figures. Synthetic data leads with a warning; `test_non_synthetic_provenance_has_no_synthetic_warning` covers the other case |
+| Walk-forward rejection rules | `test_rejection_rules` (each rule alone), `test_walk_forward_end_to_end` (window selection, chaining of the out-of-sample curve), `test_walk_forward_is_stored_with_verdict_windows_and_trials` |
+
+A review of the new endpoints found that an oversized parameter grid was
+enumerated before the size cap was checked, so a single request could hang a
+worker. The cap is now checked by counting first.
+`test_huge_grid_is_refused_without_enumerating_it` refuses 10^18 combinations
+in under a second; with the old ordering the test ran until it was killed.
+
+### Not verified / remaining work
+
+- **No backtest has been run on market data.** Every result in this phase came
+  from synthetic random walks. Nothing here says whether any strategy is
+  profitable, and the defaults may have no edge after costs. Running the
+  walk-forward on real history requires a verified data provider (the provider
+  APIs are still unverified: see the Phase 1 report).
+- **Costs are uncalibrated estimates.** Compare them with paper-trading fills
+  (Phase 6) before trusting any result.
+- **Interim position rules only.** Daily-loss and drawdown halts, correlated
+  exposure limits, order-count limits and the kill switch are not simulated.
+  The Phase 4 risk engine must be wired into the backtester so that backtests
+  and paper trading use the same risk code.
+- **Long only.** Shorting is not simulated.
+- **Daily bars only.** There is no intraday path within a bar, so the
+  stop-first rule for bars that touch both levels is an assumption.
+- **Survivorship bias.** The universe is a static list of current symbols until
+  a historical-constituents source is connected. Every result says so.
+- **The synthetic flag relies on provider labels.** A CSV import is trusted as
+  labelled.
+- **Walk-forward windows start flat** and are liquidated at their end, which
+  adds costs that a continuous strategy would not pay. `trials` counts the
+  configurations of one run, not all research done on the same data.
+- **Benchmarks are invested one session longer** than the strategy can be.
+- **No scheduler and no dashboard.** Backtests run from the CLI or API. Charts
+  arrive with the Phase 7 dashboard.

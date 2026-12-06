@@ -225,6 +225,26 @@ class BarRepository:
         )
         return frame
 
+    def provider_counts(
+        self,
+        instrument_id: int,
+        timeframe: Timeframe,
+        adjustment: Adjustment,
+        start: datetime | None = None,
+        as_of: datetime | None = None,
+    ) -> dict[str, int]:
+        """Number of bars per provider (data provenance for backtest reports)."""
+        q = select(PriceBar.provider, func.count()).where(
+            PriceBar.instrument_id == instrument_id,
+            PriceBar.timeframe == timeframe.value,
+            PriceBar.adjustment == adjustment.value,
+        )
+        if start is not None:
+            q = q.where(PriceBar.ts >= start)
+        if as_of is not None:
+            q = q.where(PriceBar.available_at <= as_of)
+        return {provider: int(n) for provider, n in self.s.execute(q.group_by(PriceBar.provider))}
+
     def timestamps(
         self,
         instrument_id: int,

@@ -330,3 +330,93 @@ class SignalRecord(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime())
 
     instrument: Mapped[Instrument] = relationship()
+
+
+class Backtest(Base):
+    """One backtest or walk-forward evaluation, with everything needed to read its
+    figures honestly: the data range and provenance, costs, assumptions and the
+    exact strategy parameters. Results are only ever computed from stored bars."""
+
+    __tablename__ = "backtests"
+    __table_args__ = (
+        CheckConstraint("kind IN ('single', 'walk_forward')", name="valid_kind"),
+        CheckConstraint("status IN ('running', 'succeeded', 'failed')", name="valid_status"),
+        CheckConstraint(
+            "verdict IS NULL OR verdict IN ('rejected', 'not_rejected')", name="valid_verdict"
+        ),
+        CheckConstraint("end_date >= start_date", name="date_order"),
+        CheckConstraint("initial_capital > 0", name="positive_capital"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    group_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    strategy: Mapped[str] = mapped_column(String(64), index=True)
+    strategy_version: Mapped[str] = mapped_column(String(16))
+    params: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    params_hash: Mapped[str] = mapped_column(String(64))
+    param_grid: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
+    symbols: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    benchmark: Mapped[str | None] = mapped_column(String(16))
+    timeframe: Mapped[str] = mapped_column(String(8))
+    adjustment: Mapped[str] = mapped_column(String(8))
+    start_date: Mapped[date] = mapped_column(Date)
+    end_date: Mapped[date] = mapped_column(Date)
+    initial_capital: Mapped[float] = mapped_column(Float)
+    costs: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    settings: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    assumptions: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    data: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    metrics: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
+    benchmarks: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
+    windows: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONType)
+    verdict: Mapped[str | None] = mapped_column(String(16))
+    verdict_reasons: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    trials: Mapped[int | None] = mapped_column(Integer)
+    equity_curve: Mapped[list[list[Any]] | None] = mapped_column(JSONType)
+    signal_stats: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    order_stats: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    warnings: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    config_sha256: Mapped[str] = mapped_column(String(64))
+    triggered_by: Mapped[str] = mapped_column(String(64))
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    error: Mapped[str | None] = mapped_column(Text)
+
+
+class BacktestTrade(Base):
+    """A simulated round trip (out-of-sample trades only, for walk-forward runs)."""
+
+    __tablename__ = "backtest_trades"
+    __table_args__ = (
+        CheckConstraint("qty > 0", name="positive_qty"),
+        CheckConstraint("entry_price > 0 AND exit_price > 0", name="positive_prices"),
+        CheckConstraint("exit_session >= entry_session", name="exit_after_entry"),
+        CheckConstraint("stop_price < target_price", name="long_levels"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    backtest_id: Mapped[int] = mapped_column(
+        ForeignKey("backtests.id", ondelete="CASCADE"), index=True
+    )
+    window: Mapped[int | None] = mapped_column(Integer)
+    symbol: Mapped[str] = mapped_column(String(16))
+    side: Mapped[str] = mapped_column(String(8), default="long")
+    qty: Mapped[int] = mapped_column(Integer)
+    entry_decision_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    entry_session: Mapped[date] = mapped_column(Date)
+    entry_price: Mapped[float] = mapped_column(Float)
+    stop_price: Mapped[float] = mapped_column(Float)
+    target_price: Mapped[float] = mapped_column(Float)
+    exit_session: Mapped[date] = mapped_column(Date)
+    exit_price: Mapped[float] = mapped_column(Float)
+    exit_reason: Mapped[str] = mapped_column(String(32))
+    gross_pnl: Mapped[float] = mapped_column(Float)
+    commission: Mapped[float] = mapped_column(Float)
+    slippage_cost: Mapped[float] = mapped_column(Float)
+    net_pnl: Mapped[float] = mapped_column(Float)
+    return_pct: Mapped[float] = mapped_column(Float)
+    bars_held: Mapped[int] = mapped_column(Integer)
+    confidence: Mapped[float] = mapped_column(Float)
+    entry_reason: Mapped[str] = mapped_column(Text)

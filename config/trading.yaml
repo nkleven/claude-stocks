@@ -177,3 +177,33 @@ strategies:
       atr_period: 14
       stop_atr: 2.0
       reward_risk: 2.0
+
+# Backtests (Phase 3). Simulation only: nothing here places orders or enables
+# anything, and backtest results never change this file. Position sizing and
+# limits come from `risk:` above; these settings cannot loosen them.
+backtest:
+  initial_capital: 100000
+  # Trading costs are ESTIMATES for liquid US large caps, not measured values.
+  # Calibrate them against paper-trading fills before relying on any result.
+  costs:
+    commission_per_share: 0.005    # $ per share
+    commission_min_per_order: 1.0  # $ per order
+    commission_pct: 0.0            # fraction of notional
+    half_spread_bps: 2.0           # paid on every market order
+    slippage_bps: 3.0              # paid on every market order
+    impact_coefficient_bps: 10.0   # x sqrt(shares / average daily volume)
+  adv_window: 20                   # sessions for average daily volume
+  max_participation_of_adv: 0.01   # largest order: 1% of average daily volume
+  risk_free_rate: 0.0              # annual, for Sharpe and Sortino
+  signal_workers: 1                # processes for signal generation (1 = in-process)
+  walk_forward:
+    train_sessions: 504            # ~2 years
+    test_sessions: 126             # ~6 months
+    selection_metric: sharpe       # sharpe | sortino | total_return
+    min_train_trades: 10           # combinations with fewer trades are not selectable
+    max_param_combinations: 24     # cap on grid size, to limit data snooping
+    rejection:                     # any failed test rejects the strategy
+      min_oos_trades: 30
+      min_oos_sharpe: 0.0
+      max_sharpe_degradation: 0.5  # reject if OOS Sharpe < mean IS Sharpe x (1 - 0.5)
+      max_oos_drawdown_pct: 0.20

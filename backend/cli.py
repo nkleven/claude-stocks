@@ -25,6 +25,11 @@ signals_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(signals_app, name="signals")
+backtest_app = typer.Typer(
+    help="Backtest strategies on stored bars (simulation only; nothing is traded).",
+    no_args_is_help=True,
+)
+app.add_typer(backtest_app, name="backtest")
 
 
 def _container():
@@ -428,6 +433,253 @@ def signals_runs(limit: int = 20) -> None:
             for r in StrategyRunRepository(s).list(limit=limit)
         ]
     typer.echo(json.dumps(out, indent=2))
+
+
+# -- backtests ---------------------------------------------------------------------
+
+
+def _parse_value(text: str):
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+def _parse_params(items: list[str] | None) -> dict:
+    out = {}
+    for item in items or []:
+        key, sep, value = item.partition("=")
+        if not sep or not key.strip():
+            raise typer.BadParameter(f"expected key=value, got {item!r}")
+        out[key.strip()] = _parse_value(value.strip())
+    return out
+
+
+def _parse_grid(items: list[str] | None) -> dict:
+    out = {}
+    for item in items or []:
+        key, sep, values = item.partition("=")
+        if not sep or not key.strip() or not values.strip():
+            raise typer.BadParameter(f"expected key=v1,v2,..., got {item!r}")
+        out[key.strip()] = [_parse_value(v.strip()) for v in values.split(",") if v.strip()]
+    return out
+
+
+def _backtest_view(row, trade_count: int, *, trades=None, equity=False) -> dict:
+    """Figures always travel with their data range, provenance, costs and assumptions."""
+    from backend.api.schemas import BacktestSummaryOut, BacktestTradeOut
+
+    view = BacktestSummaryOut.from_record(row).model_dump(mode="json")
+    view["benchmarks"] = row.benchmarks
+    view["windows"] = [
+        {k: w[k] for k in ("index", "test_start", "test_end", "selected") if k in w}
+        | {"test_metrics": w.get("test_metrics")}
+        for w in row.windows or []
+    ] or None
+    view["signal_stats"] = row.signal_stats
+    view["order_stats"] = row.order_stats
+    view["trade_count"] = trade_count
+    if trades is not None:
+        view["trades"] = [
+            BacktestTradeOut.model_validate(t).model_dump(mode="json") for t in trades
+        ]
+    if equity:
+        view["equity_curve"] = row.equity_curve
+    return view
+
+
+def _echo_backtests(views: list[dict]) -> None:
+    typer.echo(json.dumps(views if len(views) != 1 else views[0], indent=2, default=str))
+    from backend.backtesting.report import SYNTHETIC_WARNING
+
+    if any(v.get("synthetic_data") for v in views):
+        typer.secho(SYNTHETIC_WARNING, fg=typer.colors.YELLOW, err=True)
+
+
+def _execute_plan(c, plan) -> None:
+    from backend.database.repositories.backtests import BacktestRepository
+    from backend.database.repositories.system import AuditRepository
+
+    with c.db.session() as s:
+        AuditRepository(s).record(
+            "cli", "backtest.requested", c.clock.now(), details=plan.describe()
+        )
+    try:
+        result = c.backtests.execute(plan, "cli")
+    except ValueError as exc:
+        typer.secho(f"backtest failed: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1) from None
+    ids = [b["id"] for b in result.backtests if "id" in b]
+    with c.db.session() as s:
+        repo = BacktestRepository(s)
+        views = [_backtest_view(repo.get(i), repo.count_trades(i)) for i in ids]
+    failed = [b for b in result.backtests if b.get("status") == "failed"]
+    if result.group_id:
+        typer.secho(f"comparison group {result.group_id}", err=True)
+    _echo_backtests(views)
+    for b in failed:
+        typer.secho(f"{b['strategy']} failed: {b['error']}", fg=typer.colors.RED, err=True)
+    if failed:
+        raise typer.Exit(1)
+
+
+Start = Annotated[str, typer.Option(help="First session YYYY-MM-DD")]
+End = Annotated[str, typer.Option(help="Last completed session YYYY-MM-DD")]
+SymbolsOpt = Annotated[str | None, typer.Option(help="Comma-separated; default universe")]
+ParamOpt = Annotated[
+    list[str] | None,
+    typer.Option("--param", help="Parameter override key=value (repeatable); research only"),
+]
+CapitalOpt = Annotated[float | None, typer.Option("--capital", help="Initial capital")]
+
+
+def _date(value: str, name: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise typer.BadParameter(f"{name} must be YYYY-MM-DD") from None
+
+
+@backtest_app.command("run")
+def backtest_run(
+    strategy: str,
+    start: Start,
+    end: End,
+    symbols: SymbolsOpt = None,
+    param: ParamOpt = None,
+    capital: CapitalOpt = None,
+) -> None:
+    """Backtest one strategy on stored daily bars and store the result."""
+    with _container() as c:
+        try:
+            plan = c.backtests.plan_backtest(
+                strategy=strategy,
+                start=_date(start, "start"),
+                end=_date(end, "end"),
+                symbols=_symbols(c, symbols, universe_only=True) if symbols else None,
+                params=_parse_params(param),
+                initial_capital=capital,
+            )
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from None
+        _execute_plan(c, plan)
+
+
+@backtest_app.command("walk-forward")
+def backtest_walk_forward(
+    strategy: str,
+    start: Start,
+    end: End,
+    symbols: SymbolsOpt = None,
+    param: ParamOpt = None,
+    grid: Annotated[
+        list[str] | None,
+        typer.Option(help="Values to try, key=v1,v2,... (repeatable); research only"),
+    ] = None,
+    train: Annotated[int | None, typer.Option(help="Training sessions per window")] = None,
+    test: Annotated[int | None, typer.Option(help="Test sessions per window")] = None,
+    capital: CapitalOpt = None,
+) -> None:
+    """Walk-forward evaluation with out-of-sample rejection rules."""
+    with _container() as c:
+        try:
+            plan = c.backtests.plan_walk_forward(
+                strategy=strategy,
+                start=_date(start, "start"),
+                end=_date(end, "end"),
+                symbols=_symbols(c, symbols, universe_only=True) if symbols else None,
+                params=_parse_params(param),
+                param_grid=_parse_grid(grid),
+                train_sessions=train,
+                test_sessions=test,
+                initial_capital=capital,
+            )
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from None
+        _execute_plan(c, plan)
+
+
+@backtest_app.command("compare")
+def backtest_compare(
+    start: Start,
+    end: End,
+    strategies: Annotated[
+        str | None, typer.Option(help="Comma-separated; default all enabled")
+    ] = None,
+    symbols: SymbolsOpt = None,
+    capital: CapitalOpt = None,
+) -> None:
+    """Backtest several strategies on the same data, costs and capital."""
+    with _container() as c:
+        try:
+            plan = c.backtests.plan_compare(
+                start=_date(start, "start"),
+                end=_date(end, "end"),
+                strategies=[s.strip() for s in strategies.split(",")] if strategies else None,
+                symbols=_symbols(c, symbols, universe_only=True) if symbols else None,
+                initial_capital=capital,
+            )
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from None
+        _execute_plan(c, plan)
+
+
+@backtest_app.command("list")
+def backtest_list(
+    strategy: str | None = None,
+    kind: Annotated[str | None, typer.Option(help="single | walk_forward")] = None,
+    group: str | None = None,
+    status: Annotated[str | None, typer.Option(help="running | succeeded | failed")] = None,
+    limit: int = 20,
+) -> None:
+    """Stored backtests, newest first (no figures: use `backtest show ID`)."""
+    from backend.database.repositories.backtests import BacktestRepository
+
+    with _container() as c, c.db.session() as s:
+        rows = BacktestRepository(s).list(
+            strategy=strategy, kind=kind, group_id=group, status=status, limit=limit
+        )
+        out = [
+            {
+                "id": r.id,
+                "kind": r.kind,
+                "status": r.status,
+                "strategy": f"{r.strategy}@{r.strategy_version}:{r.params_hash[:12]}",
+                "range": f"{r.start_date} .. {r.end_date}",
+                "symbols": len(r.symbols),
+                "synthetic_data": (r.data or {}).get("synthetic_data"),
+                "verdict": r.verdict,
+                "group_id": r.group_id,
+                "triggered_by": r.triggered_by,
+                "started_at": r.started_at.isoformat(),
+            }
+            for r in rows
+        ]
+    typer.echo(json.dumps(out, indent=2))
+
+
+@backtest_app.command("show")
+def backtest_show(
+    backtest_id: int,
+    trades: Annotated[int, typer.Option(help="Also print up to N trades")] = 0,
+    equity: Annotated[bool, typer.Option(help="Also print the equity curve")] = False,
+) -> None:
+    """One backtest with its data range, provenance, costs, assumptions and metrics."""
+    from backend.database.repositories.backtests import BacktestRepository
+
+    with _container() as c, c.db.session() as s:
+        repo = BacktestRepository(s)
+        row = repo.get(backtest_id)
+        if row is None:
+            typer.secho("backtest not found", fg=typer.colors.RED, err=True)
+            raise typer.Exit(1)
+        view = _backtest_view(
+            row,
+            repo.count_trades(backtest_id),
+            trades=repo.trades(backtest_id, limit=trades) if trades > 0 else None,
+            equity=equity,
+        )
+    _echo_backtests([view])
 
 
 @app.command("serve")

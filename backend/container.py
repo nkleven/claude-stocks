@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from backend import __version__
+from backend.backtesting.service import BacktestService
 from backend.core.cache import Cache, build_cache
 from backend.core.calendar import TradingCalendar, get_calendar
 from backend.core.clock import Clock, SystemClock
@@ -41,6 +42,7 @@ class AppContainer:
     jobs: JobManager
     strategies: list[Strategy]
     signals: SignalService
+    backtests: BacktestService
 
     @classmethod
     def build(
@@ -70,6 +72,7 @@ class AppContainer:
         # Invalid strategy names or parameters stop the process here (ConfigurationError).
         strategies = build_strategies(trading.config.strategies)
         signals = SignalService(db, trading, strategies, clock, calendar, cache)
+        backtests = BacktestService(db, trading, clock, calendar)
         return cls(
             settings,
             trading,
@@ -83,6 +86,7 @@ class AppContainer:
             jobs,
             strategies,
             signals,
+            backtests,
         )
 
     def record_startup(self, component: str) -> None:

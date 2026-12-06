@@ -25,14 +25,10 @@ from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database
 from backend.strategies import indicators as ind
 from backend.strategies.base import Signal, Strategy
-from backend.strategies.context import MarketContext, SizingLimits
+from backend.strategies.context import WARMUP_BARS, MarketContext, SizingLimits
 
 log = get_logger(__name__)
 
-# Extra bars loaded beyond each strategy's minimum so recursive indicators (EMA,
-# Wilder smoothing) have converged: (13/14)**250 < 1e-8, so values no longer
-# depend on where the loaded window starts.
-WARMUP_BARS = 250
 LOCK_TTL_SECONDS = 15 * 60
 
 
@@ -155,7 +151,7 @@ class SignalService:
     def build_context(
         self, as_of: datetime, symbols: Sequence[str], strategies: Sequence[Strategy]
     ) -> tuple[MarketContext, dict[str, int]]:
-        bars_needed = max(s.required_bars for s in strategies) + WARMUP_BARS
+        bars_needed = max(s.lookback_bars for s in strategies)
         benchmark = self.config.universe.benchmark
         frames, ids = self.load_frames(
             list(dict.fromkeys([*symbols, benchmark])), as_of, bars_needed
@@ -225,7 +221,8 @@ class SignalService:
                     )
             for strategy in strategies:
                 try:
-                    out = strategy.run(context)
+                    # Each strategy sees its own window, as in backtests.
+                    out = strategy.run(context.window(strategy.lookback_bars))
                 except Exception as exc:
                     log.exception("strategy failed", extra={"strategy": strategy.name})
                     result.errors.append(
