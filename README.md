@@ -21,7 +21,7 @@ and (explicitly gated, disabled by default) live execution.
 | 4 | Risk management and position sizing | **done** — see [Phase 4 report](docs/ROADMAP.md#phase-4-report) |
 | 5 | AI prediction and sentiment | **done** — see [Phase 5 report](docs/ROADMAP.md#phase-5-report) |
 | 6 | Paper trading and brokerage integration | **done** — see [Phase 6 report](docs/ROADMAP.md#phase-6-report) |
-| 7 | Dashboard and notifications | planned |
+| 7 | Dashboard and notifications | **done** — see [Phase 7 report](docs/ROADMAP.md#phase-7-report) |
 | 8 | Optimization, security hardening, monitoring, deployment | planned |
 
 No market data is bundled. Connect providers with your own API keys
@@ -33,7 +33,7 @@ No market data is bundled. Connect providers with your own API keys
 cp .env.example .env    # set POSTGRES_PASSWORD, JWT_SECRET, MODEL_SIGNING_KEY, provider keys
 docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 docker compose --env-file .env -f docker/docker-compose.yml run --rm api create-user admin --role admin
-open http://127.0.0.1:8000/docs
+open http://127.0.0.1:3000          # dashboard (API docs: http://127.0.0.1:8000/docs)
 ```
 
 Local development, configuration, the live-trading gate, API overview and operations:
@@ -49,6 +49,7 @@ Local development, configuration, the live-trading gate, API overview and operat
 * [Indicators and strategies](docs/STRATEGIES.md) — signal rules, conventions, what confidence means
 * [Backtesting](docs/BACKTESTING.md) — fills, costs, metrics, walk-forward, provenance, limitations
 * [Prediction models and sentiment](docs/ML.md) — features, labels, purged validation, calibration, registry, sentiment, events, limitations
+* [Dashboard and notifications](docs/DASHBOARD.md) — pages, controls, e-mail setup, routing
 * [Setup and operations](docs/SETUP.md)
 
 ## Repository layout
@@ -66,10 +67,12 @@ backend/
   ai/          features, labels, purged walk-forward training, calibration, model registry,
                predictions, lexicon sentiment, event detection
   execution/   order gateway (the only caller of a broker); brokerages/: broker interface
+  notifications/ event routing, de-duplication, e-mail channel
   api/         FastAPI app and routers
   cli.py       `trading` operator CLI
 config/        trading.yaml (rules; no secrets)
-docker/        Dockerfile, docker-compose.yml, entrypoint
+docker/        backend and frontend Dockerfiles, docker-compose.yml, entrypoint
+frontend/      Next.js + TypeScript dashboard
 docs/          architecture, roadmap, risks, providers, strategies, backtesting, risk engine, ML, setup
 tests/         unit, integration, api
 ```

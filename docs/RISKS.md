@@ -48,6 +48,8 @@ remains. It is reviewed at the end of every phase.
 | T21 | SEC fair-access violations (missing User-Agent, too many requests) block the client | Client refuses to start without `SEC_EDGAR_USER_AGENT` (validated as name + e-mail); token-bucket limit at 5 req/s (configurable, capped at the SEC's 10) with retries and backoff | Low |
 | T14 | Free-tier data limits make some features unusable (e.g. Alpha Vantage 25 req/day; Finnhub candles premium) | Provider routing per capability; documented plan requirements | Depends on user's subscriptions |
 | T15 | An order path that skips the risk engine (new code calling a broker directly, a strategy minting approvals) | Only the order gateway calls `submit_order` and imports broker code; it accepts only HMAC-sealed, expiring approvals minted from approved decisions; architecture tests on imports and call sites fail the build otherwise | Low: tests cover static imports and calls, not dynamic tricks such as `getattr`/`importlib` |
+| T23 | Alerts are not delivered (mail server down, wrong address, spam folder) and an incident goes unnoticed | Every event is stored with its delivery status and logged; failures recorded as `failed`; circuit breaker; `trading notify test`; dashboard shows notifications and delivery state | Medium: "sent" means accepted by the SMTP server; watch the dashboard as well |
+| T24 | Alert fatigue: too many messages and real ones get ignored | Severity floor, disabled kinds, de-duplication window, hourly cap (critical exempt) | Low–medium |
 | T16 | Automatic halts cannot trip in a running system yet | Halts trip on account snapshots; the backtester and tests exercise them | Until Phase 6 records broker snapshots, nothing measures live equity; the kill switch is the manual stop |
 
 ## Known limitations at this stage
@@ -74,4 +76,4 @@ remains. It is reviewed at the end of every phase.
   live-gate minimums measure operating history, not profitability.
 - Account snapshots (and so the automatic halts) come from reconciliations;
   with `BROKER=none` there are none.
-- Alerts are log lines until Phase 7 notifications.
+- Alerts are e-mailed only when SMTP is configured; real SMTP delivery has not been tested from this environment.

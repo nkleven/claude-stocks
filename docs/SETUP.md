@@ -49,7 +49,14 @@ trading init-db                   # apply migrations
 trading create-user admin --role admin
 trading config-check
 trading serve                     # http://127.0.0.1:8000/docs
+
+# the dashboard (another terminal; Node.js 22)
+cd frontend && npm ci && npm run build && npm start   # http://127.0.0.1:3000
 ```
+
+Dashboard pages, its controls and e-mail notifications (`SMTP_*`,
+`NOTIFY_EMAIL_TO`, `notifications:` in `config/trading.yaml`):
+[DASHBOARD.md](DASHBOARD.md).
 
 ## Configuration
 
