@@ -32,6 +32,11 @@ jobs:
           python-version: "3.13"
           cache: pip
       - run: pip install -e ".[dev]"
+      - name: PostgreSQL 16 client tools (match the server for backup/restore tests)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q postgresql-client-16
+          echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+          /usr/lib/postgresql/16/bin/pg_dump --version
       - name: Lint
         run: ruff check .
       - name: Tests (SQLite)

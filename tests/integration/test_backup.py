@@ -28,14 +28,17 @@ pytestmark = pytest.mark.skipif(
 
 
 def run(script, *args, env, check=True, input=None):
-    return subprocess.run(  # noqa: S603 - fixed scripts from this repository
+    out = subprocess.run(  # noqa: S603 - fixed scripts from this repository
         [shutil.which("bash") or "/bin/bash", str(ROOT / "scripts" / script), *args],
         env={**os.environ, **env},
         capture_output=True,
         text=True,
-        check=check,
+        check=False,
         input=input,
     )
+    if check:
+        assert out.returncode == 0, f"{script} failed:\n{out.stderr}"
+    return out
 
 
 def counts(url):
@@ -137,3 +140,31 @@ def test_tampered_or_unconfirmed_restores_change_nothing(seeded, target, tmp_pat
     with engine.connect() as c:  # the target is still empty
         assert c.scalar(text("select count(*) from pg_tables where schemaname='public'")) == 0
     engine.dispose()
+
+
+def test_dump_from_a_newer_pg_dump_is_refused_with_a_reason(seeded, target, tmp_path):
+    import hashlib
+    import tarfile
+
+    archive = Path(
+        run(
+            "backup.sh", str(tmp_path / "b"), env={"DATABASE_URL": os.environ["TEST_DATABASE_URL"]}
+        ).stdout.strip()
+    )
+    unpacked = tmp_path / "x"
+    with tarfile.open(archive) as t:
+        t.extractall(unpacked, filter="data")
+    manifest = unpacked / "MANIFEST"
+    lines = [
+        "pg_dump=pg_dump (PostgreSQL) 99.0" if line.startswith("pg_dump=") else line
+        for line in manifest.read_text().splitlines()
+    ]
+    manifest.write_text("\n".join(lines) + "\n")
+    newer = tmp_path / "newer.tar"
+    with tarfile.open(newer, "w") as t:
+        for f in sorted(unpacked.iterdir()):
+            t.add(f, arcname=f"./{f.name}")
+    digest = hashlib.sha256(newer.read_bytes()).hexdigest()
+    Path(f"{newer}.sha256").write_text(f"{digest}  newer.tar\n")
+    out = run("restore.sh", str(newer), "--yes", env={"DATABASE_URL": target}, check=False)
+    assert out.returncode != 0 and "made by pg_dump 99" in out.stderr

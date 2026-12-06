@@ -70,6 +70,10 @@ passphrase, each with a `.sha256` file; archives older than `BACKUP_KEEP_DAYS`
 trained models, which are stored in the database), the simulated broker's
 account file and a manifest of checksums.
 
+Restore with the same PostgreSQL major version or newer than the one that made
+the dump: `restore.sh` refuses an archive made by a newer `pg_dump` than the
+target server (such dumps contain settings the older server rejects).
+
 **Copy backups off the host** (e.g. a nightly `rsync`/object-storage sync of
 `BACKUP_HOST_DIR`). A backup on the same disk does not survive the disk.
 

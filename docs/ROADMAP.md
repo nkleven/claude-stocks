@@ -836,6 +836,9 @@ smoke test (before the fit lock was added); CI rebuilds the image on push.
   (the proxy's); verified that the forwarded client address reaches the API.
 - `sha256sum` failed on unmatched globs in the backup manifest when optional
   files were absent.
+- CI: the runner's newer `pg_dump` wrote `SET transaction_timeout`, which the
+  PostgreSQL 16 server rejected on restore. `restore.sh` now refuses such an
+  archive up front with the reason, and CI uses the version-16 client tools.
 
 **Not verified / remaining**
 
