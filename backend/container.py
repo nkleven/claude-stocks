@@ -32,6 +32,8 @@ from backend.execution.live_gate import LiveGate
 from backend.execution.records import TradingRecords
 from backend.execution.reports import DailyReporter
 from backend.execution.service import TradingService
+from backend.notifications.channels import EmailChannel
+from backend.notifications.service import NotificationService
 from backend.risk.service import RiskService
 from backend.strategies.base import Strategy
 from backend.strategies.registry import build_strategies
@@ -82,6 +84,7 @@ class AppContainer:
     live_gate: LiveGate
     reports: DailyReporter
     records: TradingRecords
+    notifications: NotificationService
     broker: Any = None  # the broker adapter, or None with BROKER=none
     trader: TradingService | None = None
 
@@ -119,7 +122,14 @@ class AppContainer:
         signals = SignalService(db, trading, strategies, clock, calendar, cache)
         backtests = BacktestService(db, trading, clock, calendar)
         account_mode = "live" if settings.trading_mode is TradingMode.LIVE else "paper"
-        risk = RiskService(db, trading, clock, calendar, account_mode)
+        notifications = NotificationService(
+            db,
+            trading.config.notifications,
+            clock,
+            account_mode,
+            [c for c in (EmailChannel.from_settings(settings),) if c is not None],
+        )
+        risk = RiskService(db, trading, clock, calendar, account_mode, events=notifications)
         key, key_persistent = settings.effective_model_signing_key()
         if not key_persistent:
             log.warning(
@@ -128,7 +138,7 @@ class AppContainer:
             )
         ai = AIService(db, trading, clock, calendar, key, key_persistent)
         text = TextAnalysisService(db, trading, clock, edgar)
-        live_gate = LiveGate(db, settings, trading, clock, calendar)
+        live_gate = LiveGate(db, settings, trading, clock, calendar, events=notifications)
         reports = DailyReporter(db, trading, clock, calendar, account_mode)
         records = TradingRecords(db, account_mode)
         if broker is None:
@@ -145,6 +155,7 @@ class AppContainer:
                 market_data=market_data,
                 broker=broker,
                 live_gate=live_gate,
+                events=notifications,
             )
             if broker is not None
             else None
@@ -169,6 +180,7 @@ class AppContainer:
             live_gate,
             reports,
             records,
+            notifications,
             broker,
             trader,
         )

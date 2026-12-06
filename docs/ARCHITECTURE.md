@@ -432,11 +432,28 @@ Details: [EXECUTION.md](EXECUTION.md).
   an admin authorization bound to the trading-config hash, granted only with
   the paper track-record minimums. Nothing changes the mode automatically.
 
-### 4.10 Dashboard, notifications, security (Phases 7–8)
+### 4.10 Dashboard and notifications (Phase 7) — implemented
 
-Next.js + TypeScript dashboard (main, AI analysis, activity, strategy
-performance, risk, configuration). Email notifications through a `Notifier`
-interface with severity routing and de-duplication. JWT auth with
+* Events (`core/events.py`): an `EventSink` protocol (`emit(kind, title, body,
+  severity, details, dedup_key)`) that the risk service, reconciler, trading
+  service, worker and live gate call; `NullSink` when none is given. Emitting
+  never raises into the caller.
+* Notifications (`notifications/`): `NotificationService` stores every event
+  (`notifications` table, migration 0007) and routes it: disabled kinds and
+  severities below the minimum are skipped, a de-duplication key sent within the
+  window is suppressed, non-critical messages over the hourly cap are
+  suppressed, the rest go to the channels (SMTP e-mail; always the log) behind a
+  circuit breaker. Text is redacted of known secrets. Details:
+  [DASHBOARD.md](DASHBOARD.md#notifications).
+* Dashboard (`frontend/`): Next.js + TypeScript client of the API; the Next
+  server forwards `/api/*` to the backend. It holds no logic the API does not
+  enforce; its only actions are the kill switch, halt reset and a test message,
+  under the API's role checks. Read-only dashboard endpoints added:
+  `/trading/performance`, `/trading/equity`, `/notifications`.
+
+### 4.11 Security hardening (Phase 8)
+
+JWT auth with
 role-based access (viewer/trader/admin), Argon2 password hashing, login
 rate limiting, encryption of any secret stored in the database (Fernet with a
 key from the environment), structured JSON logs with secret redaction,

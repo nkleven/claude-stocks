@@ -39,6 +39,7 @@ from backend.core.clock import Clock
 from backend.core.config import LoadedTradingConfig
 from backend.core.enums import OrderLeg, OrderStatus
 from backend.core.errors import TradingSystemError
+from backend.core.events import EventKind, EventSink, Severity, safe_emit
 from backend.core.logging import get_logger, redact
 from backend.database.models import Order, Trade
 from backend.database.repositories.system import AuditRepository
@@ -71,6 +72,7 @@ class ReconcileResult:
     discrepancies: list[dict[str, Any]] = field(default_factory=list)
     snapshot: SnapshotResult | None = None
     error: str | None = None
+    events: list[tuple[EventKind, str, str, dict[str, Any]]] = field(default_factory=list)
 
     @property
     def run_id(self) -> int:
@@ -157,7 +159,9 @@ class Reconciler:
         broker: Broker,
         journal: OrderJournal,
         risk: RiskService,
+        events: EventSink | None = None,
     ):
+        self.events = events
         self.db = db
         self.config = trading.config
         self.clock = clock
@@ -165,11 +169,13 @@ class Reconciler:
         self.journal = journal
         self.risk = risk
         self.mode = journal.mode
+        self._pending: list[tuple[EventKind, str, str, dict[str, Any]]] = []
 
     # -- entry point -------------------------------------------------------------------
 
     def run(self, triggered_by: str = "system") -> ReconcileResult:
         started = self.clock.now()
+        self._pending = []  # events of trades closed in this run (sent after commit)
         try:
             process = getattr(self.broker, "process", None)
             if callable(process):  # the simulated broker triggers its open legs here
@@ -206,6 +212,7 @@ class Reconciler:
         if result.discrepancies:
             result.status = "discrepancies"
         self._store(result, triggered_by)
+        self._notify(result)
         for d in result.discrepancies:
             if d["severity"] != "info":
                 log.warning(
@@ -359,6 +366,17 @@ class Reconciler:
             for leg in orders.children(entry.id):
                 leg.trade_id = trade.id
             result.trades_opened += 1
+            verb = "Bought" if trade.direction == "long" else "Sold short"
+            result.events.append(
+                (
+                    EventKind.ORDER_EXECUTED,
+                    f"{verb} {trade.qty} {trade.symbol} at {trade.entry_price:,.2f}",
+                    f"{verb} {trade.qty} {trade.symbol} at {trade.entry_price:,.2f} "
+                    f"({self.mode}, strategy {trade.strategy or '-'}).\n"
+                    f"Protective stop: {trade.stop_price}  target: {trade.target_price}",
+                    {"trade_id": trade.id, "dedup_key": f"trade-open:{trade.id}"},
+                )
+            )
             AuditRepository(s).record(
                 "system",
                 "trade.opened",
@@ -399,6 +417,31 @@ class Reconciler:
         if trade.exit_price is not None:
             sign = 1.0 if trade.direction == "long" else -1.0
             trade.realized_pnl = sign * (trade.exit_price - trade.entry_price) * trade.qty
+        kind = {
+            OrderLeg.STOP_LOSS.value: EventKind.STOP_LOSS_HIT,
+            OrderLeg.TAKE_PROFIT.value: EventKind.TARGET_HIT,
+            OrderLeg.EXIT.value: EventKind.ORDER_EXECUTED,
+        }.get(reason, EventKind.RECONCILIATION)
+        label = {
+            EventKind.STOP_LOSS_HIT: "Stop-loss hit",
+            EventKind.TARGET_HIT: "Target reached",
+            EventKind.ORDER_EXECUTED: "Position closed",
+        }.get(kind, "Position closed without a visible fill")
+        pnl = (
+            f"realized P&L {trade.realized_pnl:+,.2f}"
+            if trade.realized_pnl is not None
+            else "no exit price known; P&L not recorded"
+        )
+        price = f"{trade.exit_price:,.2f}" if trade.exit_price is not None else "unknown"
+        self._pending.append(
+            (
+                kind,
+                f"{label}: {trade.symbol} ({pnl})",
+                f"{label}: {trade.qty} {trade.symbol} entered at {trade.entry_price:,.2f}, "
+                f"exited at {price} ({self.mode}, strategy {trade.strategy or '-'}); {pnl}.",
+                {"trade_id": trade.id, "reason": reason, "dedup_key": f"trade-close:{trade.id}"},
+            )
+        )
         AuditRepository(s).record(
             "system",
             "trade.closed",
@@ -524,4 +567,40 @@ class Reconciler:
         log.error("reconciliation failed", extra={"error": text})
         result = ReconcileResult(id=0, status="failed", started_at=started, error=text)
         self._store(result, triggered_by)
+        safe_emit(
+            self.events,
+            EventKind.BROKER_FAILURE,
+            f"Broker unreachable or invalid ({self.broker.name})",
+            f"Reconciliation #{result.id} could not read the {self.broker.name} account: "
+            f"{text}\n\nNo new orders are placed until a reconciliation succeeds. "
+            "Broker-side stop-loss orders already placed stay active at the broker.",
+            details={"reconciliation_id": result.id},
+            dedup_key=f"broker-failure:{self.mode}:{self.broker.name}",
+        )
         return result
+
+    def _notify(self, result: ReconcileResult) -> None:
+        for kind, title, body, extra in [*result.events, *self._pending]:
+            details = {k: v for k, v in extra.items() if k != "dedup_key"}
+            safe_emit(
+                self.events, kind, title, body, details=details, dedup_key=extra.get("dedup_key")
+            )
+        self._pending = []
+        problems = [d for d in result.discrepancies if d["severity"] != "info"]
+        if problems:
+            critical = any(d["severity"] == "critical" for d in problems)
+            lines = [f"- {d['kind']} {d['symbol'] or ''}: {d['message']}" for d in problems]
+            key = ",".join(sorted(f"{d['kind']}:{d['symbol']}" for d in problems))
+            safe_emit(
+                self.events,
+                EventKind.RECONCILIATION,
+                f"Reconciliation found {len(problems)} discrepanc"
+                + ("y" if len(problems) == 1 else "ies"),
+                f"Reconciliation #{result.id} ({self.broker.name}, {self.mode}):\n"
+                + "\n".join(lines)
+                + "\n\nNew entries in the affected symbols are blocked until a "
+                "reconciliation is clean.",
+                severity=Severity.CRITICAL if critical else Severity.WARNING,
+                details={"reconciliation_id": result.id, "discrepancies": problems},
+                dedup_key=f"discrepancies:{self.mode}:{key}"[:200],
+            )

@@ -52,12 +52,14 @@ class Env:
     """One 'process': its own risk service, gateway (approval key) and journal,
     sharing the database and the broker with any other process."""
 
-    def __init__(self, db, calendar, clock, broker, signals, loaded, cache, settings=None):
+    def __init__(
+        self, db, calendar, clock, broker, signals, loaded, cache, settings=None, events=None
+    ):
         self.db, self.clock, self.broker, self.signals = db, clock, broker, signals
         mode = "live" if settings is not None and settings.trading_mode.value == "live" else "paper"
-        self.risk = RiskService(db, loaded, clock, calendar, mode)
+        self.risk = RiskService(db, loaded, clock, calendar, mode, events=events)
         settings = settings or load_settings(_env_file=None)
-        self.gate = LiveGate(db, settings, loaded, clock)
+        self.gate = LiveGate(db, settings, loaded, clock, calendar, events=events)
         self.svc = TradingService(
             db=db,
             trading=loaded,
@@ -70,6 +72,7 @@ class Env:
             broker=broker,
             live_gate=self.gate,
             sleep=lambda s: clock.advance(timedelta(seconds=s)),
+            events=events,
         )
 
 

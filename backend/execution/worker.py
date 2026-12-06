@@ -29,12 +29,13 @@ from backend.core.clock import Clock, ensure_utc
 from backend.core.config import LoadedTradingConfig
 from backend.core.enums import IngestionStatus, Timeframe
 from backend.core.errors import LockNotAcquiredError
+from backend.core.events import EventKind, EventSink, safe_emit
 from backend.core.leader import LeaderLock
 from backend.core.logging import get_logger, redact
 from backend.data.ingestion import IngestionService
 from backend.database.repositories.trading import ReconciliationRepository, WorkerRunRepository
 from backend.database.session import Database
-from backend.execution.reports import DailyReporter
+from backend.execution.reports import DailyReporter, summary_text
 from backend.execution.service import TradingService
 
 log = get_logger(__name__)
@@ -57,6 +58,7 @@ class TradingWorker:
         reporter: DailyReporter,
         leader: LeaderLock,
         poll_seconds: float = 15.0,
+        events: EventSink | None = None,
     ):
         self.db = db
         self.config = trading_config.config
@@ -68,6 +70,7 @@ class TradingWorker:
         self.leader = leader
         self.mode = trading.mode
         self.poll_seconds = poll_seconds
+        self.events = events
         self._started = False
 
     # -- schedule helpers ---------------------------------------------------------------
@@ -130,16 +133,30 @@ class TradingWorker:
         if not self.leader.held:
             return {"job": name, "status": "skipped", "reason": "leader lock lost"}
         try:
-            return {"job": name, **fn()}
+            out = {"job": name, **fn()}
         except LockNotAcquiredError as exc:
             return {"job": name, "status": "skipped", "reason": str(exc)}
         except Exception as exc:
             log.exception("worker job failed", extra={"job": name})
-            return {
+            out = {
                 "job": name,
                 "status": "failed",
                 "error": redact(f"{type(exc).__name__}: {exc}"),
             }
+        if out.get("status") == "failed":
+            kind = EventKind.PROVIDER_FAILURE if name == "ingestion" else EventKind.JOB_FAILURE
+            safe_emit(
+                self.events,
+                kind,
+                f"Worker job failed: {name}",
+                f"The {name} job failed ({self.mode}); it is retried in "
+                f"{int(RETRY_AFTER.total_seconds() // 60)} minutes.\n"
+                f"Error: {out.get('error') or 'see the job record'}\n"
+                f"Record: worker run {out.get('run_id', '-')}",
+                details={k: v for k, v in out.items() if k != "job"},
+                dedup_key=f"job-failed:{self.mode}:{name}",
+            )
+        return out
 
     def _cycle(self, slot: datetime) -> dict[str, Any]:
         result = self.trading.run_cycle(
@@ -208,6 +225,16 @@ class TradingWorker:
                 IngestionStatus.SUCCEEDED: "succeeded",
                 IngestionStatus.PARTIAL: "partial",
             }.get(result.status, "failed")
+            if status == "partial":
+                safe_emit(
+                    self.events,
+                    EventKind.PROVIDER_FAILURE,
+                    "Daily data ingestion was incomplete",
+                    f"Daily bars for {d.isoformat()} were ingested only partly; signals for "
+                    "the symbols without fresh data are refused by the freshness check.",
+                    details=result.summary(),
+                    dedup_key=f"ingestion-partial:{d.isoformat()}",
+                )
             return status, result.summary()
 
         return self._record("ingestion", slot, work)
@@ -215,6 +242,14 @@ class TradingWorker:
     def _report(self, d: date, slot: datetime) -> dict[str, Any]:
         def work() -> tuple[str, dict[str, Any]]:
             report = self.reporter.generate(d, triggered_by="worker")
+            safe_emit(
+                self.events,
+                EventKind.DAILY_SUMMARY,
+                f"Daily summary {d.isoformat()} ({self.mode})",
+                summary_text(report),
+                details={"session_date": d.isoformat()},
+                dedup_key=f"daily-summary:{self.mode}:{d.isoformat()}",
+            )
             return "succeeded", {
                 "session_date": d.isoformat(),
                 "realized_pnl": report["trades"]["realized_pnl"],

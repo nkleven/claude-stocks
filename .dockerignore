@@ -11,3 +11,4 @@ docs
 frontend/node_modules
 data
 models/artifacts
+frontend/.next

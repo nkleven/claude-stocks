@@ -66,6 +66,7 @@ from backend.core.errors import (
     RiskViolationError,
     TradingSystemError,
 )
+from backend.core.events import EventKind, EventSink, safe_emit
 from backend.core.logging import get_logger, redact
 from backend.data.service import MarketDataService
 from backend.database.models import Instrument, Order, RiskDecisionRecord, SignalRecord, Trade
@@ -162,6 +163,7 @@ class TradingService:
         broker: Broker,
         live_gate: LiveGate,
         sleep: Callable[[float], None] = time.sleep,
+        events: EventSink | None = None,
     ):
         self.db = db
         self.trading = trading
@@ -176,6 +178,7 @@ class TradingService:
         self.live_gate = live_gate
         self.mode = risk.account_mode
         self.sleep = sleep
+        self.events = events
         self.journal = OrderJournal(db, clock, self.mode, broker.name)
         self.gateway = OrderGateway(
             broker, clock, self.journal, self.config.execution.entry_time_in_force
@@ -187,6 +190,7 @@ class TradingService:
             broker=broker,
             journal=self.journal,
             risk=risk,
+            events=events,
         )
 
     # -- schedule ----------------------------------------------------------------------
@@ -803,3 +807,21 @@ class TradingService:
             "trading cycle finished",
             extra={k: v for k, v in summary.items() if k not in ("proposals", "errors")},
         )
+        if result.proposals:
+            lines = [
+                f"- {p['symbol']} {p.get('action', '')} ({p['strategy']}): {p['outcome']}"
+                + (f" - {p['reason']}" if p.get("reason") else "")
+                for p in result.proposals
+            ]
+            safe_emit(
+                self.events,
+                EventKind.OPPORTUNITY,
+                f"{result.actionable} actionable signal(s): {result.count('submitted')} "
+                "order(s) submitted",
+                f"Trading cycle #{result.run_id} ({self.mode}, decision time "
+                f"{result.as_of.isoformat()}):\n" + "\n".join(lines) + "\n\nSignals are "
+                "proposals; every order passed the risk engine. Submitted is not filled: "
+                "fills are reported separately.",
+                details={"run_id": result.run_id, "proposals": result.proposals},
+                dedup_key=f"cycle:{self.mode}:{result.run_id}",
+            )

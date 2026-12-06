@@ -720,5 +720,60 @@ smoke test (before the fit lock was added); CI rebuilds the image on push.
 - Docker: the image builds the worker entrypoint, but no container run of the
   worker against a mock broker was done in this phase.
 - Limit entries, shorting, fractional shares, order replace: not implemented.
-- Notifications for discrepancies, halts and fills: Phase 7 (log lines today).
+- Notifications for discrepancies, halts and fills: delivered in Phase 7.
 - No paper trading has been run on market data; there is no track record.
+
+## Phase 7 report
+
+**Delivered** (details: [DASHBOARD.md](DASHBOARD.md))
+
+- Notifications: event sink wired into the risk service (kill switch, halts),
+  reconciliation (fills, stops, targets, discrepancies, broker failures), the
+  trading cycle (opportunities), the worker (job and ingestion failures, daily
+  summary) and the live gate (authorize/revoke). Every event is stored with its
+  delivery outcome (migration 0007); routing by kind and severity,
+  de-duplication window, hourly cap that spares critical messages, circuit
+  breaker, secret redaction. SMTP e-mail channel (STARTTLS/SSL, validated
+  settings). API (`/api/v1/notifications`), CLI (`trading notify`).
+- Dashboard: Next.js + TypeScript, six pages (overview, AI analysis, trading
+  activity, strategy performance, risk, configuration), responsive, light and
+  dark. Equity chart with hover tooltip and a table view. Controls limited to
+  what the API allows each role (kill switch on; admin off / halt reset with a
+  typed confirmation; test notification). New read-only endpoints
+  `/trading/performance` and `/trading/equity`.
+- Frontend Docker image (non-root, standalone output), compose `frontend`
+  service on `127.0.0.1:3000`, CI job (typecheck, unit tests, build) and image
+  build.
+
+**Acceptance criteria**
+
+- Dashboard with the six views, responsive: **met** — built with `next build`,
+  driven in Chromium (Playwright) against a running API with the simulated
+  broker: sign-in, every page in light and dark mode with no console errors,
+  kill switch on and off through the UI (wrong phrase refused), chart tooltip,
+  no horizontal overflow at 390 px width.
+- E-mail notifications for opportunities, executions, stops, targets, daily
+  summary, risk breaches, provider/broker failures and emergency shutdowns:
+  **met in tests** against a fake SMTP client and the simulated broker; **not
+  verified** against a real mail server (outbound SMTP is blocked here).
+
+**Found and fixed during the phase**
+
+- A Redis `dump.rdb` had been committed in Phase 6 (the server was started in
+  the repository); removed and ignored.
+- The equity chart scaled its text with its width and repeated axis labels
+  ("$101k" twice) on narrow ranges; it now draws at pixel size with labels
+  precise enough for the tick step.
+- White text on the dark-mode red and blue buttons had low contrast.
+
+**Not verified / remaining**
+
+- Real SMTP delivery (run `trading notify test` with your server).
+- No paper trading on market data has been run, so the dashboard has only been
+  seen with a simulated account with no trades; figures with real activity
+  (long tables, many points) were checked only in unit tests.
+- No end-to-end browser tests run in CI (the Playwright check was manual);
+  dashboard unit tests cover formatting, the API client and the chart.
+- The CSP allows inline scripts (Next.js without nonces); tightening is
+  Phase 8 work, with TLS, login rate limiting and monitoring.
+- One delivery channel (e-mail); no SMS/chat integrations.

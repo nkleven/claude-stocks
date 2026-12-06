@@ -31,6 +31,7 @@ from backend.core.clock import Clock
 from backend.core.config import LIVE_TRADING_CONFIRMATION_PHRASE, LoadedTradingConfig, Settings
 from backend.core.enums import BrokerName, TradingMode
 from backend.core.errors import LiveTradingGateError, LiveTradingNotAuthorizedError
+from backend.core.events import EventKind, EventSink, Severity, safe_emit
 from backend.core.logging import get_logger
 from backend.database.models import AccountSnapshot, LiveAuthorization
 from backend.database.repositories.risk import RiskStateRepository
@@ -80,12 +81,14 @@ class LiveGate:
         trading: LoadedTradingConfig,
         clock: Clock,
         calendar: TradingCalendar | None = None,
+        events: EventSink | None = None,
     ):
         self.db = db
         self.settings = settings
         self.trading = trading
         self.clock = clock
         self.calendar = calendar or get_calendar()
+        self.events = events
 
     def _trading_days(self, snaps: list[AccountSnapshot]) -> list[date]:
         """Sessions during whose regular hours a broker snapshot was taken."""
@@ -253,6 +256,15 @@ class LiveGate:
             "live trading authorized (takes effect only when started in live mode)",
             extra={"actor": actor, "config_sha256": self.trading.sha256},
         )
+        safe_emit(
+            self.events,
+            EventKind.LIVE_GATE,
+            "Live trading authorized",
+            f"{actor} authorized live trading for trading config "
+            f"{self.trading.sha256[:12]}.\nReason: {text}\n\nIt takes effect only when the "
+            "system is started with the live settings. Live orders use real money.",
+            details={"authorization_id": out["id"], "config_sha256": self.trading.sha256},
+        )
         return out
 
     def revoke(self, actor: str, reason: str) -> dict[str, Any]:
@@ -277,4 +289,12 @@ class LiveGate:
                 )
             out = [authorization_dict(r) for r in rows]
         log.warning("live trading authorization revoked", extra={"actor": actor})
+        safe_emit(
+            self.events,
+            EventKind.LIVE_GATE,
+            "Live trading authorization revoked",
+            f"{actor} revoked {len(out)} live-trading authorization(s).\nReason: {text}",
+            severity=Severity.WARNING,
+            details={"revoked": [r["id"] for r in out]},
+        )
         return {"revoked": out}
