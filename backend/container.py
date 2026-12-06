@@ -29,6 +29,7 @@ from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database
 from backend.execution.brokers import build_broker
 from backend.execution.live_gate import LiveGate
+from backend.execution.records import TradingRecords
 from backend.execution.reports import DailyReporter
 from backend.execution.service import TradingService
 from backend.risk.service import RiskService
@@ -80,6 +81,7 @@ class AppContainer:
     text: TextAnalysisService
     live_gate: LiveGate
     reports: DailyReporter
+    records: TradingRecords
     broker: Any = None  # the broker adapter, or None with BROKER=none
     trader: TradingService | None = None
 
@@ -126,8 +128,9 @@ class AppContainer:
             )
         ai = AIService(db, trading, clock, calendar, key, key_persistent)
         text = TextAnalysisService(db, trading, clock, edgar)
-        live_gate = LiveGate(db, settings, trading, clock)
+        live_gate = LiveGate(db, settings, trading, clock, calendar)
         reports = DailyReporter(db, trading, clock, calendar, account_mode)
+        records = TradingRecords(db, account_mode)
         if broker is None:
             broker = build_broker(settings, trading, clock, calendar, db, market_data)
         trader = (
@@ -165,6 +168,7 @@ class AppContainer:
             text,
             live_gate,
             reports,
+            records,
             broker,
             trader,
         )

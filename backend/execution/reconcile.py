@@ -108,10 +108,17 @@ def discrepancy(kind: str, severity: str, symbol: str | None, message: str, **de
     }
 
 
+def mask_account_id(account_id: str | None) -> str | None:
+    """Only the last four characters of a brokerage account number are shown or stored."""
+    if not account_id:
+        return account_id
+    return ("*" * 4 + account_id[-4:]) if len(account_id) > 4 else "****"
+
+
 def account_dict(a: BrokerAccount) -> dict[str, Any]:
     return json_safe(
         {
-            "account_id": a.account_id,
+            "account_id": mask_account_id(a.account_id),
             "status": a.status,
             "currency": a.currency,
             "equity": a.equity,

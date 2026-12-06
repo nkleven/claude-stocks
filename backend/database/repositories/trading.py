@@ -307,17 +307,6 @@ class LiveAuthorizationRepository:
         return list(self.s.scalars(q))
 
 
-def paper_trading_days(session: Session, mode: str, sources_like: str = "broker:%") -> list[date]:
-    """Sessions with at least one account snapshot recorded from a broker."""
-    q = (
-        select(AccountSnapshot.session_date)
-        .where(AccountSnapshot.mode == mode, AccountSnapshot.source.like(sources_like))
-        .distinct()
-        .order_by(AccountSnapshot.session_date)
-    )
-    return list(session.scalars(q))
-
-
 def snapshots_between(
     session: Session, mode: str, start: datetime, end: datetime
 ) -> list[AccountSnapshot]:

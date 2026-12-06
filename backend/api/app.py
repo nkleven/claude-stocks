@@ -21,10 +21,12 @@ from backend.api.routers import (
     risk,
     signals,
     system,
+    trading,
 )
 from backend.container import AppContainer
 from backend.core.config import get_settings
 from backend.core.errors import (
+    BrokerError,
     CapabilityNotSupportedError,
     LockNotAcquiredError,
     ProviderError,
@@ -119,6 +121,12 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         # bad gateway: our own API must not answer 401/403 for a provider's refusal.
         return _error(status.HTTP_502_BAD_GATEWAY, str(exc))
 
+    @app.exception_handler(BrokerError)
+    async def _broker(_: Request, exc: BrokerError):
+        # The broker refused or is unreachable (credentials included): a bad gateway,
+        # never 401/403 from our own API.
+        return _error(status.HTTP_502_BAD_GATEWAY, str(exc))
+
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception):
         log.exception("unhandled error", extra={"path": request.url.path})
@@ -132,6 +140,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     app.include_router(backtests.router)
     app.include_router(risk.router)
     app.include_router(ai.router)
+    app.include_router(trading.router)
     return app
 
 

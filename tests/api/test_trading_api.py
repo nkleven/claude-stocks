@@ -1,0 +1,211 @@
+"""Trading endpoints against the simulated broker (SYNTHETIC bars): roles,
+confirmations, records, reports, the live gate and broker errors."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.api.app import create_app
+from backend.brokerages.simulated import SimulatedBroker
+from backend.container import AppContainer
+from backend.core.clock import FixedClock
+from backend.core.config import DEFAULT_TRADING_CONFIG, load_settings, load_trading_config
+from backend.core.enums import Role
+from backend.core.errors import BrokerAuthError
+from backend.core.jobs import JobManager
+from backend.core.security import hash_password
+from backend.data.providers.registry import ProviderRegistry
+from backend.database.repositories.system import UserRepository
+from tests.api.conftest import JWT, PASSWORDS, token
+from tests.fixtures import random_walk_frame, start_for, store_frame
+from tests.fixtures.trading import LAST_SESSION, NOW, FakeSignals, Prices, sig
+
+T = "/api/v1/trading"
+CONFIRM = {"confirm": True}
+
+
+def build(db, calendar, cache, *, broker_factory=None):
+    clock = FixedClock(NOW)
+    closes = {}
+    for i, symbol in enumerate(("AAA", "BBB")):
+        frame = random_walk_frame(
+            calendar, 120, seed=i + 3, start=start_for(calendar, LAST_SESSION, 120)
+        )
+        store_frame(db, symbol, frame, NOW)
+        closes[symbol] = float(frame["close"].iloc[-1])
+    prices = Prices(closes)
+    broker = (
+        broker_factory(clock, calendar, prices)
+        if broker_factory
+        else SimulatedBroker(clock=clock, calendar=calendar, price_of=prices)
+    )
+    settings = load_settings(
+        _env_file=None,
+        database_url=db.url,
+        redis_url=None,
+        jwt_secret=JWT,
+        environment="test",
+        broker="simulated" if broker is not None else "none",
+    )
+    c = AppContainer.build(
+        settings,
+        trading=load_trading_config(DEFAULT_TRADING_CONFIG),
+        clock=clock,
+        db=db,
+        cache=cache,
+        registry=ProviderRegistry({}, {}),
+        jobs=JobManager(cache, clock, inline=True),
+        broker=broker,
+        configure_logs=False,
+    )
+    if c.trader is not None:
+        c.trader.signals = FakeSignals([sig(calendar, closes, "AAA")])
+        c.trader.sleep = lambda s: clock.advance(timedelta(seconds=s))
+    with db.session() as s:
+        for role in Role:
+            UserRepository(s).create(
+                role.value, hash_password(PASSWORDS[role.value]), role, clock.now()
+            )
+    return c, clock, prices, closes
+
+
+@pytest.fixture
+def sim(db, calendar, cache):
+    c, clock, prices, closes = build(db, calendar, cache)
+    with TestClient(create_app(c)) as client:
+        yield client, c, clock, prices, closes
+
+
+def test_without_a_broker_reads_work_and_actions_conflict(client):
+    viewer, trader = token(client, "viewer"), token(client, "trader")
+    r = client.get(f"{T}/status", headers=viewer)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["broker"] == "none" and body["broker_configured"] is False
+    assert body["open_orders"] == 0 and body["live_orders_allowed"] is False
+    assert "Nothing here is investment advice" in body["note"]
+    assert client.get(f"{T}/account", headers=viewer).status_code == 409
+    assert client.post(f"{T}/reconcile", headers=trader).status_code == 409
+    assert client.post(f"{T}/cycle", json=CONFIRM, headers=trader).status_code == 409
+    assert client.get(f"{T}/orders", headers=viewer).json() == []
+    assert client.get(f"{T}/status").status_code == 401
+
+
+def test_a_cycle_through_the_api(sim):
+    client, _, clock, prices, closes = sim
+    viewer, trader = token(client, "viewer"), token(client, "trader")
+    assert client.post(f"{T}/cycle", json=CONFIRM, headers=viewer).status_code == 403
+    assert client.post(f"{T}/cycle", json={}, headers=trader).status_code == 422
+    assert client.post(f"{T}/cycle", json={"confirm": False}, headers=trader).status_code == 422
+
+    r = client.post(f"{T}/cycle", json=CONFIRM, headers=trader)
+    assert r.status_code == 200, r.text
+    cycle = r.json()
+    assert cycle["submitted"] == 1 and cycle["status"] == "succeeded" and cycle["mode"] == "paper"
+    again = client.post(f"{T}/cycle", json=CONFIRM, headers=trader).json()
+    assert again["submitted"] == 0  # the same slot sends nothing twice
+
+    orders = client.get(f"{T}/orders", headers=viewer).json()
+    assert {o["leg"] for o in orders} == {"entry", "stop_loss", "take_profit"}
+    entry = next(o for o in orders if o["leg"] == "entry")
+    assert entry["status"] == "filled" and entry["order_class"] == "bracket"
+    detail = client.get(f"{T}/orders/{entry['id']}", headers=viewer).json()
+    assert {leg["leg"] for leg in detail["legs"]} == {"stop_loss", "take_profit"}
+    assert client.get(f"{T}/orders?leg=entry", headers=viewer).json()[0]["id"] == entry["id"]
+    assert client.get(f"{T}/orders?status=bogus", headers=viewer).status_code == 422
+    assert client.get(f"{T}/orders/999999", headers=viewer).status_code == 404
+
+    trades = client.get(f"{T}/trades?status=open", headers=viewer).json()
+    assert len(trades) == 1 and trades[0]["symbol"] == "AAA"
+    trade = client.get(f"{T}/trades/{trades[0]['id']}", headers=viewer).json()
+    assert {o["leg"] for o in trade["orders"]} == {"entry", "stop_loss", "take_profit"}
+
+    account = client.get(f"{T}/account", headers=viewer).json()
+    assert account["paper"] is True and account["broker"] == "simulated"
+    assert account["account"]["account_id"].startswith("****")
+    assert [p["symbol"] for p in account["positions"]] == ["AAA"]
+
+    status = client.get(f"{T}/status", headers=viewer).json()
+    assert status["broker_configured"] and status["broker_paper"] is True
+    assert status["open_trades"] == 1 and status["latest_cycle"]["kind"] == "trading_cycle"
+
+    # A stop-out shows up after a reconciliation.
+    assert client.post(f"{T}/reconcile", headers=viewer).status_code == 403
+    prices["AAA"] = closes["AAA"] * 0.95
+    clock.advance(timedelta(minutes=5))
+    rec = client.post(f"{T}/reconcile", headers=trader).json()
+    assert rec["status"] == "ok" and rec["trades_closed"] == 1
+    closed = client.get(f"{T}/trades?status=closed", headers=viewer).json()
+    assert closed[0]["exit_reason"] == "stop_loss" and closed[0]["realized_pnl"] < 0
+
+    recs = client.get(f"{T}/reconciliations", headers=viewer).json()
+    assert recs and "account" not in recs[0]
+    full = client.get(f"{T}/reconciliations/{recs[0]['id']}", headers=viewer).json()
+    assert full["account"]["account_id"].startswith("****") and "discrepancies" in full
+    runs = client.get(f"{T}/worker-runs?kind=trading_cycle", headers=viewer).json()
+    assert len(runs) == 2 and all(r["triggered_by"] == "trader" for r in runs)
+
+
+def test_daily_reports(sim):
+    client, *_ = sim
+    viewer, trader = token(client, "viewer"), token(client, "trader")
+    client.post(f"{T}/cycle", json=CONFIRM, headers=trader)
+    day = "2024-07-10"
+    assert client.get(f"{T}/reports/{day}", headers=viewer).status_code == 404
+    assert client.post(f"{T}/reports/{day}", headers=viewer).status_code == 403
+    assert client.post(f"{T}/reports/2024-07-11", headers=trader).status_code == 400  # future
+    r = client.post(f"{T}/reports/{day}", headers=trader)
+    assert r.status_code == 200 and r.json()["orders"]["total"] >= 1
+    assert client.get(f"{T}/reports/{day}", headers=viewer).json()["session_date"] == day
+    assert client.get(f"{T}/reports", headers=viewer).json()[0]["session_date"] == day
+
+
+def test_live_gate_endpoints(sim):
+    client, *_ = sim
+    viewer, trader, admin = (token(client, u) for u in ("viewer", "trader", "admin"))
+    status = client.get(f"{T}/live/status", headers=viewer).json()
+    assert status["live_orders_allowed"] is False
+    assert "TRADING_MODE is not live" in status["blocking"]
+    assert status["track_record"]["meets_minimums"] is False
+
+    body = {"reason": "reviewed the paper record", "confirm": True}
+    assert client.post(f"{T}/live/authorize", json=body, headers=trader).status_code == 403
+    no_confirm = {"reason": "reviewed the paper record"}
+    assert client.post(f"{T}/live/authorize", json=no_confirm, headers=admin).status_code == 422
+    r = client.post(f"{T}/live/authorize", json=body, headers=admin)
+    assert r.status_code == 409 and "does not meet the minimums" in r.json()["detail"]
+    r = client.post(f"{T}/live/revoke", json={"reason": "stop"}, headers=trader)
+    assert r.status_code == 409 and "no active" in r.json()["detail"]
+    assert (
+        client.post(f"{T}/live/revoke", json={"reason": "stop"}, headers=viewer).status_code == 403
+    )
+
+
+class RefusingBroker(SimulatedBroker):
+    def get_account(self):
+        raise BrokerAuthError("alpaca", "the broker refused the credentials ALPACASECRET123456")
+
+
+def test_broker_errors_are_a_bad_gateway(db, calendar, cache):
+    c, *_ = build(
+        db,
+        calendar,
+        cache,
+        broker_factory=lambda clock, cal, prices: RefusingBroker(
+            clock=clock, calendar=cal, price_of=prices
+        ),
+    )
+    with TestClient(create_app(c)) as client:
+        r = client.get(f"{T}/account", headers=token(client, "viewer"))
+    assert r.status_code == 502
+    assert "refused" in r.json()["detail"]
+
+
+def test_report_dates_must_be_valid(sim):
+    client, *_ = sim
+    trader = token(client, "trader")
+    assert client.post(f"{T}/reports/not-a-date", headers=trader).status_code == 422
+    assert client.get(f"{T}/reports/2024-13-01", headers=trader).status_code == 422

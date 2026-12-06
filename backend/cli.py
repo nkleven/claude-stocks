@@ -51,6 +51,21 @@ events_app = typer.Typer(help="Rule-based corporate event detection.", no_args_i
 ai_app.add_typer(events_app, name="events")
 filings_app = typer.Typer(help="SEC EDGAR filings and their sentiment.", no_args_is_help=True)
 ai_app.add_typer(filings_app, name="filings")
+worker_app = typer.Typer(
+    help="The scheduled worker: trading cycles, reconciliation, ingestion, daily report.",
+    no_args_is_help=True,
+)
+app.add_typer(worker_app, name="worker")
+trade_app = typer.Typer(
+    help="Paper trading through the configured broker: cycles, reconciliation, records.",
+    no_args_is_help=True,
+)
+app.add_typer(trade_app, name="trade")
+live_app = typer.Typer(
+    help="The live-trading gate: status, administrator authorization, revocation.",
+    no_args_is_help=True,
+)
+app.add_typer(live_app, name="live")
 
 RESUME_PHRASE = "RESUME TRADING"
 
@@ -154,6 +169,7 @@ def config_check() -> None:
                 "environment": settings.environment.value,
                 "trading_mode": settings.trading_mode.value,
                 "live_trading_enabled": settings.live_trading_enabled,
+                "broker": settings.broker.value,
                 "live_confirmation_phrase_set": bool(
                     settings.live_trading_confirmation
                     and settings.live_trading_confirmation.get_secret_value()
@@ -1132,6 +1148,270 @@ def filings_score(limit: int = 50) -> None:
 def filings_list(symbol: str | None = None, form: str | None = None, limit: int = 50) -> None:
     with _container() as c:
         _echo(c.text.list_filings(symbol=symbol, form=form, limit=limit))
+
+
+# -- trading: worker, cycles, records, the live gate --------------------------------------
+
+LIVE_CYCLE_PHRASE = "PLACE LIVE ORDERS"
+AUTHORIZE_LIVE_PHRASE = "AUTHORIZE LIVE TRADING"
+NO_BROKER = "no broker is configured (BROKER=none): set BROKER=simulated or BROKER=alpaca"
+
+
+def _trader_or_exit(c):
+    if c.trader is None:
+        typer.secho(NO_BROKER, fg=typer.colors.RED, err=True)
+        raise typer.Exit(2)
+    return c.trader
+
+
+def _typed(phrase: str, what: str) -> None:
+    """A phrase the operator must type; there is no bypass flag."""
+    typer.secho(what, fg=typer.colors.YELLOW, err=True)
+    typed = typer.prompt(f"Type {phrase!r} to confirm", default="", show_default=False, err=True)
+    if typed.strip() != phrase:
+        typer.secho("not confirmed; nothing changed", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+
+
+@worker_app.command("run")
+def worker_run(
+    once: Annotated[bool, typer.Option("--once", help="Run what is due now, then exit")] = False,
+    poll_seconds: Annotated[float, typer.Option(min=1.0, help="Seconds between passes")] = 15.0,
+) -> None:
+    """Run the schedule. One worker holds the leader lock (Redis); others wait."""
+    import signal
+    import threading
+
+    from backend.core.cache import MemoryCache
+    from backend.core.enums import Environment
+    from backend.core.leader import LeaderLock
+    from backend.execution.worker import TradingWorker
+
+    with _container() as c:
+        trader = _trader_or_exit(c)
+        if isinstance(c.cache, MemoryCache):
+            if c.settings.environment is Environment.PRODUCTION:
+                typer.secho(
+                    "REDIS_URL is required for the worker in production (leader lock)",
+                    fg=typer.colors.RED,
+                    err=True,
+                )
+                raise typer.Exit(2)
+            typer.secho(
+                "no REDIS_URL: the leader lock only covers this process; run one worker",
+                fg=typer.colors.YELLOW,
+                err=True,
+            )
+        c.record_startup("worker")
+        worker = TradingWorker(
+            db=c.db,
+            trading_config=c.trading,
+            clock=c.clock,
+            calendar=c.calendar,
+            trading=trader,
+            ingestion=c.ingestion,
+            reporter=c.reports,
+            leader=LeaderLock(c.cache),
+            poll_seconds=poll_seconds,
+        )
+        if once:
+            try:
+                jobs = worker.tick()
+            finally:
+                worker.leader.release()
+            _echo(jobs)
+            if any(j.get("status") == "failed" for j in jobs):
+                raise typer.Exit(1)
+            return
+        stop = threading.Event()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda *_: stop.set())
+        worker.run(stop)
+
+
+@trade_app.command("status")
+def trade_status() -> None:
+    """Open orders and trades, the latest cycle and reconciliation (database only)."""
+    with _container() as c:
+        out = c.records.overview()
+        out["broker"] = c.settings.broker.value
+        out["broker_paper"] = getattr(c.broker, "paper", None)
+        out["trading_allowed"] = c.risk.status()["trading_allowed"]
+    _echo(out)
+
+
+@trade_app.command("account")
+def trade_account() -> None:
+    """The account and positions as the broker reports them now (read-only)."""
+    from backend.execution.reconcile import account_dict, position_dict
+
+    with _container() as c:
+        trader = _trader_or_exit(c)
+        account = trader.broker.get_account()
+        positions = trader.broker.get_positions()
+        _echo(
+            {
+                "broker": trader.broker.name,
+                "paper": trader.broker.paper,
+                "account": account_dict(account),
+                "positions": [position_dict(p) for p in positions],
+            }
+        )
+
+
+@trade_app.command("cycle")
+def trade_cycle(
+    yes: Annotated[bool, typer.Option("--yes", help="Paper mode: skip the prompt")] = False,
+) -> None:
+    """Run one trading cycle for the current slot (reconcile, signals, risk,
+    orders, reconcile). Re-running a slot sends nothing twice. In live mode the
+    operator must type a phrase every time; there is no bypass."""
+    with _container() as c:
+        trader = _trader_or_exit(c)
+        if trader.mode == "live":
+            _typed(LIVE_CYCLE_PHRASE, "This cycle may place LIVE orders with real money.")
+        elif not yes and not typer.confirm(
+            f"Run a trading cycle against the {trader.broker.name} paper account?", err=True
+        ):
+            raise typer.Exit(1)
+        result = trader.run_cycle(triggered_by="cli")
+    _echo(result.summary())
+    if result.status.value == "failed":
+        raise typer.Exit(1)
+
+
+@trade_app.command("reconcile")
+def trade_reconcile() -> None:
+    """Compare the order journal with the broker now (places no orders)."""
+    with _container() as c:
+        result = _trader_or_exit(c).reconcile("cli")
+    _echo(result.summary())
+    if not result.ok:
+        raise typer.Exit(1)
+
+
+@trade_app.command("orders")
+def trade_orders(
+    symbol: Annotated[str | None, typer.Option(help="Only this symbol")] = None,
+    status: Annotated[str | None, typer.Option(help="e.g. filled, unknown, rejected")] = None,
+    leg: Annotated[str | None, typer.Option(help="entry | stop_loss | take_profit | exit")] = None,
+    limit: Annotated[int, typer.Option(min=1, max=500)] = 20,
+) -> None:
+    """The order journal, newest first."""
+    with _container() as c:
+        rows = c.records.orders(symbol=symbol, status=status, leg=leg, limit=limit)
+    _echo(rows)
+
+
+@trade_app.command("trades")
+def trade_trades(
+    symbol: Annotated[str | None, typer.Option(help="Only this symbol")] = None,
+    status: Annotated[str | None, typer.Option(help="open | closed")] = None,
+    limit: Annotated[int, typer.Option(min=1, max=500)] = 20,
+) -> None:
+    """Round trips, newest first (paper fills are simulated by the broker)."""
+    with _container() as c:
+        rows = c.records.trades(symbol=symbol, status=status, limit=limit)
+    _echo(rows)
+
+
+@trade_app.command("reconciliations")
+def trade_reconciliations(
+    rec_id: Annotated[int | None, typer.Argument(help="Show one in full")] = None,
+    limit: Annotated[int, typer.Option(min=1, max=500)] = 20,
+) -> None:
+    with _container() as c:
+        if rec_id is not None:
+            out = c.records.reconciliation(rec_id)
+            if out is None:
+                typer.secho("reconciliation not found", fg=typer.colors.RED, err=True)
+                raise typer.Exit(1)
+            _echo(out)
+            return
+        _echo(c.records.reconciliations(limit=limit))
+
+
+@trade_app.command("runs")
+def trade_runs(
+    kind: Annotated[
+        str | None, typer.Option(help="trading_cycle | ingestion | daily_report")
+    ] = None,
+    limit: Annotated[int, typer.Option(min=1, max=500)] = 20,
+) -> None:
+    """Worker and manual runs, newest first."""
+    with _container() as c:
+        _echo(c.records.worker_runs(kind=kind, limit=limit))
+
+
+@trade_app.command("report")
+def trade_report(
+    day: Annotated[str | None, typer.Option("--date", help="YYYY-MM-DD (default: today)")] = None,
+    generate: Annotated[bool, typer.Option(help="Build and store it now")] = False,
+) -> None:
+    """The daily report for a session, from the stored records."""
+    with _container() as c:
+        d = _date(day, "--date") if day else c.calendar.local_date(c.clock.now())
+        if generate:
+            if d > c.calendar.local_date(c.clock.now()):
+                typer.secho("that date is in the future", fg=typer.colors.RED, err=True)
+                raise typer.Exit(1)
+            out = c.reports.generate(d, triggered_by="cli")
+        else:
+            out = c.reports.get(d)
+            if out is None:
+                typer.secho(
+                    f"no report stored for {d} (use --generate)", fg=typer.colors.RED, err=True
+                )
+                raise typer.Exit(1)
+    _echo(out)
+
+
+@live_app.command("status")
+def live_status() -> None:
+    """Every live-trading gate, what still blocks live orders, the paper record."""
+    with _container() as c:
+        _echo(c.live_gate.status())
+
+
+@live_app.command("authorize")
+def live_authorize(reason: ReasonOpt) -> None:
+    """Record an administrator's authorization for the trading config in force
+    (asks for a typed confirmation). It switches nothing on: live orders also need
+    TRADING_MODE=live and the other live settings, and a restart."""
+    from backend.core.errors import LiveTradingGateError
+
+    with _container() as c:
+        record = c.live_gate.track_record()
+        _echo({"track_record": record, "config_sha256": c.trading.sha256})
+        if not record["meets_minimums"]:
+            typer.secho(
+                "the paper track record does not meet the minimums", fg=typer.colors.RED, err=True
+            )
+            raise typer.Exit(1)
+        _typed(
+            AUTHORIZE_LIVE_PHRASE,
+            "Live trading uses real money. Paper results do not predict live results.",
+        )
+        try:
+            out = c.live_gate.authorize("cli", reason)
+        except (LiveTradingGateError, ValueError) as exc:
+            typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(1) from None
+    _echo(out)
+
+
+@live_app.command("revoke")
+def live_revoke(reason: ReasonOpt) -> None:
+    """Revoke every active live-trading authorization (no confirmation: it only stops)."""
+    from backend.core.errors import LiveTradingGateError
+
+    with _container() as c:
+        try:
+            out = c.live_gate.revoke("cli", reason)
+        except (LiveTradingGateError, ValueError) as exc:
+            typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(1) from None
+    _echo(out)
 
 
 @app.command("serve")

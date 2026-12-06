@@ -253,6 +253,30 @@ def test_live_authorization_needs_the_paper_track_record(setup, db, calendar):
     with pytest.raises(LiveTradingGateError, match="does not meet the minimums"):
         gate.authorize("admin", "ready")
     seed_track_record(db, calendar, days=60, trades=50)
+    # Snapshots outside a session's regular hours add no trading day.
+    later = date(2024, 6, 3)
+    with db.session() as s:
+        for ts in (
+            calendar.session(later).close + timedelta(hours=1),  # after the close
+            datetime(2024, 6, 8, 15, tzinfo=UTC),  # a Saturday, attributed to Friday
+        ):
+            s.add(
+                AccountSnapshot(
+                    ts=ts,
+                    session_date=calendar.local_date(ts)
+                    if calendar.is_session(calendar.local_date(ts))
+                    else date(2024, 6, 7),
+                    mode="paper",
+                    source="broker:simulated",
+                    equity=100_000,
+                    cash=100_000,
+                    buying_power=100_000,
+                    gross_exposure=0,
+                    positions=0,
+                    recorded_by="test",
+                    recorded_at=ts,
+                )
+            )
     record = gate.track_record()
     assert (record["trading_days"], record["closed_trades"]) == (60, 50)
     assert record["meets_minimums"] and record["realized_pnl"] == 0.0

@@ -9,9 +9,11 @@ Live orders need all of:
    config in force (its SHA-256). Changing the config (a limit, a strategy
    parameter) voids it until an administrator authorizes again;
 3. the authorization is granted only when the paper track record meets
-   ``paper_trading.min_trading_days`` (sessions with a reconciled paper account
-   snapshot) and ``paper_trading.min_closed_trades`` (paper round trips with a
-   known exit price), and while no kill switch or halt is active.
+   ``paper_trading.min_trading_days`` (sessions with a paper account snapshot
+   from the broker taken during that session's regular hours, so reconciling on
+   a weekend or overnight adds nothing) and ``paper_trading.min_closed_trades``
+   (paper round trips with a known exit price), and while no kill switch or
+   halt is active.
 
 An authorization switches nothing on. The system never changes its own mode:
 the operator restarts it with the live settings. The track record is reported
@@ -21,21 +23,22 @@ as it is; meeting the minimums says nothing about future profitability.
 from __future__ import annotations
 
 import math
+from datetime import date
 from typing import Any
 
+from backend.core.calendar import TradingCalendar, get_calendar
 from backend.core.clock import Clock
 from backend.core.config import LIVE_TRADING_CONFIRMATION_PHRASE, LoadedTradingConfig, Settings
 from backend.core.enums import BrokerName, TradingMode
 from backend.core.errors import LiveTradingGateError, LiveTradingNotAuthorizedError
 from backend.core.logging import get_logger
-from backend.database.models import LiveAuthorization
+from backend.database.models import AccountSnapshot, LiveAuthorization
 from backend.database.repositories.risk import RiskStateRepository
 from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.trading import (
     LiveAuthorizationRepository,
     TradeRepository,
     broker_snapshots,
-    paper_trading_days,
 )
 from backend.database.session import Database
 from backend.risk.service import json_safe
@@ -71,21 +74,39 @@ def authorization_dict(row: LiveAuthorization) -> dict[str, Any]:
 
 class LiveGate:
     def __init__(
-        self, db: Database, settings: Settings, trading: LoadedTradingConfig, clock: Clock
+        self,
+        db: Database,
+        settings: Settings,
+        trading: LoadedTradingConfig,
+        clock: Clock,
+        calendar: TradingCalendar | None = None,
     ):
         self.db = db
         self.settings = settings
         self.trading = trading
         self.clock = clock
+        self.calendar = calendar or get_calendar()
+
+    def _trading_days(self, snaps: list[AccountSnapshot]) -> list[date]:
+        """Sessions during whose regular hours a broker snapshot was taken."""
+        days: set[date] = set()
+        for snap in snaps:
+            d = snap.session_date
+            if d in days or not self.calendar.is_session(d):
+                continue
+            session = self.calendar.session(d)
+            if session.open <= snap.ts <= session.close:
+                days.add(d)
+        return sorted(days)
 
     # -- paper track record ---------------------------------------------------------
 
     def track_record(self) -> dict[str, Any]:
         cfg = self.trading.config.paper_trading
         with self.db.session() as s:
-            days = paper_trading_days(s, "paper")
             closed = TradeRepository(s).closed_with_price("paper")
             snaps = broker_snapshots(s, "paper")
+            days = self._trading_days(snaps)
             pnl = [t.realized_pnl for t in closed if t.realized_pnl is not None]
             peak, max_dd = -math.inf, 0.0
             for snap in snaps:
