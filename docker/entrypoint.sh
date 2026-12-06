@@ -2,6 +2,7 @@
 # Container entrypoint.
 #   api      run the API server (migrations are applied by the separate `migrate` service)
 #   migrate  apply database migrations and exit
+#   worker   run the trading schedule (needs BROKER and REDIS_URL; see docs/SETUP.md)
 #   *        any other `trading` CLI command, e.g. `ingest bars --symbols AAPL`
 set -eu
 case "${1:-api}" in
@@ -11,6 +12,9 @@ case "${1:-api}" in
     ;;
   migrate)
     exec trading init-db
+    ;;
+  worker)
+    exec trading worker run
     ;;
   *)
     exec trading "$@"

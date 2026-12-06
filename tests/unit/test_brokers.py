@@ -568,6 +568,29 @@ def test_simulated_state_survives_a_restart(tmp_path):
     assert again.submit_order(request(stop_loss=95.0, take_profit=110.0)).existing
 
 
+def test_two_processes_share_one_simulated_account(tmp_path):
+    """The API and the worker each build a broker on the same state file: every
+    operation reads the file, so neither overwrites the other's orders."""
+    api, prices = sim(tmp_path)
+    worker, _ = sim(tmp_path)
+    worker.price_of = prices
+    assert worker.account_id == api.account_id
+    api.submit_order(request(stop_loss=95.0, take_profit=110.0))
+    assert worker.get_order("ats-1").filled_qty == 10  # seen by the other process
+    assert worker.submit_order(request(stop_loss=95.0, take_profit=110.0)).existing
+    worker.submit_order(
+        request(client_order_id="ats-2", symbol="MSFT", qty=5, stop_loss=190.0, take_profit=None)
+    )
+    assert {p.symbol for p in api.get_positions()} == {"AAPL", "MSFT"}
+    assert api.get_account().cash == pytest.approx(10_000 - 1_000 - 1_000)
+    prices["AAPL"] = 94.0
+    assert len(api.process()) == 1  # the stop fills in one process...
+    stop = next(leg for leg in worker.get_order("ats-1").legs if leg.order_type == "stop")
+    assert stop.status is OrderStatus.FILLED  # ...and the other sees it
+    assert worker.submissions == api.submissions == 2
+    assert (tmp_path / "sim.json.lock").exists()
+
+
 def test_simulated_fault_after_submit_leaves_the_order_placed():
     class Lost(Exception):
         pass

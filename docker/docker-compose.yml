@@ -2,6 +2,8 @@
 #   cp .env.example .env   # then set POSTGRES_PASSWORD, JWT_SECRET, MODEL_SIGNING_KEY and provider keys
 #   docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 #   docker compose --env-file .env -f docker/docker-compose.yml run --rm api create-user admin --role admin
+# The trading worker (paper trading; needs BROKER set in .env) is opt-in:
+#   docker compose --env-file .env -f docker/docker-compose.yml --profile trading up -d
 # (--env-file is needed because Compose otherwise looks for .env next to this file.)
 name: ai-trading-system
 
@@ -17,6 +19,10 @@ x-backend: &backend
   environment:
     DATABASE_URL: postgresql+psycopg://trading:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/trading
     REDIS_URL: redis://redis:6379/0
+    # Used only with BROKER=simulated; shared by the API and the worker.
+    SIMULATED_BROKER_STATE_PATH: /data/simulated_broker.json
+  volumes:
+    - appdata:/data
 
 services:
   postgres:
@@ -66,5 +72,23 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  worker:
+    <<: *backend
+    command: ["worker"]
+    profiles: ["trading"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    # The image's health check probes the API; the worker serves no HTTP. Its
+    # liveness is its job records (trading trade runs) and logs.
+    healthcheck:
+      disable: true
+    # SIGTERM stops it between passes; give an in-flight cycle time to finish.
+    stop_grace_period: 2m
+    restart: unless-stopped
+
 volumes:
   pgdata:
+  appdata:

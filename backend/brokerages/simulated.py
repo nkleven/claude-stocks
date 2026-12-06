@@ -12,7 +12,10 @@
   cancel a position's protective legs first.
 * A repeated ``client_order_id`` returns the existing order, never a new one.
 * ``state_path`` (optional) keeps the account in a JSON file across restarts;
-  without it the account lives and dies with the process.
+  without it the account lives and dies with the process. With a file, every
+  operation re-reads it under an exclusive OS lock (``<file>.lock``) and a change
+  is written back before the lock is released, so several processes (the API
+  and the worker) can share one simulated account.
 * ``fault`` (tests): called with ``("before_submit" | "after_submit", request)``;
   raising from it simulates a crash or a lost connection at that point.
 
@@ -27,10 +30,16 @@ import os
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
+
+try:  # POSIX: a lock shared by every process using the same state file
+    import fcntl
+except ImportError:  # pragma: no cover - Windows: one process per state file
+    fcntl = None  # type: ignore[assignment]
 
 from backend.brokerages.alpaca import parse_order, round_price, round_stop
 from backend.brokerages.base import (
@@ -82,10 +91,35 @@ class SimulatedBroker:
         self.by_client: dict[str, str] = {}
         self.submissions = 0  # orders actually placed (repeats excluded)
         self._lock = threading.RLock()
-        if self.state_path is not None and self.state_path.exists():
-            self._load()
+        if self.state_path is not None:
+            with self._state(write=True):  # creates the file for a new account
+                pass
 
     # -- persistence -----------------------------------------------------------------
+
+    @contextmanager
+    def _state(self, *, write: bool = False) -> Iterator[None]:
+        """Hold the account for one operation: the thread lock, plus (with a state
+        file) the file lock, a fresh read of the file, and a write-back of the
+        changes when ``write`` and the operation completes."""
+        with self._lock:
+            if self.state_path is None:
+                yield
+                return
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self.state_path.with_name(self.state_path.name + ".lock")
+            with open(lock_path, "a+") as fh:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    if self.state_path.exists():
+                        self._load()
+                    yield
+                    if write:
+                        self._save()
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def _load(self) -> None:
         assert self.state_path is not None
@@ -114,8 +148,7 @@ class SimulatedBroker:
         os.replace(tmp, self.state_path)
 
     def close(self) -> None:
-        with self._lock:
-            self._save()
+        """Nothing to flush: every change is written when it is made."""
 
     # -- helpers ---------------------------------------------------------------------
 
@@ -195,7 +228,7 @@ class SimulatedBroker:
     # -- Broker interface ------------------------------------------------------------
 
     def submit_order(self, request: OrderRequest) -> OrderAck:
-        with self._lock:
+        with self._state(write=True):
             existing = self.by_client.get(request.client_order_id)
             if existing is not None:
                 order = self._out(existing)
@@ -210,7 +243,6 @@ class SimulatedBroker:
             if self.fault is not None:
                 self.fault("before_submit", request)
             ack = self._place(request)
-            self._save()
         if self.fault is not None:
             # After the broker has the order: a crash or lost reply here leaves the
             # caller without an acknowledgement for an order that exists.
@@ -295,7 +327,7 @@ class SimulatedBroker:
     def process(self) -> list[str]:
         """Trigger open legs at current prices. Returns the ids of filled legs."""
         filled: list[str] = []
-        with self._lock:
+        with self._state(write=True):
             for oid, o in list(self.orders.items()):
                 if o["status"] not in _OPEN or o.get("parent") is None:
                     continue
@@ -324,12 +356,10 @@ class SimulatedBroker:
                 for sibling in self.orders[o["parent"]]["legs"]:
                     if sibling != oid and self.orders[sibling]["status"] in _OPEN:
                         self._cancel(self.orders[sibling])
-            if filled:
-                self._save()
         return filled
 
     def get_order(self, client_order_id: str) -> BrokerOrder | None:
-        with self._lock:
+        with self._state():
             oid = self.by_client.get(client_order_id)
             return self._out(oid) if oid is not None else None
 
@@ -340,7 +370,7 @@ class SimulatedBroker:
         after: datetime | None = None,
         limit: int = 500,
     ) -> list[BrokerOrder]:
-        with self._lock:
+        with self._state():
             out = []
             for oid, o in self.orders.items():
                 if o.get("parent") is not None:
@@ -358,7 +388,7 @@ class SimulatedBroker:
             return out[:limit]
 
     def cancel_order(self, broker_order_id: str) -> None:
-        with self._lock:
+        with self._state(write=True):
             o = self.orders.get(broker_order_id)
             if o is None:
                 raise BrokerRejectedError(self.name, "order not found", status_code=404)
@@ -368,10 +398,9 @@ class SimulatedBroker:
             for leg in o.get("legs", []):
                 if self.orders[leg]["status"] in _OPEN:
                     self._cancel(self.orders[leg])
-            self._save()
 
     def get_account(self) -> BrokerAccount:
-        with self._lock:
+        with self._state():
             long_value = short_value = 0.0
             for symbol, pos in self.positions.items():
                 price = self._price(symbol) or pos["avg"]
@@ -399,7 +428,7 @@ class SimulatedBroker:
             )
 
     def get_positions(self) -> list[BrokerPosition]:
-        with self._lock:
+        with self._state():
             out = []
             for symbol, pos in sorted(self.positions.items()):
                 price = self._price(symbol)
