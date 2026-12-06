@@ -1207,6 +1207,9 @@ def worker_run(
                 fg=typer.colors.YELLOW,
                 err=True,
             )
+        from backend.monitoring import init_error_reporting
+
+        init_error_reporting(c.settings, "worker")
         c.record_startup("worker")
         worker = TradingWorker(
             db=c.db,

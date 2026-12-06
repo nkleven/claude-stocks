@@ -41,6 +41,15 @@ class Cache(ABC):
     def ping(self) -> bool: ...
 
     @abstractmethod
+    def incr(self, key: str, ttl_seconds: float) -> int | None:
+        """Add one to a counter that expires ``ttl_seconds`` after its first
+        increment (a fixed window). ``None`` when the cache is unreachable."""
+
+    @abstractmethod
+    def ttl(self, key: str) -> float | None:
+        """Seconds until ``key`` expires; ``None`` if absent, unreachable or no expiry."""
+
+    @abstractmethod
     def _acquire(self, name: str, token: str, ttl_seconds: float) -> bool: ...
 
     @abstractmethod
@@ -110,6 +119,22 @@ class MemoryCache(Cache):
     def ping(self) -> bool:
         return True
 
+    def incr(self, key: str, ttl_seconds: float) -> int | None:
+        with self._mutex:
+            item = self._data.get(key)
+            if item is None or self._expired(item[1]):
+                item = ("0", self._monotonic() + ttl_seconds)
+            n = int(item[0]) + 1
+            self._data[key] = (str(n), item[1])
+            return n
+
+    def ttl(self, key: str) -> float | None:
+        with self._mutex:
+            item = self._data.get(key)
+            if item is None or item[1] is None or self._expired(item[1]):
+                return None
+            return item[1] - self._monotonic()
+
     def _acquire(self, name: str, token: str, ttl_seconds: float) -> bool:
         with self._mutex:
             item = self._data.get(name)
@@ -139,6 +164,16 @@ if redis.call('get', KEYS[1]) == ARGV[1] then
     return redis.call('del', KEYS[1])
 end
 return 0
+"""
+
+
+# Fixed-window counter: the expiry is set by the first increment only.
+_INCR_SCRIPT = """
+local n = redis.call('incr', KEYS[1])
+if n == 1 then
+    redis.call('pexpire', KEYS[1], ARGV[1])
+end
+return n
 """
 
 
@@ -196,6 +231,21 @@ class RedisCache(Cache):
             return bool(self._client.ping())
         except self._redis_errors:
             return False
+
+    def incr(self, key: str, ttl_seconds: float) -> int | None:
+        try:
+            ms = max(1, int(ttl_seconds * 1000))
+            return int(self._client.eval(_INCR_SCRIPT, 1, self._k(key), ms))
+        except self._redis_errors as exc:
+            log.warning("redis incr failed", extra={"error": str(exc)})
+            return None
+
+    def ttl(self, key: str) -> float | None:
+        try:
+            ms = int(self._client.pttl(self._k(key)))
+        except self._redis_errors:
+            return None
+        return ms / 1000 if ms > 0 else None
 
     def _acquire(self, name: str, token: str, ttl_seconds: float) -> bool:
         try:

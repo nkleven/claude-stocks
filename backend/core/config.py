@@ -97,6 +97,17 @@ class Settings(BaseSettings):
     jwt_algorithm: Literal["HS256", "HS384", "HS512"] = "HS256"
     access_token_minutes: int = Field(default=60, ge=5, le=24 * 60)
     cors_origins: list[str] = Field(default_factory=list)
+    # Login throttling (in addition to the account lock after 10 failed logins):
+    # attempts per client IP, and failed attempts per username, per window.
+    login_attempts_per_ip: int = Field(default=20, ge=1, le=10_000)
+    login_failures_per_user: int = Field(default=5, ge=1, le=1000)
+    login_window_seconds: int = Field(default=900, ge=10, le=86_400)
+
+    # Monitoring. /metrics is served only when METRICS_TOKEN is set, and only to
+    # requests that send it as a bearer token. SENTRY_DSN turns on error reporting.
+    metrics_token: SecretStr | None = None
+    sentry_dsn: SecretStr | None = None
+    sentry_traces_sample_rate: float = Field(default=0.0, ge=0.0, le=1.0)
 
     # Trading mode and the live gate
     trading_mode: TradingMode = TradingMode.PAPER
@@ -185,6 +196,8 @@ class Settings(BaseSettings):
         "smtp_username",
         "smtp_password",
         "smtp_from",
+        "metrics_token",
+        "sentry_dsn",
         mode="before",
     )
     @classmethod

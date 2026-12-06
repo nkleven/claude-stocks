@@ -1,0 +1,106 @@
+# Alerts for what the application cannot report about itself (it is down, its
+# database is gone, the worker stopped) plus the states an operator must act on.
+# The application also e-mails most of these itself (docs/DASHBOARD.md); these
+# rules are the independent second path. Times are UTC; the worker runs cycles
+# every 15 minutes between 09:45 and 15:45 New York time on trading days.
+groups:
+  - name: ats
+    rules:
+      - alert: ATSApiDown
+        expr: up{job="ats-api"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "The trading API is not answering /metrics"
+          runbook: "docs/RUNBOOKS.md#api-or-worker-down"
+
+      - alert: ATSDatabaseDown
+        expr: ats_database_up == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "The API cannot reach PostgreSQL"
+          runbook: "docs/RUNBOOKS.md#database-unavailable"
+
+      - alert: ATSCacheDown
+        expr: ats_cache_up == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Redis unreachable: the worker cannot take its leader lock, so no trading jobs run"
+          runbook: "docs/RUNBOOKS.md#redis-unavailable"
+
+      - alert: ATSKillSwitchActive
+        expr: ats_kill_switch_active == 1
+        labels: {severity: warning}
+        annotations:
+          summary: "Kill switch is on: no new entries"
+          runbook: "docs/RUNBOOKS.md#kill-switch-and-halts"
+
+      - alert: ATSTradingHalted
+        expr: ats_trading_halted == 1
+        labels: {severity: critical}
+        annotations:
+          summary: "Automatic halt (daily loss or drawdown limit)"
+          runbook: "docs/RUNBOOKS.md#kill-switch-and-halts"
+
+      - alert: ATSReconciliationDiscrepancies
+        expr: ats_reconciliation_last_discrepancies > 0
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "The journal and the broker disagree ({{ $value }} discrepancies)"
+          runbook: "docs/RUNBOOKS.md#reconciliation-discrepancies"
+
+      - alert: ATSReconciliationFailing
+        expr: ats_reconciliation_last_failed == 1
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "The latest reconciliation failed (broker unreachable?)"
+          runbook: "docs/RUNBOOKS.md#broker-unavailable"
+
+      - alert: ATSWorkerStalled
+        # During the trading window on weekdays no trading cycle for 45 minutes.
+        # (Exchange holidays will fire this; silence it on those days.)
+        expr: |
+          (time() - max(ats_worker_last_run_timestamp_seconds{kind="trading_cycle"}) > 2700)
+          and on() (hour() >= 14 and hour() < 20) and on() (day_of_week() >= 1 and day_of_week() <= 5)
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "No trading cycle has started for 45 minutes during market hours"
+          runbook: "docs/RUNBOOKS.md#api-or-worker-down"
+
+      - alert: ATSUnsettledOrders
+        expr: ats_unsettled_orders > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "Orders in pending/unknown state for 15 minutes"
+          runbook: "docs/RUNBOOKS.md#reconciliation-discrepancies"
+
+      - alert: ATSNotificationsFailing
+        expr: ats_notifications_last_hour{status="failed"} > 0 or ats_notification_circuit_open == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "E-mail notifications are failing"
+          runbook: "docs/RUNBOOKS.md#notifications-failing"
+
+      - alert: ATSHighErrorRate
+        expr: |
+          sum(rate(ats_http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(ats_http_requests_total[5m])), 1e-9) > 0.05
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "More than 5% of API requests fail with a server error"
+          runbook: "docs/RUNBOOKS.md#api-or-worker-down"
+
+      - alert: ATSLiveTradingEnabled
+        expr: ats_live_trading_enabled == 1
+        labels: {severity: critical}
+        annotations:
+          summary: "The API runs with LIVE_TRADING_ENABLED=true"
+          runbook: "docs/RUNBOOKS.md#live-trading"
