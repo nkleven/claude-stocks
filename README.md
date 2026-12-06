@@ -18,8 +18,8 @@ and (explicitly gated, disabled by default) live execution.
 | 1 | Core infrastructure, database, configuration, market data | **done** — see [Phase 1 report](docs/ROADMAP.md#phase-1-report) |
 | 2 | Technical indicators and strategies | **done** — see [Phase 2 report](docs/ROADMAP.md#phase-2-report) |
 | 3 | Backtesting and performance analytics | **done** — see [Phase 3 report](docs/ROADMAP.md#phase-3-report) |
-| 4 | Risk management and position sizing | next |
-| 5 | AI prediction and sentiment | planned |
+| 4 | Risk management and position sizing | **done** — see [Phase 4 report](docs/ROADMAP.md#phase-4-report) |
+| 5 | AI prediction and sentiment | next |
 | 6 | Paper trading and brokerage integration | planned |
 | 7 | Dashboard and notifications | planned |
 | 8 | Optimization, security hardening, monitoring, deployment | planned |
@@ -43,6 +43,7 @@ Local development, configuration, the live-trading gate, API overview and operat
 
 * [Architecture](docs/ARCHITECTURE.md) — principles, components, data flows, security model
 * [Roadmap](docs/ROADMAP.md) — phases, acceptance criteria, status and phase reports
+* [Risk engine](docs/RISK_ENGINE.md) — every check, sizing, kill switch, halts, approvals
 * [Risk register](docs/RISKS.md) — financial and technical risks and mitigations
 * [Data providers](docs/DATA_PROVIDERS.md) — API keys, capabilities, point-in-time rules
 * [Indicators and strategies](docs/STRATEGIES.md) — signal rules, conventions, what confidence means
@@ -64,6 +65,6 @@ backend/
   cli.py       `trading` operator CLI
 config/        trading.yaml (rules; no secrets)
 docker/        Dockerfile, docker-compose.yml, entrypoint
-docs/          architecture, roadmap, risks, providers, strategies, backtesting, setup
+docs/          architecture, roadmap, risks, providers, strategies, backtesting, risk engine, setup
 tests/         unit, integration, api
 ```

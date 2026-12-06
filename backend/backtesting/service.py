@@ -25,7 +25,7 @@ from pydantic import ValidationError
 
 from backend.backtesting.benchmarks import buy_and_hold
 from backend.backtesting.costs import CostModel
-from backend.backtesting.engine import Backtester, BacktestResult, PortfolioRules
+from backend.backtesting.engine import Backtester, BacktestResult, HaltPolicy
 from backend.backtesting.metrics import performance, relative_metrics
 from backend.backtesting.report import assumptions, data_fingerprint, is_synthetic, json_safe
 from backend.backtesting.walkforward import parameter_sets, run_walk_forward
@@ -43,6 +43,7 @@ from backend.database.repositories.backtests import BacktestRepository
 from backend.database.repositories.market import BarRepository, InstrumentRepository
 from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database
+from backend.risk.engine import RiskEngine
 from backend.strategies.base import Strategy
 from backend.strategies.context import PointInTimeHistory, SizingLimits
 from backend.strategies.registry import STRATEGY_CLASSES
@@ -104,7 +105,8 @@ class BacktestService:
         self.clock = clock
         self.calendar = calendar
         self.costs = CostModel(self.settings.costs)
-        self.rules = PortfolioRules.from_config(self.config.risk, self.settings)
+        self.risk = RiskEngine(self.config.risk, trading.sha256)
+        self.halts = HaltPolicy.from_config(self.settings)
 
     @property
     def timeframe(self) -> Timeframe:
@@ -250,7 +252,7 @@ class BacktestService:
         """Stored bars from the warm-up start to the last session's close."""
         benchmark = self.config.universe.benchmark
         warm = sessions[0]
-        for _ in range(lookback + self.settings.adv_window):
+        for _ in range(lookback + self.config.risk.liquidity_lookback_days):
             warm = self.calendar.previous_session(warm)
         start_ts = self.calendar.daily_bar_timestamp(warm)
         as_of = self.calendar.session(sessions[-1]).close
@@ -340,8 +342,9 @@ class BacktestService:
             history=history,
             calendar=self.calendar,
             costs=self.costs,
-            rules=self.rules,
+            risk=self.risk,
             initial_capital=capital,
+            halts=self.halts,
         )
 
     def _benchmarks(
@@ -371,7 +374,8 @@ class BacktestService:
     def _assumptions(self, capital: float, synthetic: bool) -> list[str]:
         return assumptions(
             costs=self.costs,
-            rules=self.rules,
+            risk=self.config.risk,
+            halts=self.halts,
             adjustment=self.config.data.bar_adjustment,
             initial_capital=capital,
             risk_free_rate=self.settings.risk_free_rate,
@@ -381,7 +385,8 @@ class BacktestService:
 
     def _settings(self, plan: BacktestPlan) -> dict[str, Any]:
         return {
-            "portfolio_rules": asdict(self.rules),
+            "risk": self.config.risk.model_dump(),
+            "halt_policy": asdict(self.halts),
             "risk_free_rate": self.settings.risk_free_rate,
             "signal_workers": self.settings.signal_workers,
             "walk_forward": plan.walk_forward.model_dump() if plan.walk_forward else None,
@@ -522,6 +527,7 @@ class BacktestService:
                 signal_stats=result.signal_stats,
                 order_stats=result.order_stats,
                 warnings=warnings,
+                risk_events=result.risk_events,
             )
         except Exception as exc:
             log.exception("backtest failed", extra={"backtest_id": backtest_id})
@@ -592,6 +598,7 @@ class BacktestService:
                 signal_stats=wf.signal_stats,
                 order_stats=wf.order_stats,
                 warnings=warnings,
+                risk_events=wf.risk_events,
             )
         except Exception as exc:
             log.exception("walk-forward failed", extra={"backtest_id": backtest_id})

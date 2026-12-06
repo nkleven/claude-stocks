@@ -14,7 +14,8 @@ import numpy as np
 import pandas as pd
 
 from backend.backtesting.costs import CostModel
-from backend.backtesting.engine import PortfolioRules
+from backend.backtesting.engine import HaltPolicy
+from backend.core.config import RiskConfig
 from backend.core.enums import Adjustment
 
 SYNTHETIC_PROVIDER_PREFIXES = ("synthetic",)
@@ -31,7 +32,8 @@ def is_synthetic(providers: Mapping[str, int]) -> bool:
 def assumptions(
     *,
     costs: CostModel,
-    rules: PortfolioRules,
+    risk: RiskConfig,
+    halts: HaltPolicy,
     adjustment: Adjustment,
     initial_capital: float,
     risk_free_rate: float,
@@ -46,7 +48,8 @@ def assumptions(
         "Decisions use only bars available at each session's close; orders fill at the "
         "next session's open, never at the close that produced the signal.",
         f"Market orders pay {c.half_spread_bps:g} bps half-spread + {c.slippage_bps:g} bps "
-        f"slippage + {c.impact_coefficient_bps:g} bps x sqrt(shares / {rules.adv_window}-day "
+        f"slippage + {c.impact_coefficient_bps:g} bps x sqrt(shares / "
+        f"{risk.liquidity_lookback_days}-day "
         f"average volume); commission max(${c.commission_min_per_order:g}, "
         f"${c.commission_per_share:g}/share + {c.commission_pct:g} x notional). These are "
         "estimates, not measured costs.",
@@ -56,14 +59,39 @@ def assumptions(
         "is assumed to have been hit first.",
         "Entries are cancelled when the next open is already at or beyond the stop or target, "
         "or the symbol has no bar that day.",
-        f"Sizing: {rules.risk_per_trade_pct:.2%} of equity at risk per trade (entry to stop), "
-        f"at most {rules.max_position_pct:.0%} of equity per position, "
-        f"{rules.max_gross_exposure_pct:.0%} gross exposure, {rules.max_open_positions} open "
-        f"positions and {rules.max_participation_of_adv:.0%} of average daily volume per "
-        f"order; minimum average dollar volume ${rules.min_avg_dollar_volume:,.0f}; whole "
-        "shares; no leverage.",
-        "Not simulated yet (Phase 4 risk engine): daily-loss and drawdown trading halts, "
-        "correlated-exposure limits, order-count limits.",
+        "Every order, entry or exit, passes the same risk engine as live trading, with the "
+        "portfolio as it stands at the decision time. Pending exits free capacity only once "
+        "they fill.",
+        f"Limits: {risk.max_risk_per_trade_pct:.2%} of equity at risk per trade (entry to stop); "
+        f"at most {risk.max_position_pct:.0%} of equity per position, "
+        f"{risk.max_gross_exposure_pct:.0%} gross exposure, "
+        f"{risk.max_correlated_exposure_pct:.0%} in positions whose "
+        f"{risk.correlation_lookback_days}-session return correlation is at least "
+        f"{risk.correlation_threshold:.2f} (a correlation "
+        f"that cannot be measured counts as correlated), "
+        f"{risk.max_open_positions} open positions, "
+        f"{risk.max_orders_per_day} orders per session (exits exempt) and "
+        f"{risk.max_participation_of_adv:.0%} of average daily volume per order; minimum average "
+        f"dollar volume ${risk.min_avg_dollar_volume:,.0f}; buying power is cash with a "
+        f"{risk.buying_power_buffer_pct:.1%} buffer; whole shares; no leverage.",
+        f"A {risk.max_daily_loss_pct:.0%} daily loss (close to close) or a "
+        f"{risk.max_drawdown_pct:.0%} drawdown from the high-water mark halts new entries; exits "
+        "continue. A backtest has no administrator: the daily-loss halt is "
+        + (
+            "reset at the next session"
+            if halts.daily_loss_reset == "next_session"
+            else "never reset"
+        )
+        + " and the drawdown halt is "
+        + (
+            "reset at the next session with the high-water mark re-based"
+            if halts.drawdown_reset == "next_session"
+            else "never reset"
+        )
+        + " (backtest.daily_loss_halt_reset, backtest.drawdown_halt_reset).",
+        "Losses are measured at the close (daily bars): an intraday breach that recovers by the "
+        "close does not halt. Orders are market-on-open, so the configured intraday trading window "
+        "and the kill switch (a manual control) do not apply in backtests.",
         "Long only: SELL signals close held positions"
         + (
             "; risk.allow_short is enabled but short positions are not simulated."

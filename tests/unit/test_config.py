@@ -126,6 +126,10 @@ def test_unknown_keys_rejected(tmp_path):
         ("max_gross_exposure_pct", 1.5),  # leverage not allowed
         ("max_daily_loss_pct", 0.5),
         ("max_open_positions", 0),
+        ("max_participation_of_adv", 0.5),  # above the 25% ceiling
+        ("liquidity_lookback_days", 2),
+        ("buying_power_buffer_pct", -0.01),
+        ("approval_ttl_seconds", 3600),  # approvals must expire quickly
     ],
 )
 def test_risk_ceilings_enforced(tmp_path, key, value):
@@ -146,7 +150,7 @@ def test_repository_backtest_section_matches_documented_defaults():
     [
         (("costs", "half_spread_bps"), -1),  # costs cannot be negative
         (("costs", "slippage_bps"), 500),
-        (("max_participation_of_adv",), 0.5),
+        (("daily_loss_halt_reset",), "tomorrow"),
         (("walk_forward", "train_sessions"), 10),
         (("walk_forward", "max_param_combinations"), 1000),
         (("walk_forward", "rejection", "max_sharpe_degradation"), 2),

@@ -86,10 +86,12 @@ backend/
   strategies/     (Phase 2) indicators, strategy interface, initial strategies
   backtesting/    (Phase 3) backtest engine, cost model, metrics, benchmarks,
                   walk-forward, provenance report, backtest service
-  risk/           (Phase 4) risk engine, position sizing, kill switch
+  risk/           (Phase 4) pure risk engine and its value objects, sealed approvals,
+                  risk service (kill switch, halts, account snapshots, dry runs)
   ai/             (Phase 5) features, ML models, calibration, sentiment, model registry
-  brokerages/     (Phase 6) broker abstraction, Alpaca adapter, simulated broker
-  execution/      (Phase 6) order manager, idempotency, reconciliation, paper trading loop
+  brokerages/     broker interface (Phase 4); Alpaca adapter, simulated broker (Phase 6)
+  execution/      order gateway: the only caller of a broker (Phase 4); order manager,
+                  reconciliation, paper trading loop (Phase 6)
   notifications/  (Phase 7) notifier interface, email
   api/            FastAPI app, routers, dependencies, schemas
   cli.py          operator CLI (`trading ...`)
@@ -284,7 +286,7 @@ Details and per-strategy rules: [STRATEGIES.md](STRATEGIES.md).
   invalid signal.
 * Strategies propose; they cannot size final orders, submit orders or change
   risk limits. Indicative size (`suggested_position_pct`) uses the shared pure
-  function in `core/sizing.py` that the risk engine will also use.
+  function in `core/sizing.py`; the risk engine makes the final sizing decision.
 
 ### 4.6 Backtesting (Phase 3) — implemented
 
@@ -304,10 +306,9 @@ Details, formulas and limitations: [BACKTESTING.md](BACKTESTING.md).
   close fill at the next open; stops and targets checked within each bar,
   with gap fills at the open for stops and no price improvement for targets;
   entries cancelled when the open is beyond the stop or target; whole shares;
-  cash never negative; long only. Interim `PortfolioRules` come from the
-  `risk:` config (risk per trade, position and gross exposure caps, maximum
-  positions, minimum dollar volume) plus an ADV participation cap. The Phase 4
-  risk engine will replace them.
+  cash never negative; long only. Every entry and exit is evaluated by the
+  Phase 4 risk engine with the configured limits, including daily-loss and
+  drawdown halts (see §4.7).
 * **Costs** (`backtesting/costs.py`): half-spread + slippage + square-root
   impact on ADV for market orders; commission
   `max(min, per share × qty + pct × notional)`. The defaults are estimates.
@@ -328,19 +329,38 @@ Details, formulas and limitations: [BACKTESTING.md](BACKTESTING.md).
   risk limit; overrides and grids are stored with the result as research
   inputs.
 
-### 4.7 Risk engine (Phase 4)
+### 4.7 Risk engine (Phase 4) — implemented
 
-A pure function of (proposed order, portfolio state, market state, risk
-config) → `RiskDecision(approved, adjusted_qty, checks[])`. Each check
-returns pass/fail with the values it compared, and all of them are persisted
-with the order. Checks: risk per trade (≤ 0.5% equity by default), stop-loss
-present and on the correct side, max position size, max gross exposure, max
-open positions, max correlated exposure (rolling return correlation
-clusters), max daily loss and max drawdown (breach → trading halted until an
-admin resets), buying power, market hours, data freshness/validity,
-duplicate-order detection, kill switch. Volatility-adjusted sizing:
-`qty = floor(equity × risk_pct / |entry − stop|)` then capped by every
-other limit. The risk engine imports nothing from `strategies/` or `ai/`.
+Details, every check and its limits: [RISK_ENGINE.md](RISK_ENGINE.md).
+
+* **Engine** (`risk/engine.py`): a pure function of (proposal, portfolio
+  state, market state, controls) → `RiskDecision(approved, approved_qty,
+  binding_limit, checks[])`. Frozen inputs, no state, no I/O; it imports only
+  config, enums, errors and sizing. Checks: kill switch, order validity,
+  portfolio state, trading halt, daily loss, drawdown, market hours, data
+  freshness, duplicate orders, daily order count, stop-loss present and on the
+  correct side, short selling, liquidity, open positions, and the sizing
+  limits (risk per trade, position size, gross exposure, correlated exposure,
+  ADV participation, buying power). Volatility-adjusted sizing:
+  `qty = floor(equity × risk_pct / |price − stop|)` capped by every other
+  limit. Reduce-only orders are blocked only by the kill switch and their own
+  validity checks.
+* **Approvals** (`risk/approval.py`): an approved decision becomes an
+  `ApprovedOrder` sealed with a per-process HMAC key and a short expiry.
+* **Gateway** (`execution/gateway.py`): the only code that calls
+  `Broker.submit_order`; accepts only intact, unexpired, unused approvals.
+* **Controls** (`risk/service.py`): the kill switch (trader on, admin off) and
+  automatic halts (an account snapshot reaching the daily-loss or drawdown
+  limit; admin reset re-bases references, never limits) in the single-row
+  `risk_state` table; account snapshots; dry-run evaluations against stored
+  bars. Decisions are stored in `risk_decisions` with every check (migration
+  0004) and audited.
+* **Backtests** use the same engine; simulated halts reset per
+  `backtest.*_halt_reset`.
+* **Architecture tests** (`tests/unit/test_architecture.py`) check imports
+  and call sites: strategy/AI code cannot reach the gateway, brokers, approval
+  minting or the risk service; only the gateway calls `submit_order`; only the
+  approval module builds approvals; the backtester sizes through the engine.
 
 ### 4.8 AI layer (Phase 5)
 
@@ -421,9 +441,10 @@ re-promoting the previous version.
   everywhere; redaction filter on all logs; `.env` git-ignored.
 * Authentication: OAuth2 password flow issuing short-lived JWTs (HS256,
   secret from env; startup fails in production without one).
-* Authorization: `viewer` (read), `trader` (run ingestion/backtests, manage
-  paper trading), `admin` (users, config, kill switch reset, live
-  authorization, model promotion).
+* Authorization: `viewer` (read), `trader` (run ingestion/backtests, dry-run
+  risk evaluations, turn the kill switch on, manage paper trading), `admin`
+  (users, turning the kill switch off, resetting halts, live authorization,
+  model promotion).
 * Audit: logins, user changes, config loads (with hash), ingestion runs,
   and from later phases every signal, risk decision, order, mode change and
   model promotion.
@@ -440,7 +461,7 @@ re-promoting the previous version.
 | Indicators | — | hand-computed values, causality tests |
 | Each strategy | indicators | synthetic price paths |
 | Backtester | strategies, cost model | deterministic synthetic series with known outcomes |
-| Risk engine | config only | portfolio/order fixtures (property-style tests) |
+| Risk engine | config only | portfolio/order/market fixtures; thresholds at, below and above each limit; 400 random proposals |
 | ML pipeline | features, data access | leakage tests, synthetic labelled data |
 | Brokers | HTTP client | mocked broker API; Alpaca paper account for integration |
 | Notifications | — | fake SMTP |

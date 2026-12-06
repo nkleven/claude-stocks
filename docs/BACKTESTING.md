@@ -71,8 +71,8 @@ Market orders pay, in basis points of price:
 half_spread_bps + slippage_bps + impact_coefficient_bps × sqrt(shares / ADV)
 ```
 
-where ADV is the average daily share volume over `adv_window` sessions, using
-only sessions completed before the order. Commission per order is
+where ADV is the average daily share volume over `risk.liquidity_lookback_days`
+sessions, using only sessions completed before the order. Commission per order is
 `max(commission_min_per_order, commission_per_share × shares + commission_pct
 × notional)`. **The default costs are estimates, not measurements.** Calibrate
 them against paper-trading fills (Phase 6) before relying on results.
@@ -82,29 +82,41 @@ loses exactly its costs and nothing else: in the test, 100 shares bought at
 100.10 + $1 and sold at 99.90 − $1 lose $22.00, and the next trade (99 shares,
 because equity fell) loses $21.80.
 
-## Position rules
+## Risk limits and halts
 
-Until the Phase 4 risk engine exists, backtests apply interim rules built from
-the `risk:` section, so they can never be looser than the configured limits:
+Every entry and exit is evaluated by the Phase 4 risk engine
+([RISK_ENGINE.md](RISK_ENGINE.md)) with the limits in the `risk:` section, the
+same code and limits as for live orders: risk per trade (volatility-adjusted
+sizing), position size, gross exposure, correlated exposure, open positions,
+daily order count, liquidity, ADV participation, buying power, stop-loss
+present and on the correct side, duplicate orders, and the daily-loss and
+drawdown limits. Whole shares only; cash can never go negative (enforced by an
+assertion).
 
-- risk per trade (entry to stop) at most `risk.max_risk_per_trade_pct` of equity;
-- position value at most `risk.max_position_pct` of equity;
-- gross exposure at most `risk.max_gross_exposure_pct` (no leverage);
-- at most `risk.max_open_positions` positions;
-- skip symbols whose average dollar volume is below `risk.min_avg_dollar_volume`;
-- order size at most `backtest.max_participation_of_adv` of ADV;
-- whole shares only; cash can never go negative (enforced by an assertion).
-
-**Not simulated yet**: daily-loss and drawdown halts, correlated-exposure
-limits, order-count limits, the kill switch. These belong to the Phase 4 risk
-engine, which backtests will then use.
+- Orders are evaluated at a session's close against that close and fill at the
+  next open (market-on-open), so the trading window and the kill switch do not
+  apply in a simulation.
+- Entries are evaluated in order of signal confidence; each approved entry is
+  pending for the next, and pending exits do not free capacity.
+- **Halts.** Daily loss is measured from the previous close to this close and
+  drawdown from the highest close. Reaching either limit halts new entries
+  (exits continue). A simulated halt clears per
+  `backtest.daily_loss_halt_reset` (default `next_session`: the daily limit
+  applies per session) and `backtest.drawdown_halt_reset` (default `never`:
+  like a live drawdown halt waiting for an administrator, the rest of the
+  backtest takes no new positions). A drawdown reset re-bases the peak to the
+  previous close. Halts and resets are stored in `risk_events` and summarised
+  in `warnings`.
 
 **Long only.** SELL closes a held long. Shorting is not simulated, even if
 `risk.allow_short` is set (the assumptions list says so when it is).
 
-Every skipped, reduced, cancelled or ignored order is counted in
-`order_stats` (for example `buy_skipped_gross_exposure_limit`,
-`entry_cancelled_open_at_or_below_stop`, `sell_ignored_no_position`).
+Every rejected, reduced, cancelled or ignored order is counted in
+`order_stats`: `risk_rejected_<check>` and `risk_reduced_by_<check>` for
+entries (for example `risk_rejected_open_positions`,
+`risk_reduced_by_gross_exposure`), `exit_rejected_<check>`, `halt_daily_loss`,
+`halt_drawdown`, `decisions_while_halted`, and fill-level counts such as
+`entry_cancelled_open_at_or_below_stop` and `sell_ignored_no_position`.
 
 ## Metrics
 
@@ -275,8 +287,8 @@ errors):
 |---|---|---|
 | `initial_capital` | 100000 | default starting capital |
 | `costs.*` | see [fills](#fills-and-costs) | cost model (estimates) |
-| `adv_window` | 20 | sessions for average daily volume |
-| `max_participation_of_adv` | 0.01 | largest order as a fraction of ADV |
+| `daily_loss_halt_reset` | next_session | when a simulated daily-loss halt clears (`next_session` or `never`) |
+| `drawdown_halt_reset` | never | when a simulated drawdown halt clears (`never` or `next_session`) |
 | `risk_free_rate` | 0.0 | annual rate for Sharpe and Sortino |
 | `signal_workers` | 1 | processes for signal generation (results are identical) |
 | `walk_forward.train_sessions` / `test_sessions` | 504 / 126 | window lengths |
@@ -300,8 +312,9 @@ errors):
   approximate.
 - **Daily bars only**: no intraday path within a bar, so the stop-first rule
   for bars that touch both levels is an assumption, not an observation.
-- **No risk halts yet**: daily-loss and drawdown halts, correlation limits and
-  the kill switch arrive with the Phase 4 risk engine.
+- **Halts are simulated at session closes only**: an intraday loss that
+  recovers by the close never halts a backtest, and resets follow the
+  configured policy rather than a person's judgement.
 - **Walk-forward is not a guarantee**: repeated research on the same history
   is itself a form of overfitting that no single run can detect. `trials`
   counts the configurations tried within one run only.

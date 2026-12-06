@@ -14,6 +14,7 @@ from backend.core.cache import Cache, build_cache
 from backend.core.calendar import TradingCalendar, get_calendar
 from backend.core.clock import Clock, SystemClock
 from backend.core.config import LoadedTradingConfig, Settings, load_trading_config
+from backend.core.enums import TradingMode
 from backend.core.jobs import JobManager
 from backend.core.logging import configure_logging, get_logger, register_secrets
 from backend.data.ingestion import IngestionService
@@ -21,6 +22,7 @@ from backend.data.providers.registry import ProviderRegistry, build_registry
 from backend.data.service import MarketDataService
 from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database
+from backend.risk.service import RiskService
 from backend.strategies.base import Strategy
 from backend.strategies.registry import build_strategies
 from backend.strategies.service import SignalService
@@ -43,6 +45,7 @@ class AppContainer:
     strategies: list[Strategy]
     signals: SignalService
     backtests: BacktestService
+    risk: RiskService
 
     @classmethod
     def build(
@@ -73,6 +76,8 @@ class AppContainer:
         strategies = build_strategies(trading.config.strategies)
         signals = SignalService(db, trading, strategies, clock, calendar, cache)
         backtests = BacktestService(db, trading, clock, calendar)
+        account_mode = "live" if settings.trading_mode is TradingMode.LIVE else "paper"
+        risk = RiskService(db, trading, clock, calendar, account_mode)
         return cls(
             settings,
             trading,
@@ -87,6 +92,7 @@ class AppContainer:
             strategies,
             signals,
             backtests,
+            risk,
         )
 
     def record_startup(self, component: str) -> None:

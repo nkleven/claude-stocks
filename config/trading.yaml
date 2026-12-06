@@ -75,6 +75,10 @@ risk:
   max_open_positions: 10
   max_orders_per_day: 20
   min_avg_dollar_volume: 20000000
+  max_participation_of_adv: 0.01     # largest order: 1% of average daily share volume
+  liquidity_lookback_days: 20        # sessions for average daily volume
+  buying_power_buffer_pct: 0.005     # buying power set aside for spread, slippage, fees
+  approval_ttl_seconds: 60           # an approval expires if not submitted in time
   require_stop_loss: true
   allow_short: false
 
@@ -179,8 +183,9 @@ strategies:
       reward_risk: 2.0
 
 # Backtests (Phase 3). Simulation only: nothing here places orders or enables
-# anything, and backtest results never change this file. Position sizing and
-# limits come from `risk:` above; these settings cannot loosen them.
+# anything, and backtest results never change this file. Every order passes the
+# same risk engine as live trading, with the limits in `risk:` above; these
+# settings cannot loosen them.
 backtest:
   initial_capital: 100000
   # Trading costs are ESTIMATES for liquid US large caps, not measured values.
@@ -192,9 +197,10 @@ backtest:
     half_spread_bps: 2.0           # paid on every market order
     slippage_bps: 3.0              # paid on every market order
     impact_coefficient_bps: 10.0   # x sqrt(shares / average daily volume)
-  adv_window: 20                   # sessions for average daily volume
-  max_participation_of_adv: 0.01   # largest order: 1% of average daily volume
   risk_free_rate: 0.0              # annual, for Sharpe and Sortino
+  # No administrator exists in a backtest: when is a risk halt assumed reset?
+  daily_loss_halt_reset: next_session   # next_session | never
+  drawdown_halt_reset: never            # never | next_session
   signal_workers: 1                # processes for signal generation (1 = in-process)
   walk_forward:
     train_sessions: 504            # ~2 years
