@@ -20,6 +20,11 @@ from backend.core.errors import ConfigurationError, TradingSystemError
 app = typer.Typer(help="AI trading system operator CLI.", no_args_is_help=True)
 ingest = typer.Typer(help="Ingest market data from the configured providers.", no_args_is_help=True)
 app.add_typer(ingest, name="ingest")
+signals_app = typer.Typer(
+    help="Generate and inspect strategy signals (proposals only; nothing is traded).",
+    no_args_is_help=True,
+)
+app.add_typer(signals_app, name="signals")
 
 
 def _container():
@@ -105,9 +110,12 @@ def create_user(
 @app.command("config-check")
 def config_check() -> None:
     """Validate settings and trading config; show mode, live gate and providers."""
+    from backend.strategies.registry import build_strategies
+
     try:
         settings = get_settings()
         loaded = load_trading_config(settings.trading_config_path)
+        strategies = build_strategies(loaded.config.strategies)
     except ConfigurationError as exc:
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
         raise typer.Exit(2) from None
@@ -132,6 +140,7 @@ def config_check() -> None:
                     "max_daily_loss_pct": risk.max_daily_loss_pct,
                     "max_drawdown_pct": risk.max_drawdown_pct,
                 },
+                "strategies_enabled": {s.name: s.version for s in strategies},
             },
             indent=2,
         )
@@ -287,6 +296,138 @@ def ingest_instruments(symbols: str | None = None, provider: str | None = None) 
                 _symbols(c, symbols), provider=provider, triggered_by="cli"
             )
         )
+
+
+@app.command("strategies")
+def list_strategies() -> None:
+    """Configured strategies with versions, parameters and parameter hashes."""
+    with _container() as c:
+        typer.echo(json.dumps(c.signals.strategy_catalog(), indent=2))
+
+
+@app.command("indicators")
+def indicators(
+    symbol: str,
+    as_of: Annotated[
+        str | None, typer.Option(help="Decision time (ISO with offset); default now")
+    ] = None,
+) -> None:
+    """Latest standard indicator values from stored bars available at the decision time."""
+    with _container() as c:
+        snapshot = c.signals.indicator_snapshot(symbol, _parse_dt(as_of) if as_of else None)
+        typer.echo(json.dumps(snapshot, indent=2, default=str))
+
+
+@signals_app.command("generate")
+def signals_generate(
+    session: Annotated[
+        str | None,
+        typer.Option("--date", help="Session date YYYY-MM-DD: decide at that session's close"),
+    ] = None,
+    as_of: Annotated[
+        str | None, typer.Option(help="Exact decision time, ISO 8601 with UTC offset")
+    ] = None,
+    symbols: Annotated[str | None, typer.Option(help="Comma-separated; default universe")] = None,
+    strategies: Annotated[
+        str | None, typer.Option(help="Comma-separated; default all enabled")
+    ] = None,
+) -> None:
+    """Run the enabled strategies and store their signals. Places no orders."""
+    if as_of is not None and len(as_of) == 10:
+        raise typer.BadParameter("use --date for a session date; --as-of needs a time")
+    with _container() as c:
+        try:
+            result = c.signals.generate(
+                session_date=date.fromisoformat(session) if session else None,
+                as_of=_parse_dt(as_of),
+                symbols=_symbols(c, symbols, universe_only=True) if symbols else None,
+                strategies=[s.strip() for s in strategies.split(",")] if strategies else None,
+                triggered_by="cli",
+            )
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from None
+        summary = result.summary()
+        summary["actionable"] = [
+            {
+                "symbol": s.symbol,
+                "strategy": s.strategy,
+                "action": s.action.value,
+                "entry": round(s.entry, 4) if s.entry else None,
+                "stop": round(s.stop, 4) if s.stop else None,
+                "target": round(s.target, 4) if s.target else None,
+                "confidence": round(s.confidence, 3),
+                "confidence_kind": s.confidence_kind.value,
+                "reason": s.reason,
+            }
+            for s in result.signals
+            if s.is_actionable
+        ]
+        typer.echo(json.dumps(summary, indent=2, default=str))
+        if result.status.value == "failed":
+            raise typer.Exit(1)
+
+
+@signals_app.command("list")
+def signals_list(
+    symbol: str | None = None,
+    strategy: str | None = None,
+    action: Annotated[str | None, typer.Option(help="buy | sell | hold")] = None,
+    actionable_only: bool = False,
+    run_id: int | None = None,
+    limit: int = 50,
+) -> None:
+    """Stored signals, newest first."""
+    from backend.core.config import normalize_symbol
+    from backend.core.enums import SignalAction
+    from backend.database.repositories.signals import SignalRepository
+
+    with _container() as c, c.db.session() as s:
+        rows = SignalRepository(s).list(
+            symbol=normalize_symbol(symbol) if symbol else None,
+            strategy=strategy,
+            action=SignalAction(action) if action else None,
+            actionable_only=actionable_only,
+            run_id=run_id,
+            limit=limit,
+        )
+        out = [
+            {
+                "id": r.id,
+                "symbol": r.instrument.symbol,
+                "strategy": f"{r.strategy}@{r.strategy_version}",
+                "as_of": r.as_of.isoformat(),
+                "action": r.action,
+                "entry": r.entry_price,
+                "stop": r.stop_price,
+                "target": r.target_price,
+                "confidence": r.confidence,
+                "reason": r.reason,
+            }
+            for r in rows
+        ]
+    typer.echo(json.dumps(out, indent=2, default=str))
+
+
+@signals_app.command("runs")
+def signals_runs(limit: int = 20) -> None:
+    """Recent signal-generation runs."""
+    from backend.database.repositories.signals import StrategyRunRepository
+
+    with _container() as c, c.db.session() as s:
+        out = [
+            {
+                "id": r.id,
+                "as_of": r.as_of.isoformat(),
+                "status": r.status,
+                "signals": r.signals_total,
+                "actionable": r.actionable,
+                "inserted": r.signals_inserted,
+                "errors": len(r.errors),
+                "triggered_by": r.triggered_by,
+            }
+            for r in StrategyRunRepository(s).list(limit=limit)
+        ]
+    typer.echo(json.dumps(out, indent=2))
 
 
 @app.command("serve")

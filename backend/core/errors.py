@@ -62,3 +62,7 @@ class LockNotAcquiredError(TradingSystemError):
 
 class AuthenticationError(TradingSystemError):
     """Invalid credentials or token."""
+
+
+class LookAheadError(TradingSystemError):
+    """Data not yet available at the decision time reached a strategy."""

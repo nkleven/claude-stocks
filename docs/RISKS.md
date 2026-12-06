@@ -20,6 +20,7 @@ remains. It is reviewed at the end of every phase.
 | F11 | Runaway trading loop (repeated orders) | Idempotent client order ids, duplicate-order check, max orders per day, kill switch, reconciliation halts | Low |
 | F12 | Liquidity: orders too large for the stock's volume | Minimum average dollar volume filter, participation cap in sizing | Low for large caps |
 | F13 | Regulatory: pattern-day-trader rules, wash sales, short-sale restrictions | PDT awareness in risk engine for accounts < $25k (Phase 4/6); long-only initially; user responsible for tax treatment | Medium; this software is not legal or tax advice |
+| F14 | Signals read as recommendations and acted on manually, or default strategy parameters assumed to work | Signals are stored and labelled as proposals with explicit reasons and *uncalibrated* confidence; docs state no strategy is known to be profitable; tests verify behaviour on synthetic paths only; Phase 3 backtests with out-of-sample rejection before any paper use | Medium: users can still act on any signal outside the system |
 
 ## Technical risks
 

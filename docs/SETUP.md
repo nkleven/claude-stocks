@@ -55,7 +55,8 @@ trading serve                     # http://127.0.0.1:8000/docs
 * **Secrets and deployment settings**: environment variables / `.env`
   (see `.env.example`). Never commit `.env`.
 * **Trading rules**: `config/trading.yaml` — universe, provider routing, data-quality
-  thresholds, risk limits, schedule, paper-trading minimums. Unknown keys and
+  thresholds, risk limits, schedule, paper-trading minimums, strategy switches and
+  parameters ([STRATEGIES.md](STRATEGIES.md)). Unknown keys and
   out-of-bounds values stop the process at startup. The file's SHA-256 is recorded in
   the audit log at every start (`system.started`), so every period of operation can be
   tied to the exact rules in force.
@@ -80,7 +81,7 @@ from paper to live on its own.
 | Role | Can |
 |---|---|
 | `viewer` | read status, market data, runs, news |
-| `trader` | viewer + start ingestion jobs (later: backtests, paper trading control) |
+| `trader` | viewer + start ingestion and signal-generation jobs (later: backtests, paper trading control) |
 | `admin` | trader + users, audit log, unlock accounts (later: kill-switch reset, live authorization, model promotion) |
 
 Create the first admin with the CLI; further users through `POST /api/v1/users`.
@@ -106,7 +107,13 @@ Interactive documentation: `/docs` (OpenAPI). Authenticate with
 | `GET /api/v1/data-quality/freshness/{symbol}`, `/gaps/{symbol}`, `/coverage` | viewer | data quality |
 | `GET /api/v1/news`, `/earnings/{symbol}`, `/economic/{series}` | viewer | stored reference data |
 | `POST /api/v1/ingestion/{bars,news,earnings,financials,economic}` | trader | start an ingestion job (202 + job id) |
-| `GET /api/v1/ingestion/jobs/{id}`, `/runs`, `/runs/{id}` | viewer | job status and run history with issues |
+| `GET /api/v1/jobs/{id}` | viewer | status and result of any background job (ingestion or signal generation); `/api/v1/ingestion/jobs/{id}` also works |
+| `GET /api/v1/ingestion/runs`, `/runs/{id}` | viewer | ingestion run history with issues |
+| `GET /api/v1/strategies` | viewer | configured strategies, versions, parameters, parameter hashes |
+| `POST /api/v1/signals/generate` | trader | run strategies for a decision time (202 + job id, poll `/api/v1/jobs/{id}`); body `{"date": "YYYY-MM-DD"}` or `{"as_of": "...Z"}`, optional `symbols`, `strategies` |
+| `GET /api/v1/signals`, `/signals/{id}` | viewer | stored signals; filters `symbol`, `strategy`, `action`, `actionable_only`, `run_id`, `since`, `until` |
+| `GET /api/v1/signals/runs`, `/signals/runs/{id}` | viewer | signal-generation runs with config hash, parameters, counts, errors |
+| `GET /api/v1/indicators/{symbol}` | viewer | latest standard indicator values from bars available at `as_of` |
 | `GET/POST /api/v1/users`, `POST /users/{u}/unlock` | admin | user management |
 | `GET /api/v1/audit` | admin | audit log |
 
@@ -129,6 +136,25 @@ Modes: `incremental` (default; continues from the last stored bar and re-checks 
 overwrites). Incremental runs detect when an adjusted history was re-based by a
 split or dividend and refresh that symbol automatically. Scheduling (daily after the
 close) arrives with the worker in Phase 6; until then use cron or the API.
+
+## Generating signals
+
+Signals are proposals only; nothing is traded (see [STRATEGIES.md](STRATEGIES.md)).
+
+```bash
+trading strategies                               # enabled strategies, versions, parameter hashes
+trading signals generate --date 2024-07-10       # decide at that session's close
+trading signals generate                         # decide now (after the close: today's bar)
+trading signals generate --symbols AAPL,MSFT --strategies momentum,breakout
+trading signals list --actionable-only
+trading signals list --symbol AAPL --strategy momentum
+trading signals runs
+trading indicators AAPL --as-of 2024-07-10T20:00:00Z
+```
+
+Each run is stored with the decision time, the trading-config hash and every
+strategy's version and parameters; re-running a decision time keeps the first
+stored signals. Scheduling (after each close) arrives with the worker in Phase 6.
 
 ## Tests
 

@@ -121,3 +121,27 @@ class EarningsTime(StrEnum):
 class IssueSeverity(StrEnum):
     ERROR = "error"  # row rejected
     WARNING = "warning"  # row kept, issue recorded
+
+
+class SignalAction(StrEnum):
+    """What a strategy proposes. SELL is bearish: exit a long, or (only where the
+    risk config allows shorting) open a short. HOLD means no action, with a reason."""
+
+    BUY = "buy"
+    SELL = "sell"
+    HOLD = "hold"
+
+
+class ConfidenceKind(StrEnum):
+    """Whether a confidence value is a calibrated probability (Phase 5 models with a
+    calibration step) or only a heuristic strength score."""
+
+    UNCALIBRATED = "uncalibrated"
+    CALIBRATED = "calibrated"
+
+
+class RunStatus(StrEnum):
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    PARTIAL = "partial"
+    FAILED = "failed"

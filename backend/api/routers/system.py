@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
 from backend import __version__
 from backend.api.deps import CurrentUser, get_container, require_admin, require_viewer
-from backend.api.schemas import AuditEventOut, CalendarOut, MarketClockOut, SessionOut
+from backend.api.schemas import AuditEventOut, CalendarOut, JobOut, MarketClockOut, SessionOut
 from backend.container import AppContainer
 from backend.database.repositories.system import AuditRepository
 
@@ -101,6 +101,19 @@ def market_calendar(
             holidays[d] = name
         d += timedelta(days=1)
     return CalendarOut(sessions=sessions, holidays=holidays)
+
+
+@router.get("/api/v1/jobs/{job_id}", response_model=JobOut)
+def get_job(
+    job_id: str,
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+) -> JobOut:
+    """Status and result of any background job (ingestion, signal generation)."""
+    record = container.jobs.get(job_id)
+    if record is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "unknown or expired job")
+    return JobOut.model_validate(record)
 
 
 @router.get("/api/v1/audit", response_model=list[AuditEventOut])

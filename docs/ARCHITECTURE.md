@@ -238,26 +238,49 @@ Phase 1 tables:
 | `users` | username, Argon2 password hash, role (`viewer` < `trader` < `admin`), active flag |
 | `audit_events` | append-only: ts, actor, action, entity, details JSON |
 
-Later phases add `signals`, `strategy_runs`, `backtests`, `backtest_trades`,
+Phase 2 added `strategy_runs` and `signals` (migration 0002). Later phases add
+`backtests`, `backtest_trades`,
 `risk_decisions`, `orders`, `fills`, `positions`, `account_snapshots`,
 `model_versions`, `predictions`, `notifications`, each via its own migration.
 
-### 4.5 Strategy engine (Phase 2)
+### 4.5 Strategy engine (Phase 2) — implemented
 
-* Indicators are pure, vectorized functions over a bar DataFrame (RSI, MACD,
-  SMA/EMA, Bollinger, VWAP, ATR, ADX, relative strength, volume measures,
-  support/resistance, trend, breakout). Each is tested against hand-computed
-  values and for causality (value at *t* unchanged when future rows are
-  appended).
-* `Strategy` interface: `generate(context) -> list[Signal]` where `context`
-  only exposes data available as of the decision time. A `Signal` contains
-  ticker, action (buy/sell/hold), confidence score (explicitly labelled
-  *uncalibrated* unless a calibration model is attached), entry, stop,
-  target, suggested size, risk/reward, supporting indicator values and a
-  human-readable reason.
-* Strategies: momentum, trend following, MA crossover, breakout, mean
-  reversion, relative strength, volume. Each is parameterized in config and
-  versioned (parameters hashed into the signal record).
+Details and per-strategy rules: [STRATEGIES.md](STRATEGIES.md).
+
+* **Indicators** (`strategies/indicators.py`): pure, vectorized pandas
+  functions (RSI, MACD, SMA/EMA, Bollinger, VWAP, ATR, ADX, relative strength,
+  relative volume, OBV, pivots, support/resistance, trend, Donchian breakouts).
+  Tested against hand-computed values, against loop implementations, and for
+  causality (value at *t* unchanged when future rows are appended). Pivots are
+  reported at confirmation time.
+* **`MarketContext`** (`strategies/context.py`): the only data a strategy sees.
+  It holds bars with `available_at <= as_of` and raises `LookAheadError` on any
+  later row, whether built from the database (`SignalService`) or sliced from
+  full histories (`from_history`, for Phase 3 backtests).
+* **`Strategy` / `Signal`** (`strategies/base.py`): `run(context)` returns one
+  `Signal` per symbol plus per-symbol errors (one failure does not stop the
+  others). A `Signal` validates itself on construction: BUY needs
+  stop < entry < target, SELL target < entry < stop, HOLD carries no prices,
+  confidence in [0, 1] and labelled `uncalibrated`, a non-empty reason, and a
+  bar no later than the decision time. Entries use ATR stops; reasons list
+  every condition with its value.
+* **Strategies** (`strategies/library/`): momentum, trend following, MA
+  crossover, breakout, mean reversion, relative strength (cross-sectional),
+  volume. Parameters come only from `config/trading.yaml`, are validated at
+  startup and hashed (SHA-256 of name, version and parameters) into every
+  signal.
+* **`SignalService`** (`strategies/service.py`): resolves the decision time,
+  loads point-in-time bars (+250 warm-up bars), runs the enabled strategies,
+  stores signals idempotently under a `strategy_runs` record (config hash,
+  strategy versions and parameters, counts, errors) and writes
+  `signals.generated` / `signals.failed` audit events. Runs for the same
+  decision time are serialized with a cache lock.
+* **Database**: `strategy_runs` and `signals` (migration 0002). CHECK
+  constraints repeat the signal invariants so no write path can store an
+  invalid signal.
+* Strategies propose; they cannot size final orders, submit orders or change
+  risk limits. Indicative size (`suggested_position_pct`) uses the shared pure
+  function in `core/sizing.py` that the risk engine will also use.
 
 ### 4.6 Backtesting (Phase 3)
 

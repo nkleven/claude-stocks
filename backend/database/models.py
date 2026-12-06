@@ -1,4 +1,6 @@
-"""ORM models (Phase 1: market data, ingestion audit, users, audit log).
+"""ORM models.
+
+Phase 1: market data, ingestion audit, users, audit log. Phase 2: strategy runs, signals.
 
 Every table that stores external information records *where* it came from
 (``provider``) and *when it became available* (``available_at``) so that historical
@@ -237,3 +239,94 @@ class AuditEvent(Base):
     entity_type: Mapped[str | None] = mapped_column(String(64))
     entity_id: Mapped[str | None] = mapped_column(String(128))
     details: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+
+
+class StrategyRun(Base):
+    """One signal-generation run: the decision time, the exact strategy versions and
+    parameters used, the trading-config hash, and what came out of it."""
+
+    __tablename__ = "strategy_runs"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    timeframe: Mapped[str] = mapped_column(String(8))
+    adjustment: Mapped[str] = mapped_column(String(8))
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    strategies: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list)
+    symbols: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    benchmark: Mapped[str | None] = mapped_column(String(16))
+    config_sha256: Mapped[str] = mapped_column(String(64))
+    signals_total: Mapped[int] = mapped_column(Integer, default=0)
+    signals_inserted: Mapped[int] = mapped_column(Integer, default=0)
+    actionable: Mapped[int] = mapped_column(Integer, default=0)
+    errors: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list)
+    error: Mapped[str | None] = mapped_column(Text)
+    triggered_by: Mapped[str] = mapped_column(String(64))
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class SignalRecord(Base):
+    """A strategy's proposal for one instrument at one decision time.
+
+    The CHECK constraints repeat the rules enforced in code (stop on the correct
+    side of entry, no prices on HOLD, no bar from after the decision time) so that
+    no write path can store an invalid signal.
+    """
+
+    __tablename__ = "signals"
+    __table_args__ = (
+        UniqueConstraint(
+            "instrument_id",
+            "strategy",
+            "params_hash",
+            "timeframe",
+            "as_of",
+            name="uq_signals_identity",
+        ),
+        CheckConstraint("action IN ('buy', 'sell', 'hold')", name="valid_action"),
+        CheckConstraint("confidence >= 0 AND confidence <= 1", name="confidence_range"),
+        CheckConstraint("bar_ts <= as_of", name="no_future_bar"),
+        CheckConstraint(
+            "action = 'hold' OR (entry_price IS NOT NULL AND stop_price IS NOT NULL "
+            "AND target_price IS NOT NULL)",
+            name="levels_required",
+        ),
+        CheckConstraint(
+            "action <> 'hold' OR (entry_price IS NULL AND stop_price IS NULL "
+            "AND target_price IS NULL)",
+            name="hold_has_no_levels",
+        ),
+        CheckConstraint(
+            "action <> 'buy' OR (stop_price < entry_price AND entry_price < target_price)",
+            name="buy_levels",
+        ),
+        CheckConstraint(
+            "action <> 'sell' OR (target_price < entry_price AND entry_price < stop_price)",
+            name="sell_levels",
+        ),
+        Index("ix_signals_instrument_as_of", "instrument_id", "as_of"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("strategy_runs.id"), index=True)
+    instrument_id: Mapped[int] = mapped_column(ForeignKey("instruments.id"))
+    strategy: Mapped[str] = mapped_column(String(64), index=True)
+    strategy_version: Mapped[str] = mapped_column(String(16))
+    params_hash: Mapped[str] = mapped_column(String(64))
+    timeframe: Mapped[str] = mapped_column(String(8))
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    bar_ts: Mapped[datetime] = mapped_column(UTCDateTime())
+    action: Mapped[str] = mapped_column(String(8), index=True)
+    confidence: Mapped[float] = mapped_column(Float)
+    confidence_kind: Mapped[str] = mapped_column(String(16))
+    entry_price: Mapped[float | None] = mapped_column(Price)
+    stop_price: Mapped[float | None] = mapped_column(Price)
+    target_price: Mapped[float | None] = mapped_column(Price)
+    risk_reward: Mapped[float | None] = mapped_column(Float)
+    suggested_position_pct: Mapped[float | None] = mapped_column(Float)
+    indicators: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    reason: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+    instrument: Mapped[Instrument] = relationship()

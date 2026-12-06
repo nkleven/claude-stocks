@@ -260,3 +260,123 @@ class EconomicOut(BaseModel):
     provider: str
     available_at: datetime
     available_at_estimated: bool
+
+
+# -- Phase 2: strategies and signals ------------------------------------------------
+
+
+class StrategyOut(BaseModel):
+    name: str
+    version: str
+    description: str
+    enabled: bool
+    params: dict[str, Any]
+    params_hash: str
+    required_bars: int
+    timeframes: list[str]
+
+
+class SignalGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    session_date: date | None = Field(
+        default=None, alias="date", description="Session date: decide at that session's close."
+    )
+    as_of: datetime | None = Field(
+        default=None, description="Exact decision time with UTC offset (default: now)."
+    )
+    symbols: list[str] | None = Field(default=None, description="Default: the universe.")
+    strategies: list[str] | None = Field(default=None, description="Default: all enabled.")
+
+    @field_validator("symbols")
+    @classmethod
+    def _symbols(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        if not values or len(values) > 500:
+            raise ValueError("symbols must contain 1-500 tickers")
+        return [normalize_symbol(v) for v in values]
+
+
+class SignalOut(BaseModel):
+    id: int
+    run_id: int
+    symbol: str
+    strategy: str
+    strategy_version: str
+    params_hash: str
+    timeframe: str
+    as_of: datetime
+    bar_ts: datetime
+    action: str
+    confidence: float
+    confidence_kind: str
+    entry: float | None
+    stop: float | None
+    target: float | None
+    risk_reward: float | None
+    suggested_position_pct: float | None = Field(
+        description="Indicative position value as a fraction of equity at the configured "
+        "risk per trade. Final sizing is the risk engine's decision."
+    )
+    indicators: dict[str, float | None]
+    reason: str
+    created_at: datetime
+
+    @classmethod
+    def from_record(cls, r: Any) -> SignalOut:
+        return cls(
+            id=r.id,
+            run_id=r.run_id,
+            symbol=r.instrument.symbol,
+            strategy=r.strategy,
+            strategy_version=r.strategy_version,
+            params_hash=r.params_hash,
+            timeframe=r.timeframe,
+            as_of=r.as_of,
+            bar_ts=r.bar_ts,
+            action=r.action,
+            confidence=r.confidence,
+            confidence_kind=r.confidence_kind,
+            entry=r.entry_price,
+            stop=r.stop_price,
+            target=r.target_price,
+            risk_reward=r.risk_reward,
+            suggested_position_pct=r.suggested_position_pct,
+            indicators=r.indicators,
+            reason=r.reason,
+            created_at=r.created_at,
+        )
+
+
+class StrategyRunOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    as_of: datetime
+    timeframe: str
+    adjustment: str
+    status: str
+    strategies: list[dict[str, Any]]
+    symbols: list[str]
+    benchmark: str | None
+    config_sha256: str
+    signals_total: int
+    signals_inserted: int
+    actionable: int
+    errors: list[dict[str, Any]]
+    error: str | None
+    triggered_by: str
+    started_at: datetime
+    finished_at: datetime | None
+
+
+class IndicatorSnapshotOut(BaseModel):
+    symbol: str
+    as_of: datetime
+    bar_ts: datetime
+    bars_used: int
+    timeframe: str
+    adjustment: str
+    benchmark: str | None
+    values: dict[str, float | None]

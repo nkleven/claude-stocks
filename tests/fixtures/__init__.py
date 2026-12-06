@@ -122,3 +122,108 @@ class FakeProvider(MarketDataProvider):
     def get_instrument(self, symbol):
         self._maybe_fail(symbol)
         return self.instruments[symbol]
+
+
+def session_dates(calendar: TradingCalendar, start: date, count: int) -> list[date]:
+    """The first ``count`` trading sessions on or after ``start``."""
+    out: list[date] = []
+    d = calendar.next_session(start, inclusive=True)
+    while len(out) < count:
+        out.append(d)
+        d = calendar.next_session(d)
+    return out
+
+
+def frame_from_closes(
+    closes: Sequence[float],
+    calendar: TradingCalendar,
+    *,
+    start: date = date(2020, 1, 2),
+    volumes: Sequence[float] | None = None,
+    spread: float = 0.005,
+):
+    """Daily bar DataFrame (SYNTHETIC, test use only) following an explicit close path.
+
+    open = previous close; high/low extend ``spread`` beyond the body. Indexed by
+    the daily bar timestamp with ``available_at`` = session close, like stored bars.
+    """
+    import pandas as pd
+
+    days = session_dates(calendar, start, len(closes))
+    vols = list(volumes) if volumes is not None else [1_000_000.0] * len(closes)
+    rows = []
+    prev = float(closes[0])
+    for d, c, v in zip(days, closes, vols, strict=True):
+        o, c = prev, float(c)
+        rows.append(
+            {
+                "open": o,
+                "high": max(o, c) * (1 + spread),
+                "low": min(o, c) * (1 - spread),
+                "close": c,
+                "volume": float(v),
+                "vwap": None,
+                "trade_count": None,
+                "available_at": calendar.session(d).close,
+            }
+        )
+        prev = c
+    index = pd.DatetimeIndex([calendar.daily_bar_timestamp(d) for d in days], name="ts")
+    return pd.DataFrame(rows, index=index)
+
+
+def random_walk_frame(
+    calendar: TradingCalendar,
+    count: int,
+    *,
+    seed: int = 1,
+    start: date = date(2018, 1, 2),
+    start_price: float = 100.0,
+    drift: float = 0.0,
+    volatility: float = 0.015,
+):
+    """Geometric random-walk daily bars (SYNTHETIC, test use only)."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    returns = rng.normal(drift, volatility, count)
+    closes = start_price * np.exp(np.cumsum(returns))
+    volumes = rng.integers(500_000, 3_000_000, count).astype(float)
+    frame = frame_from_closes(closes, calendar, start=start, volumes=volumes)
+    wiggle = rng.uniform(0.0, 0.01, (count, 2))
+    frame["high"] = frame[["open", "close"]].max(axis=1) * (1 + wiggle[:, 0])
+    frame["low"] = frame[["open", "close"]].min(axis=1) * (1 - wiggle[:, 1])
+    return frame
+
+
+def start_for(calendar: TradingCalendar, end: date, count: int) -> date:
+    """The session date ``count - 1`` sessions before ``end`` (so ``count`` sessions end at it)."""
+    d = calendar.previous_session(end, inclusive=True)
+    for _ in range(count - 1):
+        d = calendar.previous_session(d)
+    return d
+
+
+def store_frame(db, symbol: str, frame, now: datetime) -> int:
+    """Write a synthetic bar frame (from ``frame_from_closes``) to the test database."""
+    from backend.database.repositories.market import BarRepository, InstrumentRepository
+
+    bars = [
+        Bar(
+            symbol=symbol,
+            timeframe=Timeframe.DAY_1,
+            ts=ts.to_pydatetime(),
+            open=float(row.open),
+            high=float(row.high),
+            low=float(row.low),
+            close=float(row.close),
+            volume=float(row.volume),
+            provider="synthetic-test",
+            adjustment=Adjustment.ALL,
+        )
+        for ts, row in frame.iterrows()
+    ]
+    with db.session() as s:
+        inst = InstrumentRepository(s).get_or_create(symbol, now)
+        available = [a.to_pydatetime() for a in frame["available_at"]]
+        return BarRepository(s).upsert(inst.id, bars, available, now)

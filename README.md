@@ -16,8 +16,8 @@ and (explicitly gated, disabled by default) live execution.
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Core infrastructure, database, configuration, market data | **done** — see [Phase 1 report](docs/ROADMAP.md#phase-1-report) |
-| 2 | Technical indicators and strategies | next |
-| 3 | Backtesting and performance analytics | planned |
+| 2 | Technical indicators and strategies | **done** — see [Phase 2 report](docs/ROADMAP.md#phase-2-report) |
+| 3 | Backtesting and performance analytics | next |
 | 4 | Risk management and position sizing | planned |
 | 5 | AI prediction and sentiment | planned |
 | 6 | Paper trading and brokerage integration | planned |
@@ -45,6 +45,7 @@ Local development, configuration, the live-trading gate, API overview and operat
 * [Roadmap](docs/ROADMAP.md) — phases, acceptance criteria, status and phase reports
 * [Risk register](docs/RISKS.md) — financial and technical risks and mitigations
 * [Data providers](docs/DATA_PROVIDERS.md) — API keys, capabilities, point-in-time rules
+* [Indicators and strategies](docs/STRATEGIES.md) — signal rules, conventions, what confidence means
 * [Setup and operations](docs/SETUP.md)
 
 ## Repository layout
@@ -56,10 +57,11 @@ backend/
   database/    SQLAlchemy models, repositories, Alembic migrations
   data/        providers (Alpaca, Polygon, Finnhub, Alpha Vantage, CSV), validation,
                data quality, ingestion, read service
+  strategies/  indicators, point-in-time context, signal model, 7 strategies, signal service
   api/         FastAPI app and routers
   cli.py       `trading` operator CLI
 config/        trading.yaml (rules; no secrets)
 docker/        Dockerfile, docker-compose.yml, entrypoint
-docs/          architecture, roadmap, risks, providers, setup
+docs/          architecture, roadmap, risks, providers, strategies, setup
 tests/         unit, integration, api
 ```

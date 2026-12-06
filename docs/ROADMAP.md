@@ -8,7 +8,7 @@ as done only when it is implemented **and** tested. Status values:
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Core infrastructure, database, configuration, market data | done (see [report](#phase-1-report)) |
-| 2 | Technical indicators and initial strategies | not started |
+| 2 | Technical indicators and initial strategies | done (see [report](#phase-2-report)) |
 | 3 | Backtesting and performance analytics | not started |
 | 4 | Risk management and position sizing | not started |
 | 5 | AI prediction and sentiment analysis | not started |
@@ -208,3 +208,87 @@ Completed 2026-12-06.
 - **Deferred to Phase 8:** login rate limiting per IP (account lockout exists),
   refresh tokens/revocation, encryption of secrets at rest beyond environment
   variables, TLS termination (compose binds to 127.0.0.1 only).
+
+---
+
+## Phase 2 report
+
+Completed 2026-12-06. Details of the rules and conventions are in
+[STRATEGIES.md](STRATEGIES.md).
+
+**Built**
+- Indicator library (`backend/strategies/indicators.py`): SMA, EMA, Wilder
+  smoothing, RSI, MACD, rate of change, z-score, Bollinger Bands, true range,
+  ATR, ADX/±DI, realized volatility, session VWAP and rolling VWAP, relative
+  volume, OBV, relative strength vs benchmark, crossovers, trend direction,
+  Donchian channels, breakouts, confirmed pivots, support/resistance.
+- Point-in-time `MarketContext`: refuses any bar with `available_at > as_of`
+  (`LookAheadError`).
+- `Signal` model that validates itself (stop on the correct side, reason
+  required, confidence in [0, 1] and labelled `uncalibrated`, no bar after the
+  decision time), plus `Strategy` base class with data gates for missing,
+  short or stale history.
+- Seven strategies: momentum, trend following, MA crossover, breakout, mean
+  reversion, relative strength, volume. Parameters are validated at startup;
+  each signal records the strategy version and a SHA-256 of its parameters.
+- `strategy_runs` and `signals` tables (migration 0002) with database CHECK
+  constraints that mirror the signal rules; re-runs keep the first recorded
+  signals.
+- `SignalService` with a per-decision-time lock, per-strategy and per-symbol
+  error isolation, and audit events (`signals.requested`, `signals.generated`,
+  `signals.failed`).
+- API: `/api/v1/strategies`, `/signals/generate` (trader), `/signals`,
+  `/signals/{id}`, `/signals/runs`, `/indicators/{symbol}`, and a general
+  `/api/v1/jobs/{id}` for polling any background job.
+- CLI: `trading strategies`, `trading indicators`, `trading signals
+  generate|list|runs`.
+
+### Test results
+
+| Run | Result |
+|---|---|
+| `pytest` on SQLite (`-W error::ResourceWarning`) | 298 passed, 3 skipped (the 3 need Redis) |
+| `pytest` on PostgreSQL 16 + Redis 7 | 301 passed, no warnings |
+| New Phase 2 tests | 121 (indicators 57, strategies/context/signal model 41, service integration 12, API 11) plus 2 CLI tests |
+| Line coverage (`backend/`) | 92% overall; `backend/strategies/` 89–100% per module |
+| `ruff check .`, `ruff format --check .` | clean |
+| `alembic check` against PostgreSQL | no drift; upgrade → downgrade → upgrade clean on PostgreSQL and SQLite |
+| Container smoke test (PostgreSQL + Redis, compose) | migrations to 0002 ran; with **synthetic** random-walk bars for the 21 configured symbols: `signals generate --date` stored 140 signals (14 BUY, 9 SELL, 117 HOLD); re-run inserted 0; an unclosed session was refused; API generate → job → list/filter/runs/indicators all worked; 24 actionable signals from the API all had a correct-side stop and a reason; audit events recorded; no secret, password or token in container logs; process uid 999 |
+
+The container smoke test used the Phase 1 runtime image with the Phase 2 wheel
+installed on top, because Docker Hub rate-limited (HTTP 429) the base-image
+pull in this environment. Phase 2 changed neither the Dockerfile nor any
+dependency; CI builds the image from the Dockerfile on every pull request.
+
+### Acceptance criteria
+
+| Criterion | Evidence |
+|---|---|
+| Each indicator matches hand-computed reference values | `TestReferenceValues` (27 tests: exact hand-computed values, fractions in comments, including edge cases such as flat windows, no movement, warm-up and gaps); cross-checks against independent loop implementations: `test_ema_matches_loop`, `test_rsi_matches_loop`, `test_atr_and_adx_match_loop`, `test_bollinger_matches_numpy` |
+| Appending future bars never changes past indicator values | `test_appending_future_rows_never_changes_past_values` (every daily indicator, 23 cases), `test_session_vwap_is_causal` (intraday), `test_support_resistance_is_causal`, `test_pivots_are_reported_when_confirmed`. Mutation checks: making SMA look one bar ahead, or session VWAP use whole-session totals, makes the causality tests fail |
+| Appending future bars never changes past signals | Strategies receive data only through `MarketContext`, which holds no bar available after the decision time, so a strategy cannot read a later bar. Tested at each layer: `TestContext.test_rejects_rows_not_yet_available` and `test_from_history_slices_by_availability` (the context), `test_future_bars_never_change_past_signals` (all 7 strategies, 8 synthetic paths, 3 decision times, 100 extra bars), and `test_session_date_only_uses_bars_available_at_that_close` (loading from the database). Mutation check: letting the context include the next bar makes the signal test fail. A look-ahead inside indicator code is caught by the indicator causality test above, not by the signal test, because the context removes future bars before any indicator runs |
+| Every signal has a stop on the correct side and a reason | Enforced three times: the `Signal` constructor (`TestSignal.test_stop_must_be_on_the_correct_side`, `test_other_invariants`), the sweep `test_every_signal_satisfies_invariants` (7 strategies × 8 paths × 30 decision dates, also checks size and risk at the stop), and database CHECK constraints (`test_database_rejects_invalid_signals` on SQLite and PostgreSQL) |
+
+### Not verified / remaining work
+
+- **No strategy has been evaluated for returns.** All tests use synthetic
+  price paths and check correctness only. Whether any rule has an edge after
+  costs is unknown until Phase 3 walk-forward backtests, and the defaults may
+  well have none.
+- **Never run on real market data here.** The provider APIs are still
+  unverified (Phase 1 report): the network blocked them and no keys were
+  available. Signals over real data need a verified provider first.
+- **Confidence is a heuristic**, stored as `uncalibrated`; it is not a
+  probability of profit. Calibration arrives only with Phase 5 models.
+- **Relative strength carries survivorship bias** because the universe is a
+  static list of current large caps.
+- **Daily bars only.** Every strategy supports `1d`; session VWAP exists as an
+  indicator but no intraday strategy is implemented.
+- **Entry is the last close**, a reference price. Gaps, slippage and fills are
+  modelled in Phase 3 (backtests) and Phase 6 (paper trading).
+- **SELL is not yet position-aware.** It means "bearish"; whether it closes a
+  long or is ignored depends on portfolio state, which arrives with the risk
+  engine (Phase 4) and paper trading (Phase 6). Shorting stays disabled.
+- **No scheduler.** Signals are generated from the CLI/API; the scheduled
+  after-close run arrives with the worker in Phase 6.
+
