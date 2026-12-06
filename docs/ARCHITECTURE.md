@@ -84,7 +84,8 @@ backend/
   data/           domain models, provider abstraction + providers, validation,
                   data quality (gaps, staleness), ingestion and read services
   strategies/     (Phase 2) indicators, strategy interface, initial strategies
-  backtesting/    (Phase 3) event-driven backtester, cost models, metrics, walk-forward
+  backtesting/    (Phase 3) backtest engine, cost model, metrics, benchmarks,
+                  walk-forward, provenance report, backtest service
   risk/           (Phase 4) risk engine, position sizing, kill switch
   ai/             (Phase 5) features, ML models, calibration, sentiment, model registry
   brokerages/     (Phase 6) broker abstraction, Alpaca adapter, simulated broker
@@ -238,9 +239,12 @@ Phase 1 tables:
 | `users` | username, Argon2 password hash, role (`viewer` < `trader` < `admin`), active flag |
 | `audit_events` | append-only: ts, actor, action, entity, details JSON |
 
-Phase 2 added `strategy_runs` and `signals` (migration 0002). Later phases add
-`backtests`, `backtest_trades`,
-`risk_decisions`, `orders`, `fills`, `positions`, `account_snapshots`,
+Phase 2 added `strategy_runs` and `signals` (migration 0002). Phase 3 added
+`backtests` (request, data provenance, costs, assumptions, metrics,
+benchmarks, walk-forward windows and verdict, equity curve, statistics) and
+`backtest_trades` (simulated round trips) in migration 0003, with CHECK
+constraints on kind, status, verdict, date order, capital, quantities, prices
+and long stop/target order. Later phases add `risk_decisions`, `orders`, `fills`, `positions`, `account_snapshots`,
 `model_versions`, `predictions`, `notifications`, each via its own migration.
 
 ### 4.5 Strategy engine (Phase 2) — implemented
@@ -282,19 +286,47 @@ Details and per-strategy rules: [STRATEGIES.md](STRATEGIES.md).
   risk limits. Indicative size (`suggested_position_pct`) uses the shared pure
   function in `core/sizing.py` that the risk engine will also use.
 
-### 4.6 Backtesting (Phase 3)
+### 4.6 Backtesting (Phase 3) — implemented
 
-Event-driven, bar-by-bar simulation using the same `Strategy` and (from
-Phase 4) the same `RiskEngine` classes as live trading, so the backtest tests
-the code that will trade. Decisions at bar *t* fill at bar *t+1* open (never
-at the close that generated the signal). Costs: commission model, half-spread,
-volume-scaled slippage, stop orders filled at the worse of stop price and
-open on gaps. Metrics: total and annualized return, volatility, Sharpe,
-Sortino, max drawdown, win rate, profit factor, average win/loss, exposure,
-trade count; versus buy-and-hold and SPY. Walk-forward: rolling
-train/validate/test windows; a strategy is **rejected** when out-of-sample
-performance degrades beyond a configured threshold relative to in-sample, or
-fails minimum trade-count requirements.
+Details, formulas and limitations: [BACKTESTING.md](BACKTESTING.md).
+
+* **Shared code path.** Signals are produced by the same `Strategy.run` on the
+  same `MarketContext` as live generation, with the same window
+  (`lookback_bars` = `required_bars` + 250 warm-up bars). `PointInTimeHistory`
+  (`strategies/context.py`) holds full histories and hands out contexts that
+  contain only bars available at each decision time. A test checks backtest
+  signals against `SignalService` output for the same dates.
+* **Signal streams** (`backtesting/signals.py`) are computed once per strategy
+  and parameter set over all decision times (session closes), optionally in
+  parallel processes with identical results, then replayed by the simulation.
+  This lets walk-forward reuse them across windows.
+* **Engine** (`backtesting/engine.py`): daily sessions; orders decided at a
+  close fill at the next open; stops and targets checked within each bar,
+  with gap fills at the open for stops and no price improvement for targets;
+  entries cancelled when the open is beyond the stop or target; whole shares;
+  cash never negative; long only. Interim `PortfolioRules` come from the
+  `risk:` config (risk per trade, position and gross exposure caps, maximum
+  positions, minimum dollar volume) plus an ADV participation cap. The Phase 4
+  risk engine will replace them.
+* **Costs** (`backtesting/costs.py`): half-spread + slippage + square-root
+  impact on ADV for market orders; commission
+  `max(min, per share × qty + pct × notional)`. The defaults are estimates.
+* **Metrics** (`metrics.py`), **benchmarks** (`benchmarks.py`: SPY and
+  equal-weight buy-and-hold with the same costs) and **walk-forward**
+  (`walkforward.py`: rolling train/test windows, grid selection on training
+  windows, stitched out-of-sample curve, rejection rules, trial count).
+* **Provenance** (`report.py`): data range, provider bar counts, a SHA-256
+  fingerprint of every bar used, a synthetic-data flag and a plain-language
+  assumptions list are stored with every result and returned with every
+  figure.
+* **Service** (`backtesting/service.py`): validates requests before queueing
+  (completed sessions only, strategy parameter schema, grid cap), loads bars
+  only from `price_bars`, persists results and trades, and writes
+  `backtest.requested` / `backtest.completed` / `backtest.failed` audit
+  events. API: `/api/v1/backtests…`; CLI: `trading backtest …`.
+* Backtests never change the trading config, enable a strategy or loosen a
+  risk limit; overrides and grids are stored with the result as research
+  inputs.
 
 ### 4.7 Risk engine (Phase 4)
 
@@ -379,7 +411,7 @@ re-promoting the previous version.
 
 | Mode | Broker | Data | How enabled |
 |---|---|---|---|
-| `backtest` | `SimulatedBroker` | stored history only, replayed by simulated clock | CLI / API job |
+| `backtest` | backtest engine (simulated fills) | stored bars only, replayed session by session | CLI / API job |
 | `paper` (default) | Alpaca paper API | live/delayed provider data | default `TRADING_MODE` |
 | `live` | Alpaca live API | live provider data | env flag + confirmation phrase + admin authorization + paper record (never automatic) |
 

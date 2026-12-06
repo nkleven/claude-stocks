@@ -273,6 +273,7 @@ class StrategyOut(BaseModel):
     params: dict[str, Any]
     params_hash: str
     required_bars: int
+    lookback_bars: int
     timeframes: list[str]
 
 
@@ -380,3 +381,244 @@ class IndicatorSnapshotOut(BaseModel):
     adjustment: str
     benchmark: str | None
     values: dict[str, float | None]
+
+
+# -- Phase 3: backtests --------------------------------------------------------------
+
+
+class _BacktestSymbols(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbols: list[str] | None = Field(default=None, description="Default: the universe.")
+
+    @field_validator("symbols")
+    @classmethod
+    def _symbols(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        if not values or len(values) > 500:
+            raise ValueError("symbols must contain 1-500 tickers")
+        return [normalize_symbol(v) for v in values]
+
+
+class BacktestRequest(_BacktestSymbols):
+    """A single backtest over stored daily bars. Parameter overrides are research
+    inputs stored with the result; they never change the trading config."""
+
+    strategy: str
+    start: date = Field(description="First session (decisions start at its close).")
+    end: date = Field(description="Last session; must be completed.")
+    params: dict[str, Any] | None = Field(
+        default=None, description="Overrides on top of the configured strategy parameters."
+    )
+    initial_capital: float | None = Field(default=None, gt=0, le=1e10)
+
+
+class WalkForwardRequest(BacktestRequest):
+    param_grid: dict[str, list[Any]] | None = Field(
+        default=None,
+        description="Values to try per parameter; combinations are selected on each "
+        "training window and evaluated on the following test window.",
+    )
+    train_sessions: int | None = Field(default=None, ge=60, le=5000)
+    test_sessions: int | None = Field(default=None, ge=20, le=2000)
+
+
+class CompareRequest(_BacktestSymbols):
+    start: date
+    end: date
+    strategies: list[str] | None = Field(default=None, description="Default: all enabled.")
+    initial_capital: float | None = Field(default=None, gt=0, le=1e10)
+
+
+DATA_SUMMARY_KEYS = (
+    "timeframe",
+    "adjustment",
+    "first_session",
+    "last_session",
+    "sessions",
+    "warmup_from",
+    "bars",
+    "symbols_requested",
+    "symbols_without_data",
+    "benchmark",
+    "providers",
+    "synthetic_data",
+    "fingerprint_sha256",
+    "out_of_sample_start",
+    "out_of_sample_end",
+)
+
+
+class _BacktestProvenance(BaseModel):
+    """Every response that carries a backtest figure carries these with it."""
+
+    backtest_id: int
+    kind: str
+    status: str
+    strategy: str
+    strategy_version: str
+    params: dict[str, Any]
+    params_hash: str
+    start_date: date
+    end_date: date
+    initial_capital: float
+    synthetic_data: bool | None = Field(
+        description="True when any bar used came from a synthetic provider: the figures "
+        "are then not market results. None until the run has loaded its data."
+    )
+    data: dict[str, Any] = Field(description="Data range and provenance of the bars used.")
+    costs: dict[str, Any] = Field(description="Cost model used (estimates, not measured).")
+    assumptions: list[str]
+
+    @classmethod
+    def _provenance(cls, r: Any, *, full_data: bool) -> dict[str, Any]:
+        data = dict(r.data or {})
+        if not full_data:
+            data = {k: data[k] for k in DATA_SUMMARY_KEYS if k in data}
+            data["symbols_with_data"] = len((r.data or {}).get("symbols_with_data", []))
+        return {
+            "backtest_id": r.id,
+            "kind": r.kind,
+            "status": r.status,
+            "strategy": r.strategy,
+            "strategy_version": r.strategy_version,
+            "params": r.params,
+            "params_hash": r.params_hash,
+            "start_date": r.start_date,
+            "end_date": r.end_date,
+            "initial_capital": r.initial_capital,
+            "synthetic_data": data.get("synthetic_data"),
+            "data": data,
+            "costs": r.costs,
+            "assumptions": r.assumptions,
+        }
+
+
+class BacktestSummaryOut(_BacktestProvenance):
+    group_id: str | None
+    symbols: int
+    metrics: dict[str, Any] | None
+    verdict: str | None
+    verdict_reasons: list[str]
+    trials: int | None
+    warnings: list[str]
+    error: str | None
+    triggered_by: str
+    started_at: datetime
+    finished_at: datetime | None
+
+    @classmethod
+    def from_record(cls, r: Any) -> BacktestSummaryOut:
+        return cls(
+            **cls._provenance(r, full_data=False),
+            group_id=r.group_id,
+            symbols=len(r.symbols),
+            metrics=r.metrics,
+            verdict=r.verdict,
+            verdict_reasons=r.verdict_reasons,
+            trials=r.trials,
+            warnings=r.warnings,
+            error=r.error,
+            triggered_by=r.triggered_by,
+            started_at=r.started_at,
+            finished_at=r.finished_at,
+        )
+
+
+class BacktestOut(BacktestSummaryOut):
+    symbol_list: list[str]
+    benchmark: str | None
+    param_grid: dict[str, Any] | None
+    settings: dict[str, Any]
+    benchmarks: dict[str, Any] | None
+    windows: list[dict[str, Any]] | None
+    signal_stats: dict[str, Any]
+    order_stats: dict[str, Any]
+    config_sha256: str
+    trade_count: int
+    equity_points: int
+
+    @classmethod
+    def from_record(cls, r: Any, trade_count: int = 0) -> BacktestOut:
+        summary = BacktestSummaryOut.from_record(r).model_dump()
+        summary["data"] = cls._provenance(r, full_data=True)["data"]
+        return cls(
+            **summary,
+            symbol_list=r.symbols,
+            benchmark=r.benchmark,
+            param_grid=r.param_grid,
+            settings=r.settings,
+            benchmarks=r.benchmarks,
+            windows=r.windows,
+            signal_stats=r.signal_stats,
+            order_stats=r.order_stats,
+            config_sha256=r.config_sha256,
+            trade_count=trade_count,
+            equity_points=len(r.equity_curve or []),
+        )
+
+
+class BacktestTradeOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    window: int | None
+    symbol: str
+    side: str
+    qty: int
+    entry_decision_at: datetime
+    entry_session: date
+    entry_price: float
+    stop_price: float
+    target_price: float
+    exit_session: date
+    exit_price: float
+    exit_reason: str
+    gross_pnl: float
+    commission: float
+    slippage_cost: float
+    net_pnl: float
+    return_pct: float
+    bars_held: int
+    confidence: float
+    entry_reason: str
+
+
+class BacktestTradesOut(_BacktestProvenance):
+    total: int
+    trades: list[BacktestTradeOut]
+
+    @classmethod
+    def from_record(cls, r: Any, trades: list[Any], total: int) -> BacktestTradesOut:
+        return cls(
+            **cls._provenance(r, full_data=False),
+            total=total,
+            trades=[BacktestTradeOut.model_validate(t) for t in trades],
+        )
+
+
+class EquityPointOut(BaseModel):
+    session: date
+    equity: float
+    cash: float
+    gross_exposure: float
+    positions: int
+
+
+class BacktestEquityOut(_BacktestProvenance):
+    sample: str = Field(description="full_period, or out_of_sample for walk-forward.")
+    points: list[EquityPointOut]
+
+    @classmethod
+    def from_record(cls, r: Any) -> BacktestEquityOut:
+        return cls(
+            **cls._provenance(r, full_data=False),
+            sample="out_of_sample" if r.kind == "walk_forward" else "full_period",
+            points=[
+                EquityPointOut(
+                    session=p[0], equity=p[1], cash=p[2], gross_exposure=p[3], positions=p[4]
+                )
+                for p in (r.equity_curve or [])
+            ],
+        )

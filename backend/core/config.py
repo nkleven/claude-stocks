@@ -341,6 +341,60 @@ class PaperTradingConfig(_Strict):
     min_closed_trades: int = Field(default=50, ge=30)
 
 
+class CostConfig(_Strict):
+    """Simulated trading costs. Defaults are conservative estimates for liquid US
+    large caps, not measured values; calibrate them against paper fills.
+
+    Market orders pay half the bid-ask spread, fixed slippage and a square-root
+    market-impact term: ``impact_coefficient_bps * sqrt(shares / average daily
+    volume)``. Commission per order is ``max(commission_min_per_order,
+    commission_per_share * shares + commission_pct * notional)``.
+    """
+
+    commission_per_share: float = Field(default=0.005, ge=0, le=0.1)
+    commission_min_per_order: float = Field(default=1.0, ge=0, le=100)
+    commission_pct: float = Field(default=0.0, ge=0, le=0.01)
+    half_spread_bps: float = Field(default=2.0, ge=0, le=200)
+    slippage_bps: float = Field(default=3.0, ge=0, le=200)
+    impact_coefficient_bps: float = Field(default=10.0, ge=0, le=1000)
+
+
+class WalkForwardRejection(_Strict):
+    """A strategy is rejected when any of these out-of-sample tests fails."""
+
+    min_oos_trades: int = Field(default=30, ge=1, le=10_000)
+    min_oos_sharpe: float = Field(default=0.0, ge=-5, le=5)
+    # Reject when OOS Sharpe < mean in-sample Sharpe x (1 - max_sharpe_degradation).
+    max_sharpe_degradation: float = Field(default=0.5, ge=0, le=1)
+    max_oos_drawdown_pct: float = Field(default=0.20, gt=0, le=1)
+
+
+class WalkForwardConfig(_Strict):
+    train_sessions: int = Field(default=504, ge=60, le=5000)  # ~2 years
+    test_sessions: int = Field(default=126, ge=20, le=2520)  # ~6 months
+    selection_metric: Literal["sharpe", "sortino", "total_return"] = "sharpe"
+    min_train_trades: int = Field(default=10, ge=0, le=10_000)
+    # Hard cap on parameter combinations per walk-forward run, to limit data snooping.
+    max_param_combinations: int = Field(default=24, ge=1, le=200)
+    rejection: WalkForwardRejection = Field(default_factory=WalkForwardRejection)
+
+
+class BacktestConfig(_Strict):
+    """Backtest settings. Position limits come from ``risk``; nothing here can
+    loosen them."""
+
+    initial_capital: float = Field(default=100_000.0, gt=0, le=1e10)
+    costs: CostConfig = Field(default_factory=CostConfig)
+    adv_window: int = Field(default=20, ge=5, le=252)
+    # Largest order as a fraction of the average daily volume (shares) known at
+    # the decision time.
+    max_participation_of_adv: float = Field(default=0.01, gt=0, le=0.25)
+    risk_free_rate: float = Field(default=0.0, ge=0, le=0.2)
+    # Processes used to generate signals across dates (1 = in-process).
+    signal_workers: int = Field(default=1, ge=1, le=32)
+    walk_forward: WalkForwardConfig = Field(default_factory=WalkForwardConfig)
+
+
 class StrategyEntry(_Strict):
     """One strategy's switch and parameters. Parameters are validated against the
     strategy's own schema when strategies are built (process start), so a typo or
@@ -357,6 +411,7 @@ class TradingConfig(_Strict):
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     paper_trading: PaperTradingConfig = Field(default_factory=PaperTradingConfig)
     strategies: dict[str, StrategyEntry] = Field(default_factory=dict)
+    backtest: BacktestConfig = Field(default_factory=BacktestConfig)
 
 
 class LoadedTradingConfig(BaseModel):

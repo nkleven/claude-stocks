@@ -172,6 +172,34 @@ def frame_from_closes(
     return pd.DataFrame(rows, index=index)
 
 
+def frame_from_ohlc(
+    rows: Sequence[tuple[float, float, float, float]],
+    calendar: TradingCalendar,
+    *,
+    start: date = date(2020, 1, 2),
+    volume: float = 1_000_000.0,
+):
+    """Daily bars (SYNTHETIC, test use only) from explicit (open, high, low, close) rows."""
+    import pandas as pd
+
+    days = session_dates(calendar, start, len(rows))
+    data = [
+        {
+            "open": float(o),
+            "high": float(h),
+            "low": float(lo),
+            "close": float(c),
+            "volume": volume,
+            "vwap": None,
+            "trade_count": None,
+            "available_at": calendar.session(d).close,
+        }
+        for d, (o, h, lo, c) in zip(days, rows, strict=True)
+    ]
+    index = pd.DatetimeIndex([calendar.daily_bar_timestamp(d) for d in days], name="ts")
+    return pd.DataFrame(data, index=index)
+
+
 def random_walk_frame(
     calendar: TradingCalendar,
     count: int,
@@ -204,8 +232,12 @@ def start_for(calendar: TradingCalendar, end: date, count: int) -> date:
     return d
 
 
-def store_frame(db, symbol: str, frame, now: datetime) -> int:
-    """Write a synthetic bar frame (from ``frame_from_closes``) to the test database."""
+def store_frame(db, symbol: str, frame, now: datetime, provider: str = "synthetic-test") -> int:
+    """Write a synthetic bar frame (from ``frame_from_closes``) to the test database.
+
+    ``provider`` labels the rows; keep the default unless a test is specifically
+    about how non-synthetic provenance is reported.
+    """
     from backend.database.repositories.market import BarRepository, InstrumentRepository
 
     bars = [
@@ -218,7 +250,7 @@ def store_frame(db, symbol: str, frame, now: datetime) -> int:
             low=float(row.low),
             close=float(row.close),
             volume=float(row.volume),
-            provider="synthetic-test",
+            provider=provider,
             adjustment=Adjustment.ALL,
         )
         for ts, row in frame.iterrows()

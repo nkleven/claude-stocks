@@ -56,7 +56,8 @@ trading serve                     # http://127.0.0.1:8000/docs
   (see `.env.example`). Never commit `.env`.
 * **Trading rules**: `config/trading.yaml` — universe, provider routing, data-quality
   thresholds, risk limits, schedule, paper-trading minimums, strategy switches and
-  parameters ([STRATEGIES.md](STRATEGIES.md)). Unknown keys and
+  parameters ([STRATEGIES.md](STRATEGIES.md)), backtest costs and walk-forward
+  rules ([BACKTESTING.md](BACKTESTING.md#configuration)). Unknown keys and
   out-of-bounds values stop the process at startup. The file's SHA-256 is recorded in
   the audit log at every start (`system.started`), so every period of operation can be
   tied to the exact rules in force.
@@ -107,13 +108,15 @@ Interactive documentation: `/docs` (OpenAPI). Authenticate with
 | `GET /api/v1/data-quality/freshness/{symbol}`, `/gaps/{symbol}`, `/coverage` | viewer | data quality |
 | `GET /api/v1/news`, `/earnings/{symbol}`, `/economic/{series}` | viewer | stored reference data |
 | `POST /api/v1/ingestion/{bars,news,earnings,financials,economic}` | trader | start an ingestion job (202 + job id) |
-| `GET /api/v1/jobs/{id}` | viewer | status and result of any background job (ingestion or signal generation); `/api/v1/ingestion/jobs/{id}` also works |
+| `GET /api/v1/jobs/{id}` | viewer | status and result of any background job (ingestion, signal generation, backtests); `/api/v1/ingestion/jobs/{id}` also works |
 | `GET /api/v1/ingestion/runs`, `/runs/{id}` | viewer | ingestion run history with issues |
 | `GET /api/v1/strategies` | viewer | configured strategies, versions, parameters, parameter hashes |
 | `POST /api/v1/signals/generate` | trader | run strategies for a decision time (202 + job id, poll `/api/v1/jobs/{id}`); body `{"date": "YYYY-MM-DD"}` or `{"as_of": "...Z"}`, optional `symbols`, `strategies` |
 | `GET /api/v1/signals`, `/signals/{id}` | viewer | stored signals; filters `symbol`, `strategy`, `action`, `actionable_only`, `run_id`, `since`, `until` |
 | `GET /api/v1/signals/runs`, `/signals/runs/{id}` | viewer | signal-generation runs with config hash, parameters, counts, errors |
 | `GET /api/v1/indicators/{symbol}` | viewer | latest standard indicator values from bars available at `as_of` |
+| `POST /api/v1/backtests`, `/backtests/walk-forward`, `/backtests/compare` | trader | queue a backtest, walk-forward evaluation or comparison (202 + job id; `run_id` is the backtest id) |
+| `GET /api/v1/backtests`, `/backtests/{id}`, `/backtests/{id}/trades`, `/backtests/{id}/equity` | viewer | stored results; every response includes the data range, provenance, costs and assumptions |
 | `GET/POST /api/v1/users`, `POST /users/{u}/unlock` | admin | user management |
 | `GET /api/v1/audit` | admin | audit log |
 
@@ -156,6 +159,27 @@ Each run is stored with the decision time, the trading-config hash and every
 strategy's version and parameters; re-running a decision time keeps the first
 stored signals. Scheduling (after each close) arrives with the worker in Phase 6.
 
+## Running backtests
+
+Backtests use only stored bars, so ingest history first (it needs at least
+`lookback_bars` sessions before the start date for full warm-up). Nothing is
+traded and the trading config is never changed. Details, formulas and
+limitations: [BACKTESTING.md](BACKTESTING.md).
+
+```bash
+trading backtest run momentum --start 2021-01-04 --end 2024-06-28
+trading backtest run breakout --start 2021-01-04 --end 2024-06-28 --param channel=55
+trading backtest walk-forward breakout --start 2016-01-04 --end 2024-06-28 --grid channel=20,55
+trading backtest compare --start 2021-01-04 --end 2024-06-28
+trading backtest list
+trading backtest show 3 --trades 20
+```
+
+Every result shows the data range, the providers and a fingerprint of the bars
+used, the cost model and the assumptions. A result computed on synthetic data
+says so first. Walk-forward verdicts are `rejected` or `not_rejected`;
+`not_rejected` is not a recommendation to trade.
+
 ## Tests
 
 ```bash
@@ -179,3 +203,7 @@ paths. They are not market data and are never written outside test databases.
 | ingestion job `rejected: lock ... is held` | the same ingestion is already running (another worker or request) |
 | quote `usable: false` / `is_stale: true` | read `issues`: crossed or stale quote, delayed feed outside the session, etc. |
 | `circuit open after repeated failures` | the provider failed repeatedly; calls resume automatically after 60 s |
+| backtest `no stored bars for any requested symbol` | ingest bars for the symbols and range first |
+| backtest `end ... is after the last completed session` | backtests use completed sessions only; pick an earlier end date |
+| walk-forward `needs at least N sessions` | widen the range or pass smaller `--train` / `--test` |
+| warning `fewer than the N bars the strategy needs at the start` | ingest more history before the start date; early decisions were HOLD |

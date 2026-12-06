@@ -25,7 +25,7 @@ from backend.core.enums import ConfidenceKind, SignalAction, Timeframe
 from backend.core.logging import get_logger
 from backend.core.sizing import risk_based_position_pct
 from backend.strategies import indicators as ind
-from backend.strategies.context import MarketContext
+from backend.strategies.context import WARMUP_BARS, MarketContext
 
 log = get_logger(__name__)
 
@@ -224,6 +224,15 @@ class Strategy(ABC):
     def required_bars(self) -> int:
         """Bars needed before every indicator the strategy uses is out of warm-up."""
 
+    @property
+    def lookback_bars(self) -> int:
+        """Bars handed to the strategy at each decision: its minimum plus warm-up.
+
+        Live signal generation and backtests both use this window, so a signal
+        depends only on the strategy, its parameters and the data.
+        """
+        return self.required_bars + WARMUP_BARS
+
     def run(self, context: MarketContext) -> StrategyOutput:
         """Evaluate every symbol; an error on one symbol does not stop the others."""
         out = StrategyOutput()
@@ -415,5 +424,6 @@ class Strategy(ABC):
             "params": self.params.model_dump(mode="json"),
             "params_hash": self.params_hash,
             "required_bars": self.required_bars,
+            "lookback_bars": self.lookback_bars,
             "timeframes": [t.value for t in self.supported_timeframes],
         }

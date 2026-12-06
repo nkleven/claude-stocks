@@ -21,9 +21,13 @@ before anything is traded.
    `available_at <= as_of` (a daily bar becomes available at that session's
    close, 13:00 ET on early-close days). The `MarketContext` handed to
    strategies refuses to hold any later row (`LookAheadError`).
-3. **Warm-up.** Each strategy declares the bars it needs; the service loads 250
-   more so recursive indicators (EMA, Wilder smoothing) have converged and do
-   not depend on where the loaded window starts.
+3. **Warm-up.** Each strategy declares the bars it needs (`required_bars`) and
+   receives a window of exactly `lookback_bars = required_bars + 250` bars.
+   The extra 250 let recursive indicators (EMA, Wilder smoothing) converge, and
+   the fixed window means a signal depends only on the strategy, its parameters
+   and the data. Live generation and backtests use the same window, so they
+   produce the same signal for the same decision time
+   ([BACKTESTING.md](BACKTESTING.md)).
 4. **Data gate.** A symbol gets a HOLD with the reason when it has too little
    history or its latest bar is stale (older than the last completed session).
 5. **Rules.** Each strategy checks its long and short conditions. All long
@@ -45,7 +49,8 @@ before anything is traded.
    outside [0, 1] or a bar later than the decision time.
 
 **SELL** means bearish: exit an existing long, or open a short only where the
-risk config allows shorting (`allow_short: false` by default).
+risk config allows shorting (`allow_short: false` by default). Backtests are
+long only: SELL closes a held position and is otherwise ignored.
 
 **Confidence** is a heuristic strength score in [0, 1], stored with
 `confidence_kind = uncalibrated`. It is **not** a probability of profit. Only
