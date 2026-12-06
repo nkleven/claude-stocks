@@ -1,0 +1,70 @@
+# Local / single-host deployment. Usage (from the repository root):
+#   cp .env.example .env   # then set POSTGRES_PASSWORD, JWT_SECRET and provider keys
+#   docker compose --env-file .env -f docker/docker-compose.yml up -d --build
+#   docker compose --env-file .env -f docker/docker-compose.yml run --rm api create-user admin --role admin
+# (--env-file is needed because Compose otherwise looks for .env next to this file.)
+name: ai-trading-system
+
+x-backend: &backend
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+  image: ai-trading-system-backend:latest
+  env_file:
+    # Settings and secrets for the containers. Override with ATS_ENV_FILE=/abs/path/to/file.
+    - path: ${ATS_ENV_FILE:-../.env}
+      required: false
+  environment:
+    DATABASE_URL: postgresql+psycopg://trading:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/trading
+    REDIS_URL: redis://redis:6379/0
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: trading
+      POSTGRES_USER: trading
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trading -d trading"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    # noeviction: when memory is full, writes fail (cache degrades, locks fail closed)
+    # rather than silently evicting a lock that guards a running job.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    <<: *backend
+    command: ["migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *backend
+    command: ["api"]
+    ports:
+      - "127.0.0.1:8000:8000"   # localhost only; put a TLS reverse proxy in front for remote access
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:

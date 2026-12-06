@@ -1,0 +1,99 @@
+"""Application container: builds and owns every long-lived component.
+
+Used by the API, the CLI and (Phase 6) the worker so they all wire components the
+same way. Tests build a container with fakes injected.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from backend import __version__
+from backend.core.cache import Cache, build_cache
+from backend.core.calendar import TradingCalendar, get_calendar
+from backend.core.clock import Clock, SystemClock
+from backend.core.config import LoadedTradingConfig, Settings, load_trading_config
+from backend.core.jobs import JobManager
+from backend.core.logging import configure_logging, get_logger, register_secrets
+from backend.data.ingestion import IngestionService
+from backend.data.providers.registry import ProviderRegistry, build_registry
+from backend.data.service import MarketDataService
+from backend.database.repositories.system import AuditRepository
+from backend.database.session import Database
+
+log = get_logger(__name__)
+
+
+@dataclass
+class AppContainer:
+    settings: Settings
+    trading: LoadedTradingConfig
+    clock: Clock
+    calendar: TradingCalendar
+    db: Database
+    cache: Cache
+    registry: ProviderRegistry
+    ingestion: IngestionService
+    market_data: MarketDataService
+    jobs: JobManager
+
+    @classmethod
+    def build(
+        cls,
+        settings: Settings,
+        *,
+        trading: LoadedTradingConfig | None = None,
+        clock: Clock | None = None,
+        db: Database | None = None,
+        cache: Cache | None = None,
+        registry: ProviderRegistry | None = None,
+        jobs: JobManager | None = None,
+        configure_logs: bool = True,
+    ) -> AppContainer:
+        if configure_logs:
+            configure_logging(settings.log_level, settings.log_json)
+        register_secrets(settings.secret_values())
+        trading = trading or load_trading_config(settings.trading_config_path)
+        clock = clock or SystemClock()
+        calendar = get_calendar()
+        db = db or Database(settings.database_url, echo=settings.database_echo)
+        cache = cache or build_cache(settings.redis_url)
+        registry = registry or build_registry(settings, trading.config, clock, calendar)
+        ingestion = IngestionService(db, registry, trading.config, clock, calendar, cache)
+        market_data = MarketDataService(db, registry, trading.config, clock, calendar, cache)
+        jobs = jobs or JobManager(cache, clock)
+        return cls(
+            settings, trading, clock, calendar, db, cache, registry, ingestion, market_data, jobs
+        )
+
+    def record_startup(self, component: str) -> None:
+        """Audit the start of a process with the exact rules (config hash) it runs under."""
+        details = {
+            "component": component,
+            "version": __version__,
+            "environment": self.settings.environment.value,
+            "trading_mode": self.settings.trading_mode.value,
+            "live_trading_enabled": self.settings.live_trading_enabled,
+            "trading_config_path": self.trading.path,
+            "trading_config_sha256": self.trading.sha256,
+            "providers": sorted(self.registry.providers),
+        }
+        try:
+            with self.db.session() as s:
+                AuditRepository(s).record(
+                    "system", "system.started", self.clock.now(), details=details
+                )
+        except Exception:
+            log.exception("could not write startup audit event (database unavailable?)")
+        log.info("started", extra=details)
+
+    def close(self) -> None:
+        self.jobs.shutdown()
+        self.registry.close()
+        self.db.dispose()
+
+    def __enter__(self) -> AppContainer:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()

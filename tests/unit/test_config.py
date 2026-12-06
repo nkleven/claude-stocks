@@ -1,0 +1,183 @@
+from pathlib import Path
+
+import pytest
+import yaml
+
+from backend.core.config import (
+    DEFAULT_TRADING_CONFIG,
+    LIVE_TRADING_CONFIRMATION_PHRASE,
+    load_settings,
+    load_trading_config,
+    normalize_symbol,
+)
+from backend.core.enums import Capability, TradingMode
+from backend.core.errors import ConfigurationError, LiveTradingNotAuthorizedError
+
+
+def settings(**kw):
+    return load_settings(_env_file=None, **kw)
+
+
+def test_defaults_are_paper_and_live_disabled():
+    s = settings()
+    assert s.trading_mode is TradingMode.PAPER
+    assert s.live_trading_enabled is False
+
+
+def test_live_mode_refused_without_flag():
+    with pytest.raises(LiveTradingNotAuthorizedError, match="LIVE_TRADING_ENABLED"):
+        settings(trading_mode="live")
+
+
+def test_live_mode_refused_without_exact_phrase():
+    with pytest.raises(LiveTradingNotAuthorizedError, match="confirmation phrase"):
+        settings(trading_mode="live", live_trading_enabled=True, live_trading_confirmation="yes")
+    with pytest.raises(LiveTradingNotAuthorizedError):
+        settings(
+            trading_mode="live",
+            live_trading_enabled=True,
+            live_trading_confirmation=LIVE_TRADING_CONFIRMATION_PHRASE.lower(),
+        )
+
+
+def test_live_mode_allowed_with_both_gates():
+    s = settings(
+        trading_mode="live",
+        live_trading_enabled=True,
+        live_trading_confirmation=LIVE_TRADING_CONFIRMATION_PHRASE,
+    )
+    assert s.trading_mode is TradingMode.LIVE
+
+
+def test_live_env_vars(monkeypatch):
+    monkeypatch.setenv("TRADING_MODE", "live")
+    monkeypatch.setenv("LIVE_TRADING_ENABLED", "false")
+    with pytest.raises(LiveTradingNotAuthorizedError):
+        load_settings(_env_file=None)
+
+
+def test_production_requires_jwt_secret():
+    with pytest.raises(ConfigurationError, match="JWT_SECRET"):
+        settings(environment="production")
+    s = settings(environment="production", jwt_secret="x" * 40)
+    assert s.effective_jwt_secret() == "x" * 40
+
+
+def test_validation_errors_never_contain_secret_values():
+    secret = "SUPERSECRETKEY123456"
+    with pytest.raises(ConfigurationError) as exc:
+        settings(environment="production", jwt_secret="short", polygon_api_key=secret)
+    assert secret not in str(exc.value)
+    assert "short" not in str(exc.value)
+
+
+def test_blank_env_values_are_unset():
+    s = settings(polygon_api_key="", jwt_secret="  ", csv_data_dir="")
+    assert s.polygon_api_key is None and s.jwt_secret is None and s.csv_data_dir is None
+    assert s.configured_providers() == []
+
+
+def test_configured_providers_and_secret_values():
+    s = settings(
+        alpaca_api_key_id="AKID1234",
+        alpaca_api_secret_key="SECRET5678",
+        finnhub_api_key="FINN9999",
+        database_url="postgresql+psycopg://u:dbpass123@h:5432/d",
+    )
+    assert s.configured_providers() == ["alpaca", "finnhub"]
+    values = s.secret_values()
+    assert {"AKID1234", "SECRET5678", "FINN9999", "dbpass123"} <= set(values)
+    assert "SECRET5678" not in repr(s)
+
+
+def test_repository_trading_config_is_valid():
+    loaded = load_trading_config(DEFAULT_TRADING_CONFIG)
+    cfg = loaded.config
+    assert cfg.risk.max_risk_per_trade_pct == 0.005
+    assert cfg.risk.require_stop_loss is True
+    assert cfg.data.routing[Capability.BARS] == "alpaca"
+    assert "SPY" in cfg.universe.all_symbols()
+    assert "XLK" in cfg.universe.all_symbols()
+    assert len(loaded.sha256) == 64
+
+
+def _write(tmp_path: Path, data: dict) -> Path:
+    p = tmp_path / "trading.yaml"
+    p.write_text(yaml.safe_dump(data))
+    return p
+
+
+def _base() -> dict:
+    return yaml.safe_load(DEFAULT_TRADING_CONFIG.read_text())
+
+
+def test_unknown_keys_rejected(tmp_path):
+    data = _base()
+    data["risk"]["max_risk_per_trade"] = 0.01  # typo of max_risk_per_trade_pct
+    with pytest.raises(ConfigurationError, match="max_risk_per_trade"):
+        load_trading_config(_write(tmp_path, data))
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("max_risk_per_trade_pct", 0.05),  # above 2% ceiling
+        ("max_risk_per_trade_pct", 0),
+        ("max_gross_exposure_pct", 1.5),  # leverage not allowed
+        ("max_daily_loss_pct", 0.5),
+        ("max_open_positions", 0),
+    ],
+)
+def test_risk_ceilings_enforced(tmp_path, key, value):
+    data = _base()
+    data["risk"][key] = value
+    with pytest.raises(ConfigurationError):
+        load_trading_config(_write(tmp_path, data))
+
+
+def test_risk_cross_field_consistency(tmp_path):
+    data = _base()
+    data["risk"]["max_position_pct"] = 0.5
+    data["risk"]["max_gross_exposure_pct"] = 0.3
+    with pytest.raises(ConfigurationError, match="max_position_pct"):
+        load_trading_config(_write(tmp_path, data))
+
+
+def test_paper_trading_minimums_cannot_be_trivialised(tmp_path):
+    data = _base()
+    data["paper_trading"]["min_closed_trades"] = 1
+    with pytest.raises(ConfigurationError):
+        load_trading_config(_write(tmp_path, data))
+
+
+def test_schedule_window_validated(tmp_path):
+    data = _base()
+    data["schedule"]["trading_window_end"] = "17:00"
+    with pytest.raises(ConfigurationError):
+        load_trading_config(_write(tmp_path, data))
+
+
+def test_duplicate_and_invalid_symbols(tmp_path):
+    data = _base()
+    data["universe"]["symbols"] = ["AAPL", "aapl"]
+    with pytest.raises(ConfigurationError, match="duplicate"):
+        load_trading_config(_write(tmp_path, data))
+    data["universe"]["symbols"] = ["AAPL; DROP TABLE"]
+    with pytest.raises(ConfigurationError):
+        load_trading_config(_write(tmp_path, data))
+
+
+def test_missing_config_file(tmp_path):
+    with pytest.raises(ConfigurationError, match="not found"):
+        load_trading_config(tmp_path / "missing.yaml")
+
+
+@pytest.mark.parametrize("sym", ["AAPL", "brk.b", "BF-B", " msft "])
+def test_normalize_symbol_valid(sym):
+    assert normalize_symbol(sym) == sym.strip().upper()
+
+
+@pytest.mark.parametrize("sym", ["", "1ABC", "AAPL/USD", "TOOLONGSYMBOL", "A B"])
+def test_normalize_symbol_invalid(sym):
+    with pytest.raises(ValueError):
+        normalize_symbol(sym)

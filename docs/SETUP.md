@@ -1,0 +1,155 @@
+# Setup and Operations
+
+## Requirements
+
+* Python 3.12+ (developed and tested on 3.13)
+* PostgreSQL 14+ (tested on 16) — SQLite works for tests and quick local trials
+* Redis 6+ (tested on 7) — optional for a single process; required for multiple
+  API replicas or workers (shared cache, locks, job status)
+* Docker 24+ with Compose v2.24+ for the containerized stack
+
+## Option A: Docker Compose (recommended)
+
+```bash
+cp .env.example .env
+# Edit .env: set POSTGRES_PASSWORD, JWT_SECRET (>= 32 chars) and any provider keys.
+python -c "import secrets; print(secrets.token_urlsafe(48))"   # a JWT_SECRET
+
+docker compose --env-file .env -f docker/docker-compose.yml up -d --build
+docker compose --env-file .env -f docker/docker-compose.yml run --rm api create-user admin --role admin
+curl http://127.0.0.1:8000/ready
+```
+
+The stack runs PostgreSQL, Redis, a one-shot `migrate` service and the API (bound to
+`127.0.0.1:8000`; put a TLS reverse proxy in front for remote access). The image runs
+as a non-root user with `ENVIRONMENT=production`, which refuses to start without
+`JWT_SECRET`. Any CLI command can be run in the container:
+
+```bash
+docker compose --env-file .env -f docker/docker-compose.yml run --rm api ingest bars --symbols SPY,AAPL
+```
+
+`ATS_ENV_FILE=/abs/path` selects a different env file for the containers.
+Behind a TLS-intercepting proxy, build with
+`docker build --secret id=pip_ca,src=/path/to/ca.crt -f docker/Dockerfile .`.
+
+## Option B: local development
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e ".[dev]"
+
+# PostgreSQL: create a role and database (example)
+sudo -u postgres psql -c "CREATE USER trading WITH PASSWORD 'trading';"
+sudo -u postgres createdb -O trading trading
+
+cp .env.example .env              # adjust DATABASE_URL / REDIS_URL, add provider keys
+trading init-db                   # apply migrations
+trading create-user admin --role admin
+trading config-check
+trading serve                     # http://127.0.0.1:8000/docs
+```
+
+## Configuration
+
+* **Secrets and deployment settings**: environment variables / `.env`
+  (see `.env.example`). Never commit `.env`.
+* **Trading rules**: `config/trading.yaml` — universe, provider routing, data-quality
+  thresholds, risk limits, schedule, paper-trading minimums. Unknown keys and
+  out-of-bounds values stop the process at startup. The file's SHA-256 is recorded in
+  the audit log at every start (`system.started`), so every period of operation can be
+  tied to the exact rules in force.
+
+### Trading modes and the live-trading gate
+
+`TRADING_MODE` is `paper` by default. `backtest` is used by backtesting jobs.
+`live` is refused at startup unless **both** are set:
+
+```
+LIVE_TRADING_ENABLED=true
+LIVE_TRADING_CONFIRMATION=I UNDERSTAND LIVE TRADING USES REAL MONEY
+```
+
+From Phase 6, live trading additionally requires an admin authorization recorded in
+the audit log, a paper-trading record meeting `paper_trading.min_trading_days` and
+`min_closed_trades`, and separate live broker credentials. The system never switches
+from paper to live on its own.
+
+## Users and roles
+
+| Role | Can |
+|---|---|
+| `viewer` | read status, market data, runs, news |
+| `trader` | viewer + start ingestion jobs (later: backtests, paper trading control) |
+| `admin` | trader + users, audit log, unlock accounts (later: kill-switch reset, live authorization, model promotion) |
+
+Create the first admin with the CLI; further users through `POST /api/v1/users`.
+Passwords need 12+ characters from at least three character classes and are stored as
+Argon2id hashes. Ten consecutive failed logins lock an account until an admin calls
+`POST /api/v1/users/{username}/unlock`. Tokens expire after `ACCESS_TOKEN_MINUTES`.
+
+## API overview
+
+Interactive documentation: `/docs` (OpenAPI). Authenticate with
+`POST /api/v1/auth/token` (form fields `username`, `password`) and send
+`Authorization: Bearer <token>`.
+
+| Endpoint | Role | Purpose |
+|---|---|---|
+| `GET /health`, `GET /ready` | none | liveness / readiness (database, cache) |
+| `GET /api/v1/system/status` | viewer | mode, live flag, config hash, market clock, providers, routing |
+| `GET /api/v1/system/config` | viewer | active trading rules |
+| `GET /api/v1/market/clock`, `/market/calendar` | viewer | NYSE clock and sessions/holidays |
+| `GET /api/v1/instruments[/{symbol}]` | viewer | instruments |
+| `GET /api/v1/market-data/bars/{symbol}` | viewer | stored bars; `as_of` for point-in-time reads |
+| `GET /api/v1/market-data/quotes/{symbol}` | viewer | validated latest quote with feed type, age, staleness, issues |
+| `GET /api/v1/data-quality/freshness/{symbol}`, `/gaps/{symbol}`, `/coverage` | viewer | data quality |
+| `GET /api/v1/news`, `/earnings/{symbol}`, `/economic/{series}` | viewer | stored reference data |
+| `POST /api/v1/ingestion/{bars,news,earnings,financials,economic}` | trader | start an ingestion job (202 + job id) |
+| `GET /api/v1/ingestion/jobs/{id}`, `/runs`, `/runs/{id}` | viewer | job status and run history with issues |
+| `GET/POST /api/v1/users`, `POST /users/{u}/unlock` | admin | user management |
+| `GET /api/v1/audit` | admin | audit log |
+
+## Ingesting data
+
+```bash
+trading ingest instruments                       # metadata for the universe (Polygon)
+trading ingest bars                              # whole universe, incremental, from data.history_start
+trading ingest bars --symbols AAPL --mode refresh --start 2015-01-01   # overwrite history
+trading ingest news 2024-01-01
+trading ingest earnings 2024-01-01 2025-12-31
+trading ingest financials
+trading ingest economic
+trading coverage
+trading gaps AAPL 2024-01-01 2024-12-31
+```
+
+Modes: `incremental` (default; continues from the last stored bar and re-checks it),
+`full` (re-fetches the range, keeps stored rows), `refresh` (re-fetches and
+overwrites). Incremental runs detect when an adjusted history was re-based by a
+split or dividend and refresh that symbol automatically. Scheduling (daily after the
+close) arrives with the worker in Phase 6; until then use cron or the API.
+
+## Tests
+
+```bash
+pytest                                   # SQLite, no services needed
+TEST_DATABASE_URL=postgresql+psycopg://trading:trading@localhost:5432/trading_test \
+TEST_REDIS_URL=redis://localhost:6379/15 pytest     # PostgreSQL + Redis, as in CI
+ruff check . && ruff format --check .
+alembic -x url=$TEST_DATABASE_URL check  # models and migrations agree
+```
+
+Test fixtures use synthetic, clearly labelled random-walk prices to exercise code
+paths. They are not market data and are never written outside test databases.
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `provider 'x' is routed for bars but is not configured` | the key for that provider is missing; add it or change `data.routing` |
+| `JWT_SECRET of at least 32 characters is required in production` | set `JWT_SECRET` |
+| `TRADING_MODE=live requires ...` | intended: see the live-trading gate above |
+| ingestion job `rejected: lock ... is held` | the same ingestion is already running (another worker or request) |
+| quote `usable: false` / `is_stale: true` | read `issues`: crossed or stale quote, delayed feed outside the session, etc. |
+| `circuit open after repeated failures` | the provider failed repeatedly; calls resume automatically after 60 s |

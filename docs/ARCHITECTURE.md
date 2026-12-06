@@ -1,0 +1,404 @@
+# Technical Architecture
+
+AI-assisted stock trading system: market data ingestion, quantitative and ML
+analysis, strategy signals, an independent risk engine, backtesting, paper
+trading and (explicitly gated) live execution.
+
+> **No performance is promised.** Nothing in this system assumes any strategy
+> will be profitable. Every model output is a probabilistic input that can be
+> wrong, and the risk engine has the final say on every order.
+
+---
+
+## 1. Design principles
+
+These are ordered. When two conflict, the higher one wins.
+
+1. **Capital preservation over returns.** Risk controls are deterministic code,
+   separate from strategy and AI code, and cannot be bypassed or reconfigured
+   by them. A failure anywhere in the pipeline results in *no trade*, never a
+   default trade.
+2. **Correct data or no data.** All data is validated on ingestion, tagged
+   with its provider and latency class (`historical`, `delayed`, `realtime`),
+   and stored point-in-time (the moment it became *available*, not only the
+   moment it describes). Stale or invalid data blocks trading.
+3. **No look-ahead.** Every feature, prediction and backtest decision may use
+   only information whose `available_at <= decision_time`. This is enforced in
+   the data access layer, not left to each strategy.
+4. **Explainability and auditability.** Every signal records the strategy,
+   parameters, data snapshot and indicators that produced it; every order
+   records which risk checks approved it. The audit log is append-only.
+5. **Paper first; live is opt-in.** The default mode is paper. Live trading
+   needs an explicit environment flag, a typed confirmation phrase, an admin
+   authorization recorded in the audit log, and a paper track record that
+   meets configured minimums. The system never promotes itself to live.
+6. **Humans approve changes to rules.** Models may be retrained, but a new
+   model is deployed only after validation and explicit approval. Risk
+   parameters and trading rules are never modified by the system itself.
+7. **Modularity.** Each component has a narrow interface (providers,
+   strategies, models, brokers, notifiers) so it can be swapped or upgraded
+   independently and tested in isolation.
+
+## 2. System context
+
+```
+                ┌───────────────────────── External services ──────────────────────────┐
+                │ Market data: Alpaca · Polygon · Finnhub · Alpha Vantage · CSV files   │
+                │ Brokerage:   Alpaca (paper / live) · Interactive Brokers (future)     │
+                │ Email (SMTP) · SEC EDGAR (Phase 5)                                    │
+                └───────────────▲──────────────────────────────▲───────────────────────┘
+                                │ HTTPS (rate-limited, retried) │
+┌──────────────┐  HTTPS/JWT  ┌──┴──────────────────────────────┴──┐      ┌──────────────┐
+│  Dashboard   │────────────▶│  API service (FastAPI)              │◀────▶│  PostgreSQL  │
+│ (Next.js/TS) │             │  auth · RBAC · read models · admin  │      │  system of   │
+└──────────────┘             └──────────────────┬─────────────────┘      │  record      │
+                                                │                         └──────▲───────┘
+                             ┌──────────────────▼─────────────────┐              │
+                             │  Worker / scheduler                 │──────────────┘
+                             │  ingestion · signals · risk ·       │      ┌──────────────┐
+                             │  execution · reconciliation ·       │◀────▶│    Redis     │
+                             │  reports · model evaluation         │      │ cache, locks │
+                             └─────────────────────────────────────┘      └──────────────┘
+```
+
+Processes:
+
+| Process | Responsibility | Scaling |
+|---|---|---|
+| `api` | REST API for the dashboard and operators; authentication; triggers jobs | stateless, N replicas |
+| `worker` (Phase 6) | Scheduled pipeline: ingest → analyse → signal → risk → execute → reconcile → report | **single active instance** per account (Redis leader lock) so orders are never double-submitted |
+| `postgres` | System of record: market data, signals, orders, fills, positions, audit | primary + backups |
+| `redis` | Quote cache, distributed locks, job coordination, rate-limit state | ephemeral; loss is safe |
+| `frontend` (Phase 7) | Dashboard | static/SSR |
+
+Redis holds nothing that cannot be rebuilt. If Redis is unavailable the cache
+degrades to a pass-through; locks fail closed (no job runs rather than two).
+
+## 3. Code layout
+
+```
+backend/
+  core/           config, enums, logging, clock, trading calendar, cache/locks,
+                  rate limiting, circuit breaker, security (hashing, JWT), errors
+  database/       SQLAlchemy models, session management, repositories, Alembic migrations
+  data/           domain models, provider abstraction + providers, validation,
+                  data quality (gaps, staleness), ingestion and read services
+  strategies/     (Phase 2) indicators, strategy interface, initial strategies
+  backtesting/    (Phase 3) event-driven backtester, cost models, metrics, walk-forward
+  risk/           (Phase 4) risk engine, position sizing, kill switch
+  ai/             (Phase 5) features, ML models, calibration, sentiment, model registry
+  brokerages/     (Phase 6) broker abstraction, Alpaca adapter, simulated broker
+  execution/      (Phase 6) order manager, idempotency, reconciliation, paper trading loop
+  notifications/  (Phase 7) notifier interface, email
+  api/            FastAPI app, routers, dependencies, schemas
+  cli.py          operator CLI (`trading ...`)
+config/           trading.yaml: universe, providers, risk limits, schedule (no secrets)
+docker/           Dockerfile, docker-compose.yml, entrypoint
+docs/             this document, roadmap, risks, setup, data providers
+frontend/         (Phase 7) Next.js + TypeScript dashboard
+models/           (Phase 5) serialized model artifacts (registry metadata lives in Postgres)
+tests/            unit/, integration/, api/ ... ; fixtures are synthetic and labelled as such
+```
+
+## 4. Component design
+
+### 4.1 Configuration (`backend/core/config.py`)
+
+Two layers, both validated at startup by Pydantic; invalid config stops the
+process.
+
+* **Environment settings** (`Settings`): deployment and secrets — database
+  URL, Redis URL, JWT secret, provider API keys, SMTP, `TRADING_MODE`, the live
+  trading flags. Secrets are `SecretStr`, never logged, never returned by the
+  API, never committed (`.env` is git-ignored; `.env.example` documents them).
+* **Trading configuration** (`config/trading.yaml` → `TradingConfig`):
+  universe, benchmark, provider routing, data-quality thresholds, risk limits,
+  schedule, paper-trading graduation criteria. Unknown keys are rejected
+  (`extra="forbid"`) so a typo cannot silently fall back to a default. Limits
+  have hard bounds (e.g. risk per trade ≤ 2%). The file's SHA-256 is recorded
+  in the audit log at startup so any change to the rules is traceable.
+
+**Live-trading gate (enforced at config load):** `TRADING_MODE=live` is
+rejected unless `LIVE_TRADING_ENABLED=true` *and*
+`LIVE_TRADING_CONFIRMATION` equals the exact phrase
+`I UNDERSTAND LIVE TRADING USES REAL MONEY`. Phase 6 adds the remaining gates
+(admin authorization in the audit log, paper track-record check, live broker
+credentials distinct from paper ones).
+
+### 4.2 Time and trading calendar (`backend/core/calendar.py`, `clock.py`)
+
+* All timestamps are timezone-aware UTC in code and in the database
+  (`UTCDateTime` column type enforces this even on SQLite).
+* An injectable `Clock` (system clock in production, fixed/simulated clock in
+  tests and backtests) is the only source of "now". No module calls
+  `datetime.now()` directly; this is what lets backtests replay time without
+  leaking the future.
+* NYSE calendar implemented in-house (rule-based holidays, observed-date
+  rules, early closes, documented special closures) with tests against
+  published schedules. It answers: is this a session? open/close times (UTC)?
+  next/previous session? expected bar timestamps for gap detection? It was
+  built in-house to avoid a dependency that lags new pandas releases; the
+  special-closure list must be maintained (documented in `RISKS.md`).
+
+### 4.3 Market data layer (`backend/data/`)
+
+```
+ Provider (Alpaca/Polygon/Finnhub/AV/CSV)
+     │  normalized domain objects (Bar, Quote, NewsItem, EarningsEvent,
+     │  FinancialStatement, EconomicObservation, InstrumentInfo)
+     ▼
+ Validation  ──rejects──▶ data-quality issues (stored on the ingestion run)
+     │ valid rows (+ warnings)
+     ▼
+ Repository upsert (idempotent, deduplicated on natural keys)
+     ▼
+ PostgreSQL ──▶ MarketDataService (point-in-time reads, as_of filters) ──▶ strategies/backtests/API
+```
+
+**Provider abstraction.** `MarketDataProvider` declares a set of
+`Capability` values (`BARS`, `QUOTES`, `NEWS`, `EARNINGS`, `FINANCIALS`,
+`ECONOMIC`, `INSTRUMENTS`). The `ProviderRegistry` builds only providers whose
+credentials are configured and routes each capability to the provider named
+in `trading.yaml` (e.g. bars from Alpaca, earnings from Finnhub, economic
+series from Alpha Vantage). Switching provider is a config change; the
+trading engine depends only on the domain objects.
+
+**HTTP behaviour (shared `ProviderHTTPClient`).** Timeouts; token-bucket rate
+limiting per provider; retries with exponential backoff and jitter on network
+errors, 429 (honouring `Retry-After`) and 5xx; no retry on 4xx auth/request
+errors; a circuit breaker that stops calling a provider after repeated
+failures and reports it as unhealthy; API keys sent in headers where the
+provider allows it and redacted from every log line and exception message
+where it must go in the query string (Alpha Vantage).
+
+**Latency classification.** Every bar and quote carries `feed_type`:
+`historical` (a completed bar fetched after the fact), `delayed` (current-
+session data with a known delay, e.g. Polygon status `DELAYED`, Alpaca SIP on
+the free plan), or `realtime`. Each provider has a configured latency class;
+the trading loop (Phase 6) refuses to act on `delayed` data unless explicitly
+configured, and on anything older than `max_quote_age_seconds`.
+
+**Validation (`validation.py`).** Rejects: non-finite or non-positive prices,
+`high < max(open, close)`, `low > min(open, close)`, `high < low`, negative
+volume, timestamps in the future, daily bars on non-sessions, intraday bars
+outside the session (extended hours only if enabled), duplicates within a
+batch, quotes with `bid > ask`. Warns (keeps the row, records the issue):
+large single-bar moves (could be real), zero volume, wide spreads.
+
+**Data quality (`quality.py`).** Gap detection against the trading calendar
+(missing sessions for daily data; missing minutes for intraday, reported as
+informational because thinly-traded minutes legitimately have no bar),
+staleness checks for quotes and latest bars, and freshness reporting per
+symbol.
+
+**Point-in-time storage.** Bars become available at bar *end* (daily: session
+close). News at `published_at`. Financial statements at the filing date when
+the provider supplies it (Polygon), otherwise at `period_end + conservative
+lag` with `available_at_estimated = true` (Alpha Vantage). Economic series
+likewise. Every read API used by strategies takes `as_of` and filters on
+`available_at`.
+
+**Survivorship bias.** `instruments` keeps delisted securities
+(`delisted_date`) and `universe_memberships` stores dated membership, so a
+backtest universe is "what was in the universe on that date", not "what is in
+it today". Populating historical membership requires a data source that
+provides it (see `DATA_PROVIDERS.md`); until then backtests over a static
+list carry an explicit survivorship-bias warning.
+
+**Adjustments.** Bars are stored with an `adjustment` key (`raw`, `split`,
+`all`). Signals and returns use `all` (split + dividend adjusted); order
+prices for execution are always taken from live quotes, never from adjusted
+history.
+
+**Indexes and sectors.** Market indexes are tracked through liquid ETF proxies
+(SPY, QQQ, IWM, DIA) because true index feeds need separate entitlements;
+sector performance is computed from the SPDR sector ETFs. Both are ordinary
+bars in the same pipeline, so they get the same validation.
+
+### 4.4 Persistence (`backend/database/`)
+
+PostgreSQL via SQLAlchemy 2 (synchronous ORM on psycopg 3) with Alembic
+migrations. Synchronous access is deliberate: the workload is batch-oriented
+and correctness of transactions matters more than concurrency; FastAPI runs
+sync endpoints in its thread pool. Upserts use `INSERT … ON CONFLICT` on
+natural keys, so re-running an ingestion is always safe.
+
+Phase 1 tables:
+
+| Table | Key / purpose |
+|---|---|
+| `instruments` | one row per security; `symbol` unique; listing/delisting dates; sector/industry |
+| `universe_memberships` | (universe, instrument, start_date, end_date) — point-in-time universe |
+| `price_bars` | PK (instrument, timeframe, adjustment, ts); OHLCV, vwap, trade count, provider, feed_type |
+| `news_articles` | unique (provider, provider_id); headline, summary, url, symbols, published_at, provider sentiment |
+| `earnings_events` | unique (instrument, fiscal period, provider); report date, time of day, estimates vs actuals |
+| `financial_statements` | unique (instrument, period_end, fiscal_period, statement_type, provider); line items JSON; filed_at, available_at(+estimated) |
+| `economic_observations` | unique (series_id, observation_date, provider); value, available_at(+estimated) |
+| `ingestion_runs` | every ingestion: provider, dataset, parameters, counts (received/inserted/rejected), issues, status, duration |
+| `users` | username, Argon2 password hash, role (`viewer` < `trader` < `admin`), active flag |
+| `audit_events` | append-only: ts, actor, action, entity, details JSON |
+
+Later phases add `signals`, `strategy_runs`, `backtests`, `backtest_trades`,
+`risk_decisions`, `orders`, `fills`, `positions`, `account_snapshots`,
+`model_versions`, `predictions`, `notifications`, each via its own migration.
+
+### 4.5 Strategy engine (Phase 2)
+
+* Indicators are pure, vectorized functions over a bar DataFrame (RSI, MACD,
+  SMA/EMA, Bollinger, VWAP, ATR, ADX, relative strength, volume measures,
+  support/resistance, trend, breakout). Each is tested against hand-computed
+  values and for causality (value at *t* unchanged when future rows are
+  appended).
+* `Strategy` interface: `generate(context) -> list[Signal]` where `context`
+  only exposes data available as of the decision time. A `Signal` contains
+  ticker, action (buy/sell/hold), confidence score (explicitly labelled
+  *uncalibrated* unless a calibration model is attached), entry, stop,
+  target, suggested size, risk/reward, supporting indicator values and a
+  human-readable reason.
+* Strategies: momentum, trend following, MA crossover, breakout, mean
+  reversion, relative strength, volume. Each is parameterized in config and
+  versioned (parameters hashed into the signal record).
+
+### 4.6 Backtesting (Phase 3)
+
+Event-driven, bar-by-bar simulation using the same `Strategy` and (from
+Phase 4) the same `RiskEngine` classes as live trading, so the backtest tests
+the code that will trade. Decisions at bar *t* fill at bar *t+1* open (never
+at the close that generated the signal). Costs: commission model, half-spread,
+volume-scaled slippage, stop orders filled at the worse of stop price and
+open on gaps. Metrics: total and annualized return, volatility, Sharpe,
+Sortino, max drawdown, win rate, profit factor, average win/loss, exposure,
+trade count; versus buy-and-hold and SPY. Walk-forward: rolling
+train/validate/test windows; a strategy is **rejected** when out-of-sample
+performance degrades beyond a configured threshold relative to in-sample, or
+fails minimum trade-count requirements.
+
+### 4.7 Risk engine (Phase 4)
+
+A pure function of (proposed order, portfolio state, market state, risk
+config) → `RiskDecision(approved, adjusted_qty, checks[])`. Each check
+returns pass/fail with the values it compared, and all of them are persisted
+with the order. Checks: risk per trade (≤ 0.5% equity by default), stop-loss
+present and on the correct side, max position size, max gross exposure, max
+open positions, max correlated exposure (rolling return correlation
+clusters), max daily loss and max drawdown (breach → trading halted until an
+admin resets), buying power, market hours, data freshness/validity,
+duplicate-order detection, kill switch. Volatility-adjusted sizing:
+`qty = floor(equity × risk_pct / |entry − stop|)` then capped by every
+other limit. The risk engine imports nothing from `strategies/` or `ai/`.
+
+### 4.8 AI layer (Phase 5)
+
+* Features built from point-in-time data only; labels are forward returns
+  computed strictly after the feature timestamp, with a purge/embargo gap in
+  cross-validation.
+* Models: gradient boosting (XGBoost) and logistic baselines for direction
+  probability; volatility regression; optional PyTorch sequence model only if
+  it beats the baselines out of sample. Probabilities are calibrated
+  (isotonic / Platt) on held-out data and reported with Brier score and
+  reliability curves; uncalibrated scores are never presented as
+  probabilities.
+* Sentiment: provider sentiment where available plus a local NLP classifier
+  (finance-tuned transformer or lexicon fallback) over news, earnings and
+  filings; event detection for earnings, guidance changes, M&A, analyst
+  revisions.
+* Model registry: versioned artifacts with training data range, features,
+  metrics and status (`candidate` → `approved` → `production` → `retired`);
+  promotion requires a champion/challenger comparison and an admin approval;
+  rollback is a status change.
+* AI output enters strategies as features or as a filter; it never reaches
+  the broker without passing the risk engine.
+
+### 4.9 Brokerage and execution (Phase 6)
+
+* `Broker` interface: account, positions, orders, submit (with
+  `client_order_id`), cancel, replace, clock. Implementations: `SimulatedBroker`
+  (backtests), `AlpacaBroker` (paper or live base URL), IBKR later.
+* Orders are bracket orders (entry + stop + target) where the broker supports
+  them so protective stops live at the broker even if this system is down.
+* Idempotency: deterministic `client_order_id` derived from signal id; a
+  pending/open order for the same symbol and side blocks resubmission.
+* Reconciliation loop compares broker positions/orders with the local
+  ledger; any mismatch halts new entries and raises an alert.
+* Environments are separated by configuration *and* by credentials: paper
+  and live keys are different settings, and the live base URL can only be
+  selected through the live gate.
+
+### 4.10 Dashboard, notifications, security (Phases 7–8)
+
+Next.js + TypeScript dashboard (main, AI analysis, activity, strategy
+performance, risk, configuration). Email notifications through a `Notifier`
+interface with severity routing and de-duplication. JWT auth with
+role-based access (viewer/trader/admin), Argon2 password hashing, login
+rate limiting, encryption of any secret stored in the database (Fernet with a
+key from the environment), structured JSON logs with secret redaction,
+database backups, health/readiness endpoints, error monitoring hook.
+
+## 5. Key data flows
+
+**Daily ingestion (Phase 1, scheduled in Phase 6):**
+calendar check → for each symbol: last stored bar → fetch increment →
+validate → upsert → gap report → ingestion run + audit event.
+
+**Trading cycle (Phase 6):**
+clock tick within trading window → freshness gate (quotes/bars not stale,
+providers healthy) → build point-in-time context → strategies (+ AI features)
+produce signals → signals stored → risk engine evaluates each → approved
+orders submitted with idempotency keys → fills/positions reconciled →
+notifications → audit trail linking signal → risk decision → order → fills.
+
+**Model lifecycle (Phase 5):**
+training job on approved dataset → walk-forward evaluation → candidate stored
+→ comparison report vs production → admin approves → promoted; rollback by
+re-promoting the previous version.
+
+## 6. Environments and modes
+
+| Mode | Broker | Data | How enabled |
+|---|---|---|---|
+| `backtest` | `SimulatedBroker` | stored history only, replayed by simulated clock | CLI / API job |
+| `paper` (default) | Alpaca paper API | live/delayed provider data | default `TRADING_MODE` |
+| `live` | Alpaca live API | live provider data | env flag + confirmation phrase + admin authorization + paper record (never automatic) |
+
+## 7. Security model
+
+* Secrets only in environment variables or a secrets manager; `SecretStr`
+  everywhere; redaction filter on all logs; `.env` git-ignored.
+* Authentication: OAuth2 password flow issuing short-lived JWTs (HS256,
+  secret from env; startup fails in production without one).
+* Authorization: `viewer` (read), `trader` (run ingestion/backtests, manage
+  paper trading), `admin` (users, config, kill switch reset, live
+  authorization, model promotion).
+* Audit: logins, user changes, config loads (with hash), ingestion runs,
+  and from later phases every signal, risk decision, order, mode change and
+  model promotion.
+
+## 8. Independently developable and testable components
+
+| Component | Depends on | Testable in isolation with |
+|---|---|---|
+| Trading calendar | — | published exchange schedules |
+| Config / live gate | — | env fixtures |
+| Each data provider | HTTP client | mocked HTTP responses (respx) |
+| Validation & data quality | calendar | synthetic bars |
+| Repositories / migrations | database | PostgreSQL or SQLite |
+| Indicators | — | hand-computed values, causality tests |
+| Each strategy | indicators | synthetic price paths |
+| Backtester | strategies, cost model | deterministic synthetic series with known outcomes |
+| Risk engine | config only | portfolio/order fixtures (property-style tests) |
+| ML pipeline | features, data access | leakage tests, synthetic labelled data |
+| Brokers | HTTP client | mocked broker API; Alpaca paper account for integration |
+| Notifications | — | fake SMTP |
+| Dashboard | API contract | mocked API |
+
+## 9. Architecture decisions
+
+| Decision | Choice | Reason |
+|---|---|---|
+| ORM mode | Sync SQLAlchemy 2 + psycopg 3 | simpler transactional correctness; workload is batch |
+| Calendar | in-house NYSE rules | avoid dependency lag behind pandas releases; fully tested |
+| Domain objects | frozen dataclasses | fast, immutable, no hidden coercion of market data |
+| API schemas | Pydantic v2 | validation at the boundary |
+| Prices in DB | `NUMERIC` (returned as float for analytics) | exact storage; money accounting (Phase 6) uses `Decimal` end to end |
+| Job coordination | Redis locks + single active worker | prevents double ingestion and double order submission |
+| Index data | ETF proxies | universally available, tradable, same pipeline |

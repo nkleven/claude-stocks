@@ -1,0 +1,92 @@
+# Trading configuration. Version-controlled; contains NO secrets.
+# Validated at startup (unknown keys are rejected). Its SHA-256 is written to the
+# audit log on every load so any change to these rules is traceable.
+# Risk limits can be tightened freely; ceilings are enforced in backend/core/config.py.
+
+universe:
+  name: us_large_cap_core
+  # Static list => backtests over it carry survivorship bias. See docs/DATA_PROVIDERS.md.
+  symbols: [AAPL, MSFT, AMZN, GOOGL, META, NVDA, JPM, V, JNJ, UNH,
+            XOM, CVX, PG, KO, PEP, COST, WMT, HD, MRK, ABBV]
+  benchmark: SPY
+  # Index exposure is tracked through liquid ETF proxies.
+  market_indexes: [SPY, QQQ, IWM, DIA]
+  # Sector performance is computed from the SPDR sector ETFs.
+  sector_etfs:
+    XLK: Technology
+    XLF: Financials
+    XLE: Energy
+    XLV: Health Care
+    XLY: Consumer Discretionary
+    XLP: Consumer Staples
+    XLI: Industrials
+    XLB: Materials
+    XLU: Utilities
+    XLRE: Real Estate
+    XLC: Communication Services
+
+data:
+  default_timeframe: 1Day
+  bar_adjustment: all          # raw | split | all (split + dividend)
+  history_start: "2015-01-01"
+  # Which provider serves each capability. A provider is only used if its API key is set.
+  routing:
+    bars: alpaca
+    quotes: alpaca
+    news: alpaca
+    earnings: finnhub
+    financials: polygon
+    economic: alpha_vantage
+    instruments: polygon
+  # Latency class of *current-session* data under YOUR subscription plan.
+  # Conservative defaults: anything not known to be real-time is treated as delayed,
+  # and the trading loop will not act on delayed data.
+  provider_latency:
+    alpaca: realtime           # IEX feed is real-time (IEX volume only); delayed_sip is delayed
+    polygon: delayed           # free/starter plans are 15-minute delayed
+    finnhub: delayed
+    alpha_vantage: delayed
+    csv: delayed
+  # Requests per minute. Set to your plan's limits.
+  rate_limits_per_minute:
+    alpaca: 180                # free plan: 200/min
+    polygon: 5                 # free plan: 5/min
+    finnhub: 55                # free plan: 60/min
+    alpha_vantage: 5           # free plan: 25/day as well — keep usage low
+  economic_series: [CPI, FEDERAL_FUNDS_RATE, UNEMPLOYMENT, TREASURY_YIELD_10Y,
+                    REAL_GDP, NONFARM_PAYROLL]
+  quality:
+    max_quote_age_seconds: 60
+    max_intraday_bar_age_minutes: 15
+    max_daily_bar_age_sessions: 0      # 0 = the latest completed session must be stored
+    large_move_warning_pct: 0.25
+    wide_spread_warning_pct: 0.02
+    allow_extended_hours: false
+
+risk:
+  max_risk_per_trade_pct: 0.005      # 0.5% of equity at risk (entry-to-stop) per trade
+  max_position_pct: 0.10             # no single position above 10% of equity
+  max_gross_exposure_pct: 0.80       # at most 80% of equity invested; no leverage
+  max_daily_loss_pct: 0.02           # halt new trading after a 2% daily loss
+  max_drawdown_pct: 0.10             # halt trading after a 10% peak-to-trough drawdown
+  max_correlated_exposure_pct: 0.25  # combined exposure of highly correlated positions
+  correlation_threshold: 0.70
+  correlation_lookback_days: 60
+  max_open_positions: 10
+  max_orders_per_day: 20
+  min_avg_dollar_volume: 20000000
+  require_stop_loss: true
+  allow_short: false
+
+schedule:
+  timezone: America/New_York
+  trading_window_start: "09:45"      # skip the opening auction volatility
+  trading_window_end: "15:45"
+  signal_interval_minutes: 15
+  daily_ingestion_time: "17:00"
+  daily_report_time: "17:30"
+
+paper_trading:
+  # Minimum paper track record before live trading can even be requested.
+  min_trading_days: 60
+  min_closed_trades: 50
