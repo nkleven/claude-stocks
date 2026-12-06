@@ -2,6 +2,7 @@
 #   cp .env.example .env   # then set POSTGRES_PASSWORD, JWT_SECRET, MODEL_SIGNING_KEY and provider keys
 #   docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 #   docker compose --env-file .env -f docker/docker-compose.yml run --rm api create-user admin --role admin
+# Dashboard: http://127.0.0.1:3000 (sign in with that user).
 # The trading worker (paper trading; needs BROKER set in .env) is opt-in:
 #   docker compose --env-file .env -f docker/docker-compose.yml --profile trading up -d
 # (--env-file is needed because Compose otherwise looks for .env next to this file.)
@@ -87,6 +88,19 @@ services:
       disable: true
     # SIGTERM stops it between passes; give an in-flight cycle time to finish.
     stop_grace_period: 2m
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: docker/frontend.Dockerfile
+      args:
+        BACKEND_URL: http://api:8000
+    image: ai-trading-system-frontend:latest
+    ports:
+      - "127.0.0.1:3000:3000"   # the dashboard; localhost only, like the API
+    depends_on:
+      - api
     restart: unless-stopped
 
 volumes:
