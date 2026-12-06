@@ -1,0 +1,327 @@
+"""The scheduled worker, the leader lock, the live gate and the daily report
+(simulated broker, SYNTHETIC bars)."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from backend.core.cache import MemoryCache
+from backend.core.config import load_trading_config
+from backend.core.enums import IngestionStatus, SignalAction
+from backend.core.errors import LiveTradingGateError, LiveTradingNotAuthorizedError
+from backend.core.leader import LeaderLock
+from backend.database.models import AccountSnapshot, Order, Trade, WorkerRun
+from backend.database.repositories.system import AuditRepository
+from backend.execution.reports import DailyReporter
+from backend.execution.worker import TradingWorker
+from tests.fixtures.trading import NOW, rows, sig
+
+
+class FakeIngestion:
+    def __init__(self, status=IngestionStatus.SUCCEEDED):
+        self.calls = []
+        self.status = status
+
+    def ingest_bars(self, symbols, **kw):
+        self.calls.append((list(symbols), kw))
+        return SimpleNamespace(status=self.status, summary=lambda: {"symbols": len(symbols)})
+
+
+@pytest.fixture
+def setup(world, db, calendar, loaded):
+    env = world.make()
+    cache = MemoryCache(monotonic=lambda: world.clock.now().timestamp())
+    ingestion = FakeIngestion()
+    reporter = DailyReporter(db, loaded, world.clock, calendar, "paper")
+
+    def worker(lock_cache=cache, **kw):
+        return TradingWorker(
+            db=db,
+            trading_config=loaded,
+            clock=world.clock,
+            calendar=calendar,
+            trading=env.svc,
+            ingestion=ingestion,
+            reporter=reporter,
+            leader=LeaderLock(lock_cache, ttl_seconds=60),
+            **kw,
+        )
+
+    return SimpleNamespace(env=env, cache=cache, ingestion=ingestion, worker=worker, **vars(world))
+
+
+# -- leader lock -------------------------------------------------------------------------
+
+
+def test_leader_lock_on_the_memory_cache():
+    t = [0.0]
+    cache = MemoryCache(monotonic=lambda: t[0])
+    a, b = LeaderLock(cache, ttl_seconds=10), LeaderLock(cache, ttl_seconds=10)
+    assert a.acquire() and not b.acquire()
+    t[0] = 8
+    assert a.acquire()  # renews
+    t[0] = 15
+    assert not b.acquire()  # renewed at 8: valid until 18
+    t[0] = 30  # expired
+    assert b.acquire() and not a.renew() and not a.held
+    b.release()
+    with pytest.raises(ValueError):
+        LeaderLock(cache, ttl_seconds=1)
+
+
+def test_heartbeat_renews_until_stopped():
+    cache = MemoryCache()
+    lock = LeaderLock(cache, ttl_seconds=3)
+    assert lock.acquire()
+    lock.start_heartbeat()
+    lock.start_heartbeat()  # idempotent
+    lock.release()
+    assert not lock.held and cache.get(lock.key) is None
+
+
+# -- the schedule ------------------------------------------------------------------------
+
+
+def test_the_worker_runs_each_job_once_per_slot(setup, db, calendar, market, loaded):
+    setup.signals.signals = [sig(calendar, market, "AAA")]
+    w = setup.worker()
+    first = w.tick()
+    assert [j["job"] for j in first] == ["trading_cycle"]
+    assert first[0]["status"] == "succeeded" and first[0]["submitted"] == 1
+    assert w.tick() == []  # same slot: nothing due
+    setup.clock.advance(timedelta(minutes=5))
+    assert [j["job"] for j in w.tick()] == ["reconciliation"]
+    setup.clock.advance(timedelta(minutes=10))  # 11:15: the next slot
+    assert [j["job"] for j in w.tick()] == ["trading_cycle"]
+    assert setup.broker.submissions == 1  # the signal was acted on once
+
+    # After the close: ingestion at 17:00 and the report at 17:30, once each.
+    setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))  # 17:05 ET
+    jobs = w.tick()
+    assert [j["job"] for j in jobs] == ["reconciliation", "ingestion"]
+    symbols, kw = setup.ingestion.calls[0]
+    universe = loaded.config.universe
+    assert set(universe.symbols) | {universe.benchmark} <= set(symbols)
+    assert kw["mode"] == "incremental" and len(setup.ingestion.calls) == 1
+    setup.clock.set(datetime(2024, 7, 10, 21, 35, tzinfo=UTC))  # 17:35 ET
+    jobs = w.tick()  # past close + 90 min: no more reconciliations today
+    assert [j["job"] for j in jobs] == ["daily_report"]
+    assert w.tick() == []
+    kinds = [(r.kind, r.status) for r in rows(db, WorkerRun)]
+    assert ("ingestion", "succeeded") in kinds and ("daily_report", "succeeded") in kinds
+    assert DailyReporter(db, loaded, setup.clock, calendar, "paper").get(date(2024, 7, 10))
+
+
+def test_the_first_pass_reconciles_even_outside_the_session(setup, db):
+    setup.clock.set(datetime(2024, 7, 13, 15, tzinfo=UTC))  # Saturday
+    w = setup.worker()
+    assert [j["job"] for j in w.tick()] == ["reconciliation"]
+    assert w.tick() == []
+
+
+def test_only_the_leader_works(setup, calendar, market):
+    setup.signals.signals = [sig(calendar, market, "AAA")]
+    leader, follower = setup.worker(), setup.worker()
+    assert leader.tick()[0]["job"] == "trading_cycle"
+    assert follower.tick() == [{"job": "none", "reason": "another worker holds the leader lock"}]
+    assert setup.broker.submissions == 1
+
+
+def test_failed_jobs_are_retried_after_a_pause(setup, db):
+    setup.ingestion.status = IngestionStatus.FAILED
+    w = setup.worker()
+    setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))
+    assert [j["job"] for j in w.tick()] == ["reconciliation", "ingestion"]
+    assert w.tick() == []  # failed a moment ago: not yet
+    setup.ingestion.status = IngestionStatus.SUCCEEDED
+    setup.clock.advance(timedelta(minutes=6))
+    jobs = [j["job"] for j in w.tick()]
+    assert "ingestion" in jobs and len(setup.ingestion.calls) == 2
+
+
+def test_the_run_loop_stops_and_releases_the_lock(setup):
+    import threading
+
+    stop = threading.Event()
+    w = setup.worker(poll_seconds=0.01)
+    stop.set()
+    w.run(stop)
+    assert not w.leader.held
+
+
+# -- daily report --------------------------------------------------------------------------
+
+
+def test_daily_report_from_stored_records(setup, db, calendar, market, loaded):
+    setup.signals.signals = [sig(calendar, market, "AAA")]
+    setup.env.svc.run_cycle()
+    setup.prices["AAA"] = market["AAA"] * 0.95
+    setup.clock.advance(timedelta(minutes=5))
+    setup.env.svc.reconcile("test")
+    reporter = DailyReporter(db, loaded, setup.clock, calendar, "paper")
+    report = reporter.generate(date(2024, 7, 10))
+    trade = rows(db, Trade)[0]
+    assert report["trades"]["realized_pnl"] == pytest.approx(trade.realized_pnl)
+    assert report["trades"]["losers"] == 1 and report["trades"]["exit_reasons"] == {"stop_loss": 1}
+    assert report["orders"]["by_leg"] == {"entry": 1}
+    assert report["risk_decisions"]["approved"] == 1
+    assert report["account"]["snapshots"] >= 2 and report["account"]["change"] < 0
+    assert report["reconciliations"]["failed"] == 0
+    assert "Nothing in this report is investment advice" in report["disclaimer"]
+    assert reporter.get(date(2024, 7, 10))["session_date"] == "2024-07-10"
+    assert reporter.list()[0]["session_date"] == "2024-07-10"
+    # An empty day reports nulls, not invented numbers.
+    empty = reporter.build(date(2024, 7, 11))
+    assert empty["account"] is None and empty["trades"]["realized_pnl"] == 0.0
+
+
+# -- live gate -----------------------------------------------------------------------------
+
+
+def seed_track_record(db, calendar, days: int, trades: int):
+    """SYNTHETIC paper history: one broker snapshot per session, closed trades."""
+    d = date(2024, 1, 2)
+    with db.session() as s:
+        for i in range(days):
+            ts = calendar.session(d).close
+            s.add(
+                AccountSnapshot(
+                    ts=ts,
+                    session_date=d,
+                    mode="paper",
+                    source="broker:simulated",
+                    equity=100_000 + i * 10,
+                    cash=100_000,
+                    buying_power=100_000,
+                    gross_exposure=0,
+                    positions=0,
+                    recorded_by="test",
+                    recorded_at=ts,
+                )
+            )
+            d = calendar.next_session(d)
+        for i in range(trades):
+            entry = Order(
+                mode="paper",
+                broker="simulated",
+                client_order_id=f"seed-{i}",
+                leg="entry",
+                symbol="AAA",
+                side="buy",
+                intent="open",
+                qty=10,
+                order_type="market",
+                order_class="bracket",
+                time_in_force="gtc",
+                status="filled",
+                filled_qty=10,
+                details={},
+                created_at=NOW,
+                updated_at=NOW,
+            )
+            s.add(entry)
+            s.flush()
+            s.add(
+                Trade(
+                    mode="paper",
+                    symbol="AAA",
+                    strategy="s1",
+                    direction="long",
+                    status="closed",
+                    entry_order_id=entry.id,
+                    qty=10,
+                    entry_price=100.0,
+                    entry_at=NOW,
+                    exit_qty=10,
+                    exit_price=101.0 if i % 2 else 99.0,
+                    exit_at=NOW,
+                    exit_reason="take_profit" if i % 2 else "stop_loss",
+                    realized_pnl=10.0 if i % 2 else -10.0,
+                    closed_at=NOW,
+                    updated_at=NOW,
+                )
+            )
+
+
+def test_live_authorization_needs_the_paper_track_record(setup, db, calendar):
+    gate = setup.env.gate
+    record = gate.track_record()
+    assert record["trading_days"] >= 0 and not record["meets_minimums"]
+    with pytest.raises(LiveTradingGateError, match="does not meet the minimums"):
+        gate.authorize("admin", "ready")
+    seed_track_record(db, calendar, days=60, trades=50)
+    record = gate.track_record()
+    assert (record["trading_days"], record["closed_trades"]) == (60, 50)
+    assert record["meets_minimums"] and record["realized_pnl"] == 0.0
+    assert "not evidence of profitability" in record["note"]
+    with pytest.raises(ValueError, match="reason"):
+        gate.authorize("admin", " ")
+    auth = gate.authorize("admin", "60 sessions reviewed")
+    assert auth["config_sha256"] == setup.env.svc.trading.sha256
+    with pytest.raises(LiveTradingGateError, match="already authorized"):
+        gate.authorize("admin", "again")
+    status = gate.status()
+    # Authorized, but this process runs in paper mode: nothing switches by itself.
+    assert status["authorization"]["id"] == auth["id"]
+    assert not status["live_orders_allowed"]
+    assert "TRADING_MODE is not live" in status["blocking"]
+    with pytest.raises(LiveTradingNotAuthorizedError):
+        gate.require()
+    assert setup.env.risk.account_mode == "paper"
+    revoked = gate.revoke("admin", "pause")
+    assert revoked["revoked"][0]["revoked_by"] == "admin"
+    with pytest.raises(LiveTradingGateError, match="no active"):
+        gate.revoke("admin", "again")
+    with db.session() as s:
+        acts = {e.action for e in AuditRepository(s).list()}
+    assert {"live.authorized", "live.revoked"} <= acts
+
+
+def test_live_authorization_is_void_after_a_config_change(world, db, calendar, tmp_path):
+    from backend.core.config import (
+        DEFAULT_TRADING_CONFIG,
+        LIVE_TRADING_CONFIRMATION_PHRASE,
+        load_settings,
+    )
+    from backend.execution.live_gate import LiveGate
+
+    seed_track_record(db, calendar, days=60, trades=50)
+    live = load_settings(
+        _env_file=None,
+        trading_mode="live",
+        live_trading_enabled=True,
+        live_trading_confirmation=LIVE_TRADING_CONFIRMATION_PHRASE,
+        broker="alpaca",
+        alpaca_live_api_key_id="LIVEKEY",
+        alpaca_live_api_secret_key="LIVESECRET",
+    )
+    original = load_trading_config(DEFAULT_TRADING_CONFIG)
+    gate = LiveGate(db, live, original, world.clock)
+    gate.authorize("admin", "reviewed")
+    gate.require()  # every gate passes
+    assert gate.status()["live_orders_allowed"]
+
+    changed = tmp_path / "trading.yaml"
+    changed.write_text(
+        DEFAULT_TRADING_CONFIG.read_text().replace("min_closed_trades: 50", "min_closed_trades: 51")
+    )
+    other = LiveGate(db, live, load_trading_config(changed), world.clock)
+    with pytest.raises(LiveTradingNotAuthorizedError, match="no administrator authorization"):
+        other.require()
+    assert other.status()["void_authorizations"]
+
+
+def test_no_authorization_while_halted_or_killed(setup, db, calendar):
+    seed_track_record(db, calendar, days=60, trades=50)
+    setup.env.risk.activate_kill_switch("ops", "drill")
+    with pytest.raises(LiveTradingGateError, match="kill switch"):
+        setup.env.gate.authorize("admin", "reviewed")
+
+
+def test_orders_are_not_marked_with_signals_from_other_modes(setup, db, calendar, market):
+    setup.signals.signals = [sig(calendar, market, "AAA", action=SignalAction.BUY)]
+    setup.env.svc.run_cycle()
+    assert {o.mode for o in rows(db, Order)} == {"paper"}

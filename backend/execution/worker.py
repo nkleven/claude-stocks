@@ -1,0 +1,251 @@
+"""The scheduled worker. One process holds the leader lock and runs the day:
+
+* at start: a reconciliation (settles anything a crash left unsettled);
+* every ``schedule.signal_interval_minutes`` inside the trading window: a
+  trading cycle (reconcile -> signals -> risk -> orders -> reconcile) for that
+  slot, once;
+* every ``execution.reconcile_interval_minutes`` around the session: a
+  reconciliation (fills, trades, account snapshot and automatic halts);
+* after ``schedule.daily_ingestion_time``: daily bars for the universe, once per
+  session;
+* after ``schedule.daily_report_time``: the daily report, once per session.
+
+Every job is recorded (``worker_runs`` / ``reconciliations``) and a job that
+completed for its slot is not run again, so a restarted worker picks up where
+the last one stopped. A failed job is retried after ``RETRY_AFTER``. Orders are
+sent only while this process holds the leader lock; losing it stops submissions
+at once (the cycle's ``can_submit`` check).
+"""
+
+from __future__ import annotations
+
+import threading
+from datetime import date, datetime, timedelta
+from datetime import time as dtime
+from typing import Any
+
+from backend.core.calendar import NY, TradingCalendar
+from backend.core.clock import Clock, ensure_utc
+from backend.core.config import LoadedTradingConfig
+from backend.core.enums import IngestionStatus, Timeframe
+from backend.core.errors import LockNotAcquiredError
+from backend.core.leader import LeaderLock
+from backend.core.logging import get_logger, redact
+from backend.data.ingestion import IngestionService
+from backend.database.repositories.trading import ReconciliationRepository, WorkerRunRepository
+from backend.database.session import Database
+from backend.execution.reports import DailyReporter
+from backend.execution.service import TradingService
+
+log = get_logger(__name__)
+
+RETRY_AFTER = timedelta(minutes=5)
+RECONCILE_BEFORE_OPEN = timedelta(minutes=30)
+RECONCILE_AFTER_CLOSE = timedelta(minutes=90)
+
+
+class TradingWorker:
+    def __init__(
+        self,
+        *,
+        db: Database,
+        trading_config: LoadedTradingConfig,
+        clock: Clock,
+        calendar: TradingCalendar,
+        trading: TradingService,
+        ingestion: IngestionService,
+        reporter: DailyReporter,
+        leader: LeaderLock,
+        poll_seconds: float = 15.0,
+    ):
+        self.db = db
+        self.config = trading_config.config
+        self.clock = clock
+        self.calendar = calendar
+        self.trading = trading
+        self.ingestion = ingestion
+        self.reporter = reporter
+        self.leader = leader
+        self.mode = trading.mode
+        self.poll_seconds = poll_seconds
+        self._started = False
+
+    # -- schedule helpers ---------------------------------------------------------------
+
+    def _at(self, d: date, hhmm: str) -> datetime:
+        h, m = (int(x) for x in hhmm.split(":"))
+        return ensure_utc(datetime.combine(d, dtime(h, m), tzinfo=NY))
+
+    def _due(self, kind: str, slot: datetime, now: datetime) -> bool:
+        with self.db.session() as s:
+            repo = WorkerRunRepository(s)
+            if repo.done(self.mode, kind, slot) is not None:
+                return False
+            last = repo.latest(self.mode, kind)
+            return not (
+                last is not None and last.slot == slot and now - last.started_at < RETRY_AFTER
+            )
+
+    def _reconcile_due(self, now: datetime, d: date) -> bool:
+        if not self._started:
+            return True
+        if not self.calendar.is_session(d):
+            return False
+        session = self.calendar.session(d)
+        if not (
+            session.open - RECONCILE_BEFORE_OPEN <= now <= session.close + RECONCILE_AFTER_CLOSE
+        ):
+            return False
+        with self.db.session() as s:
+            last = ReconciliationRepository(s).latest(self.mode)
+            started = last.started_at if last is not None else None
+        interval = timedelta(minutes=self.config.execution.reconcile_interval_minutes)
+        return started is None or now - started >= interval
+
+    # -- one pass -----------------------------------------------------------------------
+
+    def tick(self) -> list[dict[str, Any]]:
+        """Run whatever is due now. Returns a summary of each job run."""
+        if not self.leader.acquire():
+            return [{"job": "none", "reason": "another worker holds the leader lock"}]
+        ran: list[dict[str, Any]] = []
+        now = self.clock.now()
+        d = self.calendar.local_date(now)
+        slot = self.trading.slot(now)
+        if slot is not None and self._due("trading_cycle", slot, now):
+            ran.append(self._job("trading_cycle", lambda: self._cycle(slot)))
+        elif self._reconcile_due(now, d):
+            ran.append(self._job("reconciliation", self._reconcile))
+        self._started = True
+        if self.calendar.is_session(d):
+            ingest_at = self._at(d, self.config.schedule.daily_ingestion_time)
+            if now >= ingest_at and self._due("ingestion", ingest_at, now):
+                ran.append(self._job("ingestion", lambda: self._ingest(d, ingest_at)))
+            report_at = self._at(d, self.config.schedule.daily_report_time)
+            if now >= report_at and self._due("daily_report", report_at, now):
+                ran.append(self._job("daily_report", lambda: self._report(d, report_at)))
+        return ran
+
+    def _job(self, name: str, fn) -> dict[str, Any]:
+        if not self.leader.held:
+            return {"job": name, "status": "skipped", "reason": "leader lock lost"}
+        try:
+            return {"job": name, **fn()}
+        except LockNotAcquiredError as exc:
+            return {"job": name, "status": "skipped", "reason": str(exc)}
+        except Exception as exc:
+            log.exception("worker job failed", extra={"job": name})
+            return {
+                "job": name,
+                "status": "failed",
+                "error": redact(f"{type(exc).__name__}: {exc}"),
+            }
+
+    def _cycle(self, slot: datetime) -> dict[str, Any]:
+        result = self.trading.run_cycle(
+            as_of=slot, triggered_by="worker", can_submit=lambda: self.leader.held
+        )
+        return {
+            "status": result.status.value,
+            "run_id": result.run_id,
+            **{
+                k: v
+                for k, v in result.summary().items()
+                if k in ("submitted", "rejected", "skipped")
+            },
+        }
+
+    def _reconcile(self) -> dict[str, Any]:
+        rec = self.trading.reconcile("worker")
+        return {"status": rec.status, "reconciliation_id": rec.id}
+
+    def _record(self, kind: str, slot: datetime, fn) -> dict[str, Any]:
+        with self.db.session() as s:
+            run_id = (
+                WorkerRunRepository(s)
+                .start(
+                    mode=self.mode,
+                    kind=kind,
+                    slot=slot,
+                    triggered_by="worker",
+                    started_at=self.clock.now(),
+                )
+                .id
+            )
+        status, summary, error = "failed", {}, None
+        try:
+            status, summary = fn()
+        except Exception as exc:
+            error = redact(f"{type(exc).__name__}: {exc}")[:2000]
+            log.exception("worker job failed", extra={"job": kind})
+        with self.db.session() as s:
+            row = WorkerRunRepository(s).get(run_id)
+            assert row is not None
+            row.status = status
+            row.summary = summary
+            row.error = error
+            row.finished_at = self.clock.now()
+        return {"status": status, "run_id": run_id, **({"error": error} if error else {})}
+
+    def _ingest(self, d: date, slot: datetime) -> dict[str, Any]:
+        universe = self.config.universe
+        symbols = list(
+            dict.fromkeys(
+                [
+                    *universe.symbols,
+                    universe.benchmark,
+                    *universe.market_indexes,
+                    *universe.sector_etfs.values(),
+                ]
+            )
+        )
+
+        def work() -> tuple[str, dict[str, Any]]:
+            result = self.ingestion.ingest_bars(
+                symbols, timeframe=Timeframe.DAY_1, mode="incremental", triggered_by="worker"
+            )
+            status = {
+                IngestionStatus.SUCCEEDED: "succeeded",
+                IngestionStatus.PARTIAL: "partial",
+            }.get(result.status, "failed")
+            return status, result.summary()
+
+        return self._record("ingestion", slot, work)
+
+    def _report(self, d: date, slot: datetime) -> dict[str, Any]:
+        def work() -> tuple[str, dict[str, Any]]:
+            report = self.reporter.generate(d, triggered_by="worker")
+            return "succeeded", {
+                "session_date": d.isoformat(),
+                "realized_pnl": report["trades"]["realized_pnl"],
+            }
+
+        return self._record("daily_report", slot, work)
+
+    # -- the loop -----------------------------------------------------------------------
+
+    def run(self, stop: threading.Event) -> None:
+        log.info("worker started", extra={"mode": self.mode, "poll_seconds": self.poll_seconds})
+        self.leader.start_heartbeat()
+        try:
+            while not stop.is_set():
+                try:
+                    for job in self.tick():
+                        if job.get("job") != "none":
+                            log.info(
+                                "worker job",
+                                extra={
+                                    "job_name": job.get("job"),
+                                    **{
+                                        k: v
+                                        for k, v in job.items()
+                                        if k in ("status", "run_id", "error")
+                                    },
+                                },
+                            )
+                except Exception:
+                    log.exception("worker pass failed")
+                stop.wait(self.poll_seconds)
+        finally:
+            self.leader.release()
+            log.info("worker stopped")

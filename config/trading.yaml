@@ -91,9 +91,27 @@ schedule:
   daily_report_time: "17:30"
 
 paper_trading:
-  # Minimum paper track record before live trading can even be requested.
+  # Minimum paper track record before an administrator may authorize live
+  # trading: sessions with a reconciled paper account snapshot, and paper round
+  # trips with a known exit price. Meeting them says nothing about profitability.
   min_trading_days: 60
   min_closed_trades: 50
+
+execution:
+  # Bracket orders (market entry + stop-loss + take-profit) are good-till-canceled
+  # so the protective stop outlives the session.
+  entry_time_in_force: gtc
+  # Price each risk decision from a live quote when a quote provider is set up;
+  # otherwise the latest stored daily close (recorded with the decision).
+  use_quotes: true
+  # A submission without a definite answer that the broker still does not know
+  # after this long is recorded as not submitted.
+  unknown_order_grace_seconds: 120
+  reconcile_interval_minutes: 5
+  # Exits cancel the position's protective legs and wait for confirmation first.
+  cancel_confirm_timeout_seconds: 10
+  # No new positions while a sub-$25k account has 3+ day trades in 5 sessions.
+  pdt_guard: true
 
 # Strategies propose signals only; every signal must pass the risk engine before
 # anything is traded. Parameters are validated against each strategy's schema at

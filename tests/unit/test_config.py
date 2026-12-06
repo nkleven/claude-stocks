@@ -40,11 +40,14 @@ def test_live_mode_refused_without_exact_phrase():
         )
 
 
-def test_live_mode_allowed_with_both_gates():
+def test_live_mode_allowed_with_every_settings_gate():
     s = settings(
         trading_mode="live",
         live_trading_enabled=True,
         live_trading_confirmation=LIVE_TRADING_CONFIRMATION_PHRASE,
+        broker="alpaca",
+        alpaca_live_api_key_id="LIVEKEY1",
+        alpaca_live_api_secret_key="LIVESECRET1",
     )
     assert s.trading_mode is TradingMode.LIVE
 

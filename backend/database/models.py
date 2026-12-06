@@ -3,6 +3,8 @@
 Phase 1: market data, ingestion audit, users, audit log. Phase 2: strategy runs, signals.
 Phase 3: backtests. Phase 4: risk controls, risk decisions, account snapshots.
 Phase 5: model registry, comparisons, article sentiment, SEC filings, detected events.
+Phase 6: orders (write-ahead journal), trades, reconciliations, worker runs, daily
+reports, live-trading authorizations.
 
 Every table that stores external information records *where* it came from
 (``provider``) and *when it became available* (``available_at``) so that historical
@@ -766,3 +768,224 @@ class DetectedEvent(Base):
     detector_version: Mapped[str] = mapped_column(String(16))
     details: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+# -- Phase 6: orders, trades, reconciliation, worker, live gate ----------------------------
+
+ORDER_STATUSES = (
+    "pending_submit",
+    "submitted",
+    "partially_filled",
+    "filled",
+    "canceled",
+    "expired",
+    "rejected",
+    "unknown",
+    "not_submitted",
+)
+
+
+def _in(column: str, values: tuple[str, ...]) -> str:
+    return f"{column} IN ({', '.join(repr(v) for v in values)})"
+
+
+class Order(Base):
+    """One order, written *before* the broker is called (``pending_submit``) so a
+    crash between the call and its acknowledgement leaves a record that
+    reconciliation can settle. ``client_order_id`` is unique: the same order can
+    never be journaled, and so never sent, twice. Bracket legs are rows with a
+    ``parent_id``; their ids come from the broker."""
+
+    __tablename__ = "orders"
+    __table_args__ = (
+        UniqueConstraint("client_order_id"),
+        UniqueConstraint("broker", "broker_order_id"),
+        CheckConstraint("mode IN ('paper', 'live')", name="valid_mode"),
+        CheckConstraint("side IN ('buy', 'sell')", name="valid_side"),
+        CheckConstraint("intent IN ('open', 'close')", name="valid_intent"),
+        CheckConstraint("leg IN ('entry', 'stop_loss', 'take_profit', 'exit')", name="valid_leg"),
+        CheckConstraint(_in("status", ORDER_STATUSES), name="valid_status"),
+        CheckConstraint("qty > 0", name="positive_qty"),
+        CheckConstraint("filled_qty >= 0 AND filled_qty <= qty", name="filled_within_qty"),
+        CheckConstraint(
+            "(parent_id IS NULL) = (leg IN ('entry', 'exit'))", name="legs_have_parents"
+        ),
+        Index("ix_orders_mode_status", "mode", "status"),
+        Index("ix_orders_symbol_created", "symbol", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    mode: Mapped[str] = mapped_column(String(8))
+    broker: Mapped[str] = mapped_column(String(16))
+    client_order_id: Mapped[str] = mapped_column(String(128))
+    broker_order_id: Mapped[str | None] = mapped_column(String(64))
+    parent_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), index=True)
+    leg: Mapped[str] = mapped_column(String(16))
+    decision_id: Mapped[int | None] = mapped_column(
+        ForeignKey("risk_decisions.id", ondelete="SET NULL"), index=True
+    )
+    signal_id: Mapped[int | None] = mapped_column(
+        ForeignKey("signals.id", ondelete="SET NULL"), index=True
+    )
+    signal_ref: Mapped[str | None] = mapped_column(String(200), index=True)
+    # The trade an exit or a leg belongs to (no foreign key: trades reference their
+    # entry order, and SQLite cannot add the second half of a cycle later).
+    trade_id: Mapped[int | None] = mapped_column(BigIntPK, index=True)
+    strategy: Mapped[str | None] = mapped_column(String(64))
+    symbol: Mapped[str] = mapped_column(String(16))
+    side: Mapped[str] = mapped_column(String(8))
+    intent: Mapped[str] = mapped_column(String(8))
+    qty: Mapped[int] = mapped_column(Integer)
+    order_type: Mapped[str] = mapped_column(String(16))
+    order_class: Mapped[str] = mapped_column(String(16))
+    time_in_force: Mapped[str] = mapped_column(String(8))
+    stop_price: Mapped[float | None] = mapped_column(Float)
+    limit_price: Mapped[float | None] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(String(16))
+    broker_status: Mapped[str | None] = mapped_column(String(32))
+    filled_qty: Mapped[int] = mapped_column(Integer, default=0)
+    filled_avg_price: Mapped[float | None] = mapped_column(Float)
+    error: Mapped[str | None] = mapped_column(Text)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    submitted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    filled_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    closed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class Trade(Base):
+    """A round trip: opened when an entry fills, closed when exits (a bracket leg
+    or a separate exit order) have filled its whole quantity. ``exit_price`` is the
+    average exit fill; it is NULL when the position was found closed without a
+    fill this system saw (``exit_reason = 'reconciled'``), and such trades carry
+    no P&L."""
+
+    __tablename__ = "trades"
+    __table_args__ = (
+        CheckConstraint("mode IN ('paper', 'live')", name="valid_mode"),
+        CheckConstraint("direction IN ('long', 'short')", name="valid_direction"),
+        CheckConstraint("status IN ('open', 'closed')", name="valid_status"),
+        CheckConstraint("qty > 0 AND exit_qty >= 0", name="valid_qty"),
+        CheckConstraint(
+            "status = 'open' OR (closed_at IS NOT NULL AND exit_reason IS NOT NULL)",
+            name="closed_has_reason",
+        ),
+        Index("ix_trades_mode_status", "mode", "status"),
+        Index("ix_trades_symbol_entry", "symbol", "entry_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    mode: Mapped[str] = mapped_column(String(8))
+    symbol: Mapped[str] = mapped_column(String(16))
+    strategy: Mapped[str | None] = mapped_column(String(64), index=True)
+    direction: Mapped[str] = mapped_column(String(8))
+    status: Mapped[str] = mapped_column(String(8))
+    entry_order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), unique=True)
+    qty: Mapped[int] = mapped_column(Integer)
+    entry_price: Mapped[float] = mapped_column(Float)
+    entry_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    stop_price: Mapped[float | None] = mapped_column(Float)
+    target_price: Mapped[float | None] = mapped_column(Float)
+    exit_qty: Mapped[int] = mapped_column(Integer, default=0)
+    exit_price: Mapped[float | None] = mapped_column(Float)
+    exit_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    exit_reason: Mapped[str | None] = mapped_column(String(16))
+    realized_pnl: Mapped[float | None] = mapped_column(Float)
+    closed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), index=True)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class Reconciliation(Base):
+    """One comparison of the broker's account, positions and orders with the
+    journal. Discrepancies are reported, never silently corrected."""
+
+    __tablename__ = "reconciliations"
+    __table_args__ = (
+        CheckConstraint("mode IN ('paper', 'live')", name="valid_mode"),
+        CheckConstraint("status IN ('ok', 'discrepancies', 'failed')", name="valid_status"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    mode: Mapped[str] = mapped_column(String(8))
+    broker: Mapped[str] = mapped_column(String(16))
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    account: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    positions: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list)
+    orders_checked: Mapped[int] = mapped_column(Integer, default=0)
+    orders_updated: Mapped[int] = mapped_column(Integer, default=0)
+    discrepancies: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list)
+    snapshot_id: Mapped[int | None] = mapped_column(ForeignKey("account_snapshots.id"))
+    halt_triggered: Mapped[str | None] = mapped_column(String(16))
+    error: Mapped[str | None] = mapped_column(Text)
+    triggered_by: Mapped[str] = mapped_column(String(64))
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class WorkerRun(Base):
+    """One scheduled (or manually started) job: a trading cycle, daily ingestion
+    or a daily report. ``slot`` is the decision time or session the job is for."""
+
+    __tablename__ = "worker_runs"
+    __table_args__ = (
+        CheckConstraint("mode IN ('paper', 'live')", name="valid_mode"),
+        CheckConstraint(
+            "kind IN ('trading_cycle', 'ingestion', 'daily_report')", name="valid_kind"
+        ),
+        CheckConstraint(
+            "status IN ('running', 'succeeded', 'partial', 'failed', 'skipped')",
+            name="valid_status",
+        ),
+        Index("ix_worker_runs_kind_slot", "mode", "kind", "slot"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    mode: Mapped[str] = mapped_column(String(8))
+    kind: Mapped[str] = mapped_column(String(16))
+    slot: Mapped[datetime] = mapped_column(UTCDateTime())
+    status: Mapped[str] = mapped_column(String(16))
+    summary: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    error: Mapped[str | None] = mapped_column(Text)
+    triggered_by: Mapped[str] = mapped_column(String(64))
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class DailyReport(Base):
+    __tablename__ = "daily_reports"
+    __table_args__ = (
+        UniqueConstraint("mode", "session_date"),
+        CheckConstraint("mode IN ('paper', 'live')", name="valid_mode"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    mode: Mapped[str] = mapped_column(String(8))
+    session_date: Mapped[date] = mapped_column(Date)
+    report: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class LiveAuthorization(Base):
+    """An administrator's authorization of live trading under one exact trading
+    config (by hash), granted only after the paper track-record minimums were met.
+    It does not switch anything on: the operator must still start the system with
+    ``TRADING_MODE=live`` and the live settings gate. A config change voids it."""
+
+    __tablename__ = "live_authorizations"
+    __table_args__ = (
+        CheckConstraint(
+            "(revoked_at IS NULL) = (revoked_by IS NULL)", name="revocation_is_complete"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    config_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    authorized_by: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(Text)
+    track_record: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    revoked_by: Mapped[str | None] = mapped_column(String(64))
+    revoke_reason: Mapped[str | None] = mapped_column(Text)

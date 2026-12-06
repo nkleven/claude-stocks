@@ -156,3 +156,52 @@ class OrderSide(StrEnum):
 class OrderIntent(StrEnum):
     OPEN = "open"  # opens a new position: adds risk
     CLOSE = "close"  # reduce-only: closes (part of) an existing position
+
+
+class OrderStatus(StrEnum):
+    """Our view of an order. ``pending_submit`` is written before the broker is
+    called; ``unknown`` means the call failed in a way that leaves open whether the
+    broker received it; ``not_submitted`` means reconciliation found that it did not."""
+
+    PENDING_SUBMIT = "pending_submit"
+    SUBMITTED = "submitted"  # open at the broker (new, accepted, held, ...)
+    PARTIALLY_FILLED = "partially_filled"
+    FILLED = "filled"
+    CANCELED = "canceled"
+    EXPIRED = "expired"
+    REJECTED = "rejected"
+    UNKNOWN = "unknown"
+    NOT_SUBMITTED = "not_submitted"
+
+    @property
+    def is_final(self) -> bool:
+        return self in FINAL_ORDER_STATUSES
+
+    @property
+    def is_open(self) -> bool:
+        """Could still fill (or might exist at the broker)."""
+        return not self.is_final
+
+
+FINAL_ORDER_STATUSES = frozenset(
+    {
+        OrderStatus.FILLED,
+        OrderStatus.CANCELED,
+        OrderStatus.EXPIRED,
+        OrderStatus.REJECTED,
+        OrderStatus.NOT_SUBMITTED,
+    }
+)
+
+
+class OrderLeg(StrEnum):
+    ENTRY = "entry"  # opens a position (bracket parent)
+    STOP_LOSS = "stop_loss"  # protective stop (bracket child)
+    TAKE_PROFIT = "take_profit"  # profit target (bracket child)
+    EXIT = "exit"  # a separate order that closes a position
+
+
+class BrokerName(StrEnum):
+    NONE = "none"
+    SIMULATED = "simulated"
+    ALPACA = "alpaca"

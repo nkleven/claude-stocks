@@ -8,9 +8,13 @@ Two layers, both validated at load time:
   routing, data-quality thresholds, risk limits, schedule, paper-trading graduation.
   Unknown keys are rejected so a typo cannot silently fall back to a default.
 
-Live trading gate: ``TRADING_MODE=live`` is refused unless ``LIVE_TRADING_ENABLED=true``
-and ``LIVE_TRADING_CONFIRMATION`` equals ``LIVE_TRADING_CONFIRMATION_PHRASE`` exactly.
-Phase 6 adds admin authorization and a paper track-record check on top of this.
+Live trading gate (settings part): ``TRADING_MODE=live`` is refused unless
+``LIVE_TRADING_ENABLED=true``, ``LIVE_TRADING_CONFIRMATION`` equals
+``LIVE_TRADING_CONFIRMATION_PHRASE`` exactly, ``BROKER=alpaca`` and separate live
+API keys are set. The rest of the gate (an administrator's authorization, bound to
+the trading-config hash and granted only after the paper track-record minimums)
+is checked from the database by ``backend.execution.live_gate`` before any live
+order. Nothing in the system changes ``TRADING_MODE``.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import secrets
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, Self
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import (
@@ -34,13 +39,25 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from backend.core.enums import Adjustment, Capability, Environment, Timeframe, TradingMode
+from backend.core.enums import (
+    Adjustment,
+    BrokerName,
+    Capability,
+    Environment,
+    Timeframe,
+    TradingMode,
+)
 from backend.core.errors import ConfigurationError, LiveTradingNotAuthorizedError
 
 LIVE_TRADING_CONFIRMATION_PHRASE = "I UNDERSTAND LIVE TRADING USES REAL MONEY"
 SYMBOL_PATTERN = re.compile(r"^[A-Z][A-Z0-9]{0,5}([.\-][A-Z0-9]{1,2})?$")
 PROVIDER_NAMES = ("alpaca", "polygon", "finnhub", "alpha_vantage", "csv")
 ProviderName = Literal["alpaca", "polygon", "finnhub", "alpha_vantage", "csv"]
+
+ALPACA_PAPER_TRADING_URL = "https://paper-api.alpaca.markets"
+ALPACA_LIVE_TRADING_URL = "https://api.alpaca.markets"
+ALPACA_LIVE_HOST = "api.alpaca.markets"
+_LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TRADING_CONFIG = PROJECT_ROOT / "config" / "trading.yaml"
@@ -92,6 +109,21 @@ class Settings(BaseSettings):
     alpaca_data_url: str = "https://data.alpaca.markets"
     alpaca_data_feed: Literal["iex", "sip", "delayed_sip"] = "iex"
 
+    # Broker. Paper and live accounts are different hosts with different keys;
+    # paper trading never uses the live keys or host, and nothing switches from one
+    # to the other. Paper keys default to the market-data keys above when unset.
+    broker: BrokerName = BrokerName.NONE
+    alpaca_paper_api_key_id: SecretStr | None = None
+    alpaca_paper_api_secret_key: SecretStr | None = None
+    alpaca_paper_trading_url: str = ALPACA_PAPER_TRADING_URL
+    alpaca_live_api_key_id: SecretStr | None = None
+    alpaca_live_api_secret_key: SecretStr | None = None
+    alpaca_live_trading_url: str = ALPACA_LIVE_TRADING_URL
+    # The simulated broker (tests and demonstrations; never live). Without a state
+    # file its account is lost when the process exits.
+    simulated_broker_state_path: Path | None = None
+    simulated_broker_starting_cash: float = Field(default=100_000.0, gt=0, le=1e9)
+
     polygon_api_key: SecretStr | None = None
     polygon_base_url: str = "https://api.polygon.io"
 
@@ -123,6 +155,11 @@ class Settings(BaseSettings):
         "live_trading_confirmation",
         "alpaca_api_key_id",
         "alpaca_api_secret_key",
+        "alpaca_paper_api_key_id",
+        "alpaca_paper_api_secret_key",
+        "alpaca_live_api_key_id",
+        "alpaca_live_api_secret_key",
+        "simulated_broker_state_path",
         "polygon_api_key",
         "finnhub_api_key",
         "alpha_vantage_api_key",
@@ -157,6 +194,49 @@ class Settings(BaseSettings):
                     "TRADING_MODE=live requires LIVE_TRADING_CONFIRMATION to equal the exact "
                     "confirmation phrase documented in docs/SETUP.md"
                 )
+            if self.broker is not BrokerName.ALPACA:
+                raise ValueError(
+                    "TRADING_MODE=live requires BROKER=alpaca (the simulated broker is never live)"
+                )
+            live = self.broker_credentials(live=True)
+            if live is None:
+                raise ValueError(
+                    "TRADING_MODE=live requires ALPACA_LIVE_API_KEY_ID and "
+                    "ALPACA_LIVE_API_SECRET_KEY (separate from the paper keys)"
+                )
+            paper = self.alpaca_paper_api_key_id
+            if paper is not None and live[0] == paper.get_secret_value():
+                raise ValueError(
+                    "TRADING_MODE=live requires live API keys that differ from the paper keys"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _check_broker(self) -> Self:
+        for name in ("alpaca_paper_trading_url", "alpaca_live_trading_url"):
+            parts = urlsplit(getattr(self, name))
+            host = (parts.hostname or "").lower()
+            if parts.scheme != "https" and not (parts.scheme == "http" and host in _LOCAL_HOSTS):
+                raise ValueError(f"{name.upper()} must be an https URL")
+            if not host:
+                raise ValueError(f"{name.upper()} has no host")
+        paper_host = (urlsplit(self.alpaca_paper_trading_url).hostname or "").lower()
+        live_host = (urlsplit(self.alpaca_live_trading_url).hostname or "").lower()
+        if paper_host in (ALPACA_LIVE_HOST, live_host):
+            raise ValueError(
+                "ALPACA_PAPER_TRADING_URL points at the live trading host; paper trading "
+                "must never reach the live account"
+            )
+        if (
+            self.broker is BrokerName.ALPACA
+            and self.trading_mode is TradingMode.PAPER
+            and self.broker_credentials(live=False) is None
+        ):
+            raise ValueError(
+                "BROKER=alpaca needs paper keys: ALPACA_PAPER_API_KEY_ID and "
+                "ALPACA_PAPER_API_SECRET_KEY (or the market-data keys ALPACA_API_KEY_ID "
+                "and ALPACA_API_SECRET_KEY of the paper account)"
+            )
         return self
 
     @model_validator(mode="after")
@@ -205,6 +285,19 @@ class Settings(BaseSettings):
             if password:
                 values.append(password)
         return values
+
+    def broker_credentials(self, *, live: bool) -> tuple[str, str] | None:
+        """(key id, secret) for the paper or the live account. Live keys never fall
+        back to anything; paper keys fall back to the market-data keys."""
+        if live:
+            pair = (self.alpaca_live_api_key_id, self.alpaca_live_api_secret_key)
+        else:
+            pair = (self.alpaca_paper_api_key_id, self.alpaca_paper_api_secret_key)
+            if pair[0] is None and pair[1] is None:
+                pair = (self.alpaca_api_key_id, self.alpaca_api_secret_key)
+        if pair[0] is None or pair[1] is None:
+            return None
+        return pair[0].get_secret_value(), pair[1].get_secret_value()
 
     def effective_jwt_secret(self) -> str:
         if self.jwt_secret is not None:
@@ -389,10 +482,33 @@ class ScheduleConfig(_Strict):
 
 
 class PaperTradingConfig(_Strict):
-    """Minimum paper track record before live trading may even be considered."""
+    """Minimum paper track record before an administrator may authorize live
+    trading. Trading days are sessions with a reconciled paper account snapshot;
+    closed trades are paper round trips with a known exit price."""
 
     min_trading_days: int = Field(default=60, ge=20)
     min_closed_trades: int = Field(default=50, ge=30)
+
+
+class ExecutionConfig(_Strict):
+    """How approved orders are placed and checked (paper and live)."""
+
+    # Brackets are good-till-canceled so the protective stop outlives the session.
+    entry_time_in_force: Literal["day", "gtc"] = "gtc"
+    # Price each decision from a live quote when a quote provider is configured
+    # (falls back to the latest stored daily close, recorded as such).
+    use_quotes: bool = True
+    # An order whose submission had no definite answer and that the broker still
+    # does not know after this long is recorded as not submitted.
+    unknown_order_grace_seconds: int = Field(default=120, ge=30, le=3600)
+    reconcile_interval_minutes: int = Field(default=5, ge=1, le=60)
+    # Exits cancel the position's protective legs first and wait this long for the
+    # broker to confirm before sending the closing order.
+    cancel_confirm_timeout_seconds: float = Field(default=10.0, ge=1, le=120)
+    # Accounts under $25,000 may make at most 3 day trades in 5 sessions (FINRA
+    # pattern-day-trader rule). With the guard on, no new position is opened while
+    # the broker reports 3 or more, because its stop could fill the same day.
+    pdt_guard: bool = True
 
 
 class CostConfig(_Strict):
@@ -554,6 +670,7 @@ class TradingConfig(_Strict):
     risk: RiskConfig = Field(default_factory=RiskConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     paper_trading: PaperTradingConfig = Field(default_factory=PaperTradingConfig)
+    execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
     strategies: dict[str, StrategyEntry] = Field(default_factory=dict)
     backtest: BacktestConfig = Field(default_factory=BacktestConfig)
     ai: AIConfig = Field(default_factory=AIConfig)
