@@ -101,6 +101,26 @@ trading worker run             # the schedule (Docker: --profile trading)
 trading trade status | orders | trades | runs | report --generate
 ```
 
+## Production, monitoring and backups
+
+Production runs with the overlay `docker/docker-compose.prod.yml`: Caddy
+terminates TLS and is the only published service; containers run with read-only
+filesystems and no capabilities; Prometheus (rules in `docker/monitoring/`),
+Alertmanager and a scheduled, encrypted backup service run alongside. Step by
+step, with upgrades, restores and incident procedures: [RUNBOOKS.md](RUNBOOKS.md).
+
+* `/metrics`: set `METRICS_TOKEN`; scrape with `Authorization: Bearer <token>`.
+* Error reporting: set `SENTRY_DSN` (events are redacted and carry no user data).
+* Backups by hand: `DATABASE_URL=... scripts/backup.sh /path/to/backups`
+  (`BACKUP_PASSPHRASE_FILE` to encrypt); restore with `scripts/restore.sh ARCHIVE`.
+* Load test (read-only): `python scripts/loadtest.py --url http://127.0.0.1:8000 --user viewer`.
+* Login throttling: `LOGIN_ATTEMPTS_PER_IP` (20), `LOGIN_FAILURES_PER_USER` (5)
+  per `LOGIN_WINDOW_SECONDS` (900); answers 429 with `Retry-After`. Behind a
+  proxy, the client address comes from `X-Forwarded-For` only when the direct
+  peer is trusted (`FORWARDED_ALLOW_IPS`); without a TLS proxy that overwrites
+  the header, a client can choose its own address and evade the per-address
+  limit (the per-username limit and the account lock still apply).
+
 ## Users and roles
 
 | Role | Can |

@@ -777,3 +777,75 @@ smoke test (before the fit lock was added); CI rebuilds the image on push.
 - The CSP allows inline scripts (Next.js without nonces); tightening is
   Phase 8 work, with TLS, login rate limiting and monitoring.
 - One delivery channel (e-mail); no SMS/chat integrations.
+
+## Phase 8 report
+
+**Delivered** (details: [RUNBOOKS.md](RUNBOOKS.md), [ARCHITECTURE.md §4.11](ARCHITECTURE.md))
+
+- Login throttling per client address and per username (Redis counters, 429 +
+  `Retry-After`, checked before the password), in front of the existing account
+  lock.
+- Prometheus metrics behind a bearer token: HTTP counts and latency by route
+  template, and trading-state gauges read from the database at scrape time;
+  12 alert rules (API/database/Redis down, kill switch, halt, discrepancies,
+  failing reconciliation, stalled worker, unsettled orders, notification
+  failures, error rate, live setting on). Optional Sentry with redaction.
+- Backup and restore scripts: checksummed manifest, optional gpg AES-256
+  encryption, retention; restore verifies before changing anything and runs in
+  one transaction.
+- Dashboard CSP with per-request nonces (no `'unsafe-inline'` scripts).
+- Production compose overlay: Caddy TLS/HSTS as the only published service,
+  hardened containers (read-only, no capabilities, no-new-privileges, limits),
+  Prometheus, Alertmanager, scheduled backups. Runbooks for deployment,
+  upgrades, backups/restore and each alert.
+- Read-only load-test script; failure tests with real clients pointed at dead
+  Redis and PostgreSQL endpoints.
+
+**Acceptance criteria**
+
+- Login rate limiting: **met** (API tests: per-user and per-address limits,
+  reset on success, fail-open when Redis is down; checked by hand through the
+  dashboard proxy that two client addresses get separate limits).
+- Encrypted DB secrets: **not applicable as written** — the database stores no
+  secrets (Argon2id password hashes, signed model artifacts); secrets come only
+  from the environment or mounted files. Backups, which contain the whole
+  database, can be encrypted.
+- Backup/restore scripts and tests: **met** on PostgreSQL 16: plain and
+  encrypted round trips give identical row counts and migration version; a
+  wrong passphrase, a tampered archive and an unconfirmed restore change
+  nothing.
+- Metrics and error monitoring: **met** in tests (`/metrics` content and
+  auth, failing probes, Sentry event scrubbing); Prometheus config and rules
+  pass `promtool`. Sentry delivery to a real project: **not verified**.
+- Load and failure testing: **partly met**. Load: 8 concurrent clients for
+  20 s against the API on a 4-CPU development container with SQLite and a
+  simulated account with no trades: 158 req/s, 0 errors, p95 between 50 and
+  132 ms per endpoint. That says nothing about production hardware,
+  PostgreSQL or real data volumes. Failure tests cover Redis and database
+  outages, SMTP failures and the kill switch during outages.
+- Production compose/Kubernetes: **compose met, Kubernetes not provided**. The
+  overlay passes `docker compose config`; the backend and dashboard images were
+  run read-only with all capabilities dropped and served requests. The full
+  production stack (Caddy certificate issuance, Alertmanager, backup container)
+  was **not started** here: Docker Hub rate-limited image pulls during the
+  phase, and no public DNS name or mail server is available.
+
+**Found and fixed during the phase**
+
+- Behind the dashboard proxy every login would have shared one client address
+  (the proxy's); verified that the forwarded client address reaches the API.
+- `sha256sum` failed on unmatched globs in the backup manifest when optional
+  files were absent.
+
+**Not verified / remaining**
+
+- The production stack end to end (TLS issuance, Alertmanager e-mail, the
+  backup container image build, which depends on the Debian `gnupg` package).
+- Sentry delivery; real SMTP delivery (Phase 7).
+- Kubernetes manifests; multi-host or high-availability PostgreSQL; off-host
+  backup copies (documented as an operator step).
+- No MFA; JWTs cannot be revoked individually.
+- Performance optimization beyond measuring: no profiling-driven changes were
+  made, as the measured latencies gave no reason for them at this scale.
+- Everything carried over from earlier phases: no paper trading on market data,
+  no provider or broker verified against the real APIs from this environment.

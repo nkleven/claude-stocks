@@ -22,7 +22,7 @@ and (explicitly gated, disabled by default) live execution.
 | 5 | AI prediction and sentiment | **done** — see [Phase 5 report](docs/ROADMAP.md#phase-5-report) |
 | 6 | Paper trading and brokerage integration | **done** — see [Phase 6 report](docs/ROADMAP.md#phase-6-report) |
 | 7 | Dashboard and notifications | **done** — see [Phase 7 report](docs/ROADMAP.md#phase-7-report) |
-| 8 | Optimization, security hardening, monitoring, deployment | planned |
+| 8 | Optimization, security hardening, monitoring, deployment | **done** — see [Phase 8 report](docs/ROADMAP.md#phase-8-report) |
 
 No market data is bundled. Connect providers with your own API keys
 ([docs/DATA_PROVIDERS.md](docs/DATA_PROVIDERS.md)) or load your own CSV files.
@@ -51,6 +51,7 @@ Local development, configuration, the live-trading gate, API overview and operat
 * [Prediction models and sentiment](docs/ML.md) — features, labels, purged validation, calibration, registry, sentiment, events, limitations
 * [Dashboard and notifications](docs/DASHBOARD.md) — pages, controls, e-mail setup, routing
 * [Setup and operations](docs/SETUP.md)
+* [Runbooks](docs/RUNBOOKS.md) — production deployment, upgrades, backups and restore, incidents
 
 ## Repository layout
 
@@ -71,7 +72,8 @@ backend/
   api/         FastAPI app and routers
   cli.py       `trading` operator CLI
 config/        trading.yaml (rules; no secrets)
-docker/        backend and frontend Dockerfiles, docker-compose.yml, entrypoint
+docker/        Dockerfiles, docker-compose.yml (+ .prod.yml: TLS, hardening, monitoring, backups)
+scripts/       backup.sh, restore.sh, loadtest.py
 frontend/      Next.js + TypeScript dashboard
 docs/          architecture, roadmap, risks, providers, strategies, backtesting, risk engine, ML, setup
 tests/         unit, integration, api
