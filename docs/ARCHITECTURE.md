@@ -90,9 +90,10 @@ backend/
                   risk service (kill switch, halts, account snapshots, dry runs)
   ai/             (Phase 5) features, labels, purged walk-forward training, calibration,
                   model registry, predictions, sentiment, event detection
-  brokerages/     broker interface (Phase 4); Alpaca adapter, simulated broker (Phase 6)
-  execution/      order gateway: the only caller of a broker (Phase 4); order manager,
-                  reconciliation, paper trading loop (Phase 6)
+  brokerages/     broker interface, Alpaca adapter, simulated broker, broker HTTP client
+  execution/      order gateway (the only caller of submit_order), order journal,
+                  trading service (cycles), reconciliation, worker, live gate,
+                  daily report, read-only records
   notifications/  (Phase 7) notifier interface, email
   api/            FastAPI app, routers, dependencies, schemas
   cli.py          operator CLI (`trading ...`)
@@ -360,7 +361,9 @@ Details, every check and its limits: [RISK_ENGINE.md](RISK_ENGINE.md).
 * **Architecture tests** (`tests/unit/test_architecture.py`) check imports
   and call sites: strategy/AI code cannot reach the gateway, brokers, approval
   minting or the risk service; only the gateway calls `submit_order`; only the
-  approval module builds approvals; the backtester sizes through the engine.
+  approval module builds approvals and only the risk service asks for one; only
+  the execution package imports brokers or cancels orders; no code assigns the
+  trading mode or the live switches; the backtester sizes through the engine.
 
 ### 4.8 AI layer (Phase 5) — implemented
 
@@ -405,20 +408,29 @@ Details, validation rules and limitations: `docs/ML.md`.
   automatically. Model outputs are not yet consumed by strategies; when they
   are, they enter as features or filters and orders still pass the risk engine.
 
-### 4.9 Brokerage and execution (Phase 6)
+### 4.9 Brokerage and execution (Phase 6) — implemented
 
-* `Broker` interface: account, positions, orders, submit (with
-  `client_order_id`), cancel, replace, clock. Implementations: `SimulatedBroker`
-  (backtests), `AlpacaBroker` (paper or live base URL), IBKR later.
-* Orders are bracket orders (entry + stop + target) where the broker supports
-  them so protective stops live at the broker even if this system is down.
-* Idempotency: deterministic `client_order_id` derived from signal id; a
-  pending/open order for the same symbol and side blocks resubmission.
-* Reconciliation loop compares broker positions/orders with the local
-  ledger; any mismatch halts new entries and raises an alert.
-* Environments are separated by configuration *and* by credentials: paper
-  and live keys are different settings, and the live base URL can only be
-  selected through the live gate.
+Details: [EXECUTION.md](EXECUTION.md).
+
+* `Broker` protocol (`brokerages/base.py`): account, positions, clock, orders
+  by `client_order_id`, list, submit, cancel. `AlpacaBroker` (paper or live
+  URL, chosen once from the settings) and `SimulatedBroker` (in-process paper
+  account, optionally a lock-protected JSON file shared by processes).
+* Write-ahead order journal (`orders`, migration 0006): a row is written before
+  the broker call; deterministic `client_order_id` from mode, signal and
+  decision time; risk decisions unique per key. Submissions are never retried
+  blindly; unclear outcomes become `unknown` and reconciliation settles them.
+* Bracket entries (broker-side stop and target, GTC); exits cancel the legs
+  and confirm before selling.
+* Reconciliation (`execution/reconcile.py`) updates orders and the `trades`
+  ledger, records discrepancies and an account snapshot (which drives the
+  automatic halts); a pre-trade discrepancy blocks new entries in that symbol.
+* Worker (`execution/worker.py`) with a Redis leader lock runs cycles,
+  reconciliations, ingestion and the daily report; jobs are recorded in
+  `worker_runs` and not repeated for a completed slot.
+* Live gate (`execution/live_gate.py`): settings gate, separate live keys, and
+  an admin authorization bound to the trading-config hash, granted only with
+  the paper track-record minimums. Nothing changes the mode automatically.
 
 ### 4.10 Dashboard, notifications, security (Phases 7–8)
 
@@ -453,7 +465,7 @@ re-promoting the previous version.
 | Mode | Broker | Data | How enabled |
 |---|---|---|---|
 | `backtest` | backtest engine (simulated fills) | stored bars only, replayed session by session | CLI / API job |
-| `paper` (default) | Alpaca paper API | live/delayed provider data | default `TRADING_MODE` |
+| `paper` (default) | none, simulated, or Alpaca paper API (`BROKER`) | live/delayed provider data | default `TRADING_MODE` |
 | `live` | Alpaca live API | live provider data | env flag + confirmation phrase + admin authorization + paper record (never automatic) |
 
 ## 7. Security model
@@ -498,6 +510,9 @@ re-promoting the previous version.
 | API schemas | Pydantic v2 | validation at the boundary |
 | Prices in DB | `NUMERIC` (returned as float for analytics) | exact storage; money accounting (Phase 6) uses `Decimal` end to end |
 | Job coordination | Redis locks + single active worker | prevents double ingestion and double order submission |
+| Order idempotency | write-ahead journal + deterministic `client_order_id` + unique risk-decision keys | a crash, a restart or a second process cannot send an order twice |
+| Submission retries | look up by `client_order_id` before any re-send; unclear → `unknown` | a lost reply must never become a second order |
+| Live promotion | operator-only settings + admin authorization bound to the config hash | no automatic paper→live switch; a config change needs re-authorization |
 | Index data | ETF proxies | universally available, tradable, same pipeline |
 | ML library | scikit-learn only (incl. histogram gradient boosting) | one pinned dependency; deterministic; no native GPU stack; artifacts tied to one version |
 | Model artifacts | signed pickles in PostgreSQL | backed up with the registry; HMAC verified before unpickling; no shared file volume |

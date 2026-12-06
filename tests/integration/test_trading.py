@@ -172,6 +172,21 @@ def test_sell_without_a_position_and_untracked_positions_are_left_alone(
     assert world.broker.submissions == 1  # only the manual order
 
 
+def test_a_discrepancy_blocks_new_entries_in_that_symbol(world, db, calendar, market):
+    """An unexplained position (no stop at the broker) stops new entries in that
+    symbol until reconciliation is clean; other symbols trade normally."""
+    world.broker.submit_order(
+        OrderRequest("manual-1", "AAA", OrderSide.BUY, OrderIntent.OPEN, 10, None, None)
+    )
+    world.signals.signals = [sig(calendar, market, "AAA"), sig(calendar, market, "BBB")]
+    result = world.make().svc.run_cycle()
+    out = {p["symbol"]: p for p in result.summary()["proposals"]}
+    assert out["AAA"]["outcome"] == "skipped"
+    assert "discrepancy in AAA (untracked_position)" in out["AAA"]["reason"]
+    assert out["BBB"]["outcome"] == "submitted"
+    assert world.broker.submissions == 2  # the manual order and BBB only
+
+
 # -- crash and restart (acceptance criterion) -----------------------------------------------
 
 

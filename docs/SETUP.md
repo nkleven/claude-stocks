@@ -73,10 +73,26 @@ LIVE_TRADING_ENABLED=true
 LIVE_TRADING_CONFIRMATION=I UNDERSTAND LIVE TRADING USES REAL MONEY
 ```
 
-From Phase 6, live trading additionally requires an admin authorization recorded in
-the audit log, a paper-trading record meeting `paper_trading.min_trading_days` and
-`min_closed_trades`, and separate live broker credentials. The system never switches
-from paper to live on its own.
+Live trading additionally requires `BROKER=alpaca`, separate live keys
+(`ALPACA_LIVE_API_KEY_ID` / `ALPACA_LIVE_API_SECRET_KEY`), and an administrator's
+authorization (`trading live authorize`) for the exact trading config in force,
+which is granted only with a paper record meeting `paper_trading.min_trading_days`
+and `min_closed_trades`. The system never switches from paper to live on its own.
+Details: [EXECUTION.md](EXECUTION.md#live-trading).
+
+### Paper trading
+
+Set `BROKER=simulated` (no keys; set `SIMULATED_BROKER_STATE_PATH` to keep the
+account across restarts) or `BROKER=alpaca` with paper keys
+([EXECUTION.md](EXECUTION.md#connecting-an-alpaca-paper-account)). Then:
+
+```bash
+trading trade account          # the broker account (read-only)
+trading trade reconcile        # compare the journal with the broker; places nothing
+trading worker run --once      # run what is due now
+trading worker run             # the schedule (Docker: --profile trading)
+trading trade status | orders | trades | runs | report --generate
+```
 
 ## Users and roles
 

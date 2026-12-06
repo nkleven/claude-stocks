@@ -92,8 +92,9 @@ schedule:
 
 paper_trading:
   # Minimum paper track record before an administrator may authorize live
-  # trading: sessions with a reconciled paper account snapshot, and paper round
-  # trips with a known exit price. Meeting them says nothing about profitability.
+  # trading: sessions with a paper account snapshot from the broker taken during
+  # regular hours, and paper round trips with a known exit price. Meeting them
+  # says nothing about profitability.
   min_trading_days: 60
   min_closed_trades: 50
 

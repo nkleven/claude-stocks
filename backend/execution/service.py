@@ -325,7 +325,29 @@ class TradingService:
             and account.equity < PDT_MIN_EQUITY
             and account.daytrade_count >= PDT_MAX_DAY_TRADES
         )
+        # A pre-trade discrepancy stops new entries until a reconciliation comes back
+        # clean: in that symbol, or everywhere for an account-level critical one.
+        # Exits are not blocked (each has its own checks and only reduces risk).
+        flagged: dict[str, str] = {}
+        account_problem = None
+        for d in rec.discrepancies:
+            if d["symbol"]:
+                flagged.setdefault(d["symbol"], d["kind"])
+            elif d["severity"] == "critical":
+                account_problem = account_problem or d["kind"]
         for sig in entries:
+            if account_problem or sig.symbol in flagged:
+                kind = account_problem or flagged[sig.symbol]
+                where = "the account" if account_problem else sig.symbol
+                result.proposals.append(
+                    self._outcome(
+                        sig,
+                        "skipped",
+                        f"reconciliation found a discrepancy in {where} ({kind}); "
+                        "no new entries there until it is resolved",
+                    )
+                )
+                continue
             if pdt_blocked:
                 result.proposals.append(
                     self._outcome(

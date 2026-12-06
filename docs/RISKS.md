@@ -67,7 +67,11 @@ remains. It is reviewed at the end of every phase.
   injected effect (to show the pipeline finds it) or none (to show it does
   not invent one). Model outputs are not yet consumed by any strategy.
 - Local sentiment is a lexicon, not a language model; no transformer is bundled.
-- No account snapshots are recorded outside tests and backtests until the
-  Phase 6 broker integration, so the automatic daily-loss and drawdown halts
-  cannot trip in a running system yet. No broker adapter exists; nothing can
-  be sent to a broker.
+- The Alpaca adapter is tested against mocked responses only; it has not been
+  run against the Alpaca paper API from this environment. Verify it with paper
+  keys before relying on it (docs/EXECUTION.md).
+- Paper fills are simulated; paper results do not predict live results. The
+  live-gate minimums measure operating history, not profitability.
+- Account snapshots (and so the automatic halts) come from reconciliations;
+  with `BROKER=none` there are none.
+- Alerts are log lines until Phase 7 notifications.

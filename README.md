@@ -20,7 +20,7 @@ and (explicitly gated, disabled by default) live execution.
 | 3 | Backtesting and performance analytics | **done** — see [Phase 3 report](docs/ROADMAP.md#phase-3-report) |
 | 4 | Risk management and position sizing | **done** — see [Phase 4 report](docs/ROADMAP.md#phase-4-report) |
 | 5 | AI prediction and sentiment | **done** — see [Phase 5 report](docs/ROADMAP.md#phase-5-report) |
-| 6 | Paper trading and brokerage integration | next |
+| 6 | Paper trading and brokerage integration | **done** — see [Phase 6 report](docs/ROADMAP.md#phase-6-report) |
 | 7 | Dashboard and notifications | planned |
 | 8 | Optimization, security hardening, monitoring, deployment | planned |
 
