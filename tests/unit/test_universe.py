@@ -87,7 +87,8 @@ def test_stored_mode_has_no_provider_calls_and_no_false_full_market_claim(univer
             InstrumentInfo("SPY", "stored", instrument_type="ETF"), clock.now()
         )
     result = service.prepare(clock.now(), scanner_config(universe_source="stored"))
-    assert result["symbols"] == ["SPY"]  # Scanner applies its configured ETF exclusions.
+    # Configured symbols without stored bars remain visible as missing-data evaluations.
+    assert set(result["symbols"]) == {"SPY", *service.ingestion.config.universe.symbols}
     assert result["assets"]["SPY"]["instrument_type"] == "ETF"
     assert result["scope"] == "stored" and result["complete"]
     provider.list_assets.assert_not_called()

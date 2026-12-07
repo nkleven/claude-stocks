@@ -911,6 +911,8 @@ class ScannerConfig(_Strict):
     min_reward_risk: float = Field(default=2, ge=1, le=10)
     slippage_pct: float = Field(default=0.001, ge=0, le=0.05)
     earnings_warning_sessions: int = Field(default=5, ge=0, le=20)
+    significant_rank_change: int = Field(default=5, ge=1, le=20)
+    abandoned_after_hours: int = Field(default=24, ge=6, le=168)
     weights: dict[str, float] = Field(
         default_factory=lambda: {
             "relative_strength": 20,
@@ -1038,6 +1040,10 @@ NotificationKindName = Literal[
     "partial_fill",
     "market_data_failure",
     "model_drift",
+    "scanner_completed",
+    "scanner_rank_change",
+    "scanner_failure",
+    "scanner_risk_failure",
 ]
 
 

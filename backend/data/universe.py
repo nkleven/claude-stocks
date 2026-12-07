@@ -7,14 +7,14 @@ Tradability, halt state and instrument type are not inferred from missing facts.
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from backend.core.calendar import TradingCalendar
 from backend.core.clock import Clock, ensure_utc
 from backend.core.config import ScannerConfig, normalize_symbol
 from backend.core.enums import Capability, Timeframe
-from backend.core.errors import ProviderError
+from backend.core.errors import CapabilityNotSupportedError, ProviderError
 from backend.data.ingestion import IngestionService
 from backend.data.models import InstrumentInfo, UniverseAsset
 from backend.data.providers.registry import ProviderRegistry
@@ -61,7 +61,9 @@ class UniverseService:
             "warnings": [],
             "ingestion": None,
             "counts": {},
+            "provider_requests": {},
         }
+        before = self.request_counts()
         warnings = result["warnings"]
         if provider_mode:
             provider = self.registry.get(Capability.BARS)
@@ -84,10 +86,52 @@ class UniverseService:
                 return result
         else:
             discovered = self._stored()
+            have = {a.instrument.symbol for a in discovered}
+            discovered.extend(
+                UniverseAsset(InstrumentInfo(symbol=symbol, provider="configured"))
+                for symbol in self.ingestion.config.universe.symbols
+                if symbol not in have
+            )
             warnings.append(
                 "Stored scope is not a full US market universe; account tradability "
                 "and halt state are unknown."
             )
+        if provider_mode:
+            # Complementary reference sources: type and account eligibility are different facts.
+            for name in ("alpaca", "polygon"):
+                reference = self.registry.providers.get(name)
+                if reference is None or reference is provider:
+                    continue
+                try:
+                    supplements = {a.instrument.symbol: a for a in reference.list_assets()}
+                except ProviderError as exc:
+                    warnings.append(
+                        f"{name} reference enrichment unavailable: {type(exc).__name__}."
+                    )
+                    continue
+                enriched = []
+                for asset in discovered:
+                    extra = supplements.get(asset.instrument.symbol)
+                    if extra is None:
+                        enriched.append(asset)
+                        continue
+                    info = asset.instrument
+                    enriched.append(
+                        replace(
+                            asset,
+                            instrument=replace(
+                                info,
+                                instrument_type=info.instrument_type
+                                or extra.instrument.instrument_type,
+                                exchange=info.exchange or extra.instrument.exchange,
+                            ),
+                            tradable=asset.tradable
+                            if asset.tradable is not None
+                            else extra.tradable,
+                            halted=asset.halted if asset.halted is not None else extra.halted,
+                        )
+                    )
+                discovered = enriched
         if provider_mode and not discovered:
             result["complete"] = False
             warnings.append("Provider discovery returned no assets; market coverage is unverified.")
@@ -162,7 +206,53 @@ class UniverseService:
                 warnings.append(f"{field} is unknown for {count} discovered assets.")
         if cfg.refresh_market_data:
             self._refresh(result, self.calendar.session(completed).close)
+            self._refresh_events(result, as_of)
+        after = self.request_counts()
+        result["provider_requests"] = {
+            key: value - before.get(key, 0) for key, value in after.items()
+        }
         return result
+
+    def request_counts(self) -> dict[str, int]:
+        return {
+            f"{name}:{client_name}": getattr(client, "request_count", 0)
+            for name, provider in self.registry.providers.items()
+            for client_name in ("http", "assets_http")
+            if (client := getattr(provider, client_name, None)) is not None
+        }
+
+    def _refresh_events(self, result: dict[str, Any], as_of: datetime) -> None:
+        result["event_ingestion"] = {}
+        for capability in (Capability.EARNINGS, Capability.NEWS):
+            try:
+                provider = self.registry.get(capability)
+            except CapabilityNotSupportedError:
+                result["warnings"].append(f"{capability.value} provider is unavailable.")
+                continue
+            if capability is Capability.EARNINGS:
+                run = self.ingestion.ingest_earnings(
+                    result["symbols"],
+                    start=(as_of - timedelta(days=14)).date(),
+                    end=(as_of + timedelta(days=21)).date(),
+                    provider=provider.name,
+                    triggered_by="daily_market_scanner",
+                )
+            else:
+                run = self.ingestion.ingest_news(
+                    result["symbols"],
+                    start=as_of - timedelta(days=7),
+                    end=as_of,
+                    provider=provider.name,
+                    triggered_by="daily_market_scanner",
+                )
+            result["event_ingestion"][capability.value] = {
+                "run_id": run.run_id,
+                **run.summary(),
+            }
+            if run.status.value != "succeeded":
+                result["warnings"].append(
+                    f"{capability.value} refresh {run.status.value}; event coverage is incomplete."
+                )
 
     def _stored(self) -> list[UniverseAsset]:
         assets: list[UniverseAsset] = []

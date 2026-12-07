@@ -23,6 +23,8 @@ const candidate: ScanCandidate = {
   entry: 120, stop: 116, target: 128, risk_reward: 2, holding_sessions: 5,
   bar_ts: "2026-12-04T21:00:00Z", flags: ["delayed_data"], reason: "Trend qualified",
   status: "review_only",
+  indicators: { rsi_14: 61.2, adx_14: 33.4 },
+  risk: { shares: 12, position_value: 1440, dollar_risk: 48 },
 };
 const second: ScanCandidate = { ...candidate, rank: 2, symbol: "BBB", name: "Beta", score: 65, price: 90, strategy: "breakout" };
 const latest: ScanRun = {
@@ -42,7 +44,10 @@ const detail: CandidateDetail = {
   risk: { eligible: true, basis: "hypothetical_empty_reference_account", reference_equity: 100000, shares: 100, dollar_risk: 400, risk_pct: 0.004, reasons: [], warnings: ["No portfolio overlap check"], execution_approved: false },
   earnings: { coverage: "unknown", events: [] },
   analysis: { summary: "Rule-based trend summary", kind: "rule_based", ai_summary: null, ai_summary_status: "unavailable_no_validated_narrative_model", limitations: ["Delayed bars"] },
-  history: [{ run_id: 7, session_date: "2026-12-03", rank: 3, score: 80 }],
+  history: [
+    { run_id: 8, session_date: "2026-12-04", rank: 1, score: 85 },
+    { run_id: 7, session_date: "2026-12-03", rank: 3, score: 80 },
+  ],
 };
 
 let run: ScanRun;
@@ -74,6 +79,10 @@ beforeEach(() => {
     if (path === "/api/v1/scanner/runs/9") return { ...latest, id: 9 };
     if (path.endsWith("/market-regime")) return { regime: "unknown", details: {}, reasons: ["Insufficient benchmark data"] };
     if (path.endsWith("/config")) return { reference_equity: 100000, top_n: 20, min_score: 60 };
+    if (path.endsWith("/performance")) return {
+      model_accuracy: { status: "unavailable_no_resolved_predictions", observations: 0, brier_score: null },
+      strategy_performance: { status: "unavailable_no_executed_scanner_trades", reason: "Scanner is analysis-only; candidate ranks are not realized returns." },
+    };
     if (path.startsWith("/api/v1/backtests")) return [];
     throw new Error(`Unexpected request: ${path}`);
   });
@@ -92,9 +101,15 @@ describe("Daily market scanner", () => {
     expect(screen.getByText("Historical daily analysis - not live")).toBeTruthy();
     expect(screen.getByText(/Freshness: delayed/)).toBeTruthy();
     expect(await screen.findByText("Low liquidity")).toBeTruthy();
-    expect(screen.getByText(/Scanner performance unavailable; no resolved outcomes/)).toBeTruthy();
+    expect(screen.getByText(/Scanner performance unavailable until outcomes resolve/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Run daily|buy|sell|order/i })).toBeNull();
     expect(screen.getByText(/Manual scans require the trader or admin role/)).toBeTruthy();
+    expect(screen.getByText("SPY trend")).toBeTruthy();
+    expect(screen.getByText("VIX daily close")).toBeTruthy();
+    expect(screen.getByText(/not exchange-wide breadth/)).toBeTruthy();
+    for (const column of ["RSI 14", "ADX 14", "Suggested shares", "Position value", "Dollar risk"]) {
+      expect(screen.getByRole("columnheader", { name: column })).toBeTruthy();
+    }
   });
 
   it("sorts and filters real candidates without changing ranks", async () => {
@@ -124,6 +139,7 @@ describe("Daily market scanner", () => {
     expect(screen.getByText(/Warnings: No portfolio overlap check/)).toBeTruthy();
     expect(screen.getByText(/AI summary unavailable: no validated narrative model/)).toBeTruthy();
     expect(screen.getByText(/Historical ranks are not returns/)).toBeTruthy();
+    expect(screen.getByText("Improved 2")).toBeTruthy();
     expect(screen.getByText(/Coverage: unknown/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Close detail" }));
     expect(screen.queryByText("Rule-based trend summary")).toBeNull();

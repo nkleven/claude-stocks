@@ -105,6 +105,7 @@ def screen(
     columns = ["open", "high", "low", "close", "volume"]
     if (
         not set(columns) <= set(bars.columns)
+        or not isinstance(bars.index, pd.DatetimeIndex)
         or bars.index.tz is None
         or not bars.index.is_monotonic_increasing
         or bars.index.has_duplicates
@@ -139,6 +140,8 @@ def screen(
 
     close = bars["close"].astype(float).to_numpy()
     volume = bars["volume"].astype(float).to_numpy()
+    if volume[-1] == 0:
+        reasons.append("no_trading_volume")
     price = float(close[-1])
     m["price"] = price
     if not math.isfinite(price) or price < cfg.min_price:

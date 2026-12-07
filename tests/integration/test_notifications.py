@@ -91,6 +91,19 @@ def test_duplicates_are_suppressed_within_the_window(db):
     assert len(ch.sent) == 3
 
 
+def test_session_event_dedup_persists_beyond_normal_window_and_failed_sends_can_retry(db):
+    clock = FixedClock(T0)
+    svc, channel = service(db, clock=clock, dedup_minutes=60)
+    event = dict(dedup_key="scanner-completed:2024-07-09:succeeded", dedup_forever=True)
+    channel.fail = True
+    assert svc.emit(EventKind.SCANNER_COMPLETED, "Done", "Review", **event)["status"] == "failed"
+    channel.fail = False
+    assert svc.emit(EventKind.SCANNER_COMPLETED, "Done", "Review", **event)["status"] == "sent"
+    clock.advance(timedelta(days=2))
+    duplicate = svc.emit(EventKind.SCANNER_COMPLETED, "Done", "Review", **event)
+    assert duplicate["status"] == "suppressed" and len(channel.sent) == 1
+
+
 def test_rate_limit_spares_critical_messages(db):
     svc, ch = service(db, max_per_hour=2)
     for i in range(3):

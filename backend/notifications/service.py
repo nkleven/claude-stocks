@@ -2,7 +2,8 @@
 
 Rules, in order: disabled kinds and events below ``min_severity`` are stored as
 ``skipped``; with no delivery channel configured, ``skipped``; the same
-de-duplication key already sent within ``dedup_minutes`` is ``suppressed``;
+de-duplication key already sent within ``dedup_minutes`` is ``suppressed``
+(or without expiry when ``dedup_forever`` is explicitly set for session events);
 non-critical events beyond ``max_per_hour`` are ``suppressed``; otherwise the
 message goes to every channel (``sent`` if any accepted it, else ``failed``).
 Every event is also written to the log. A broken mail server opens a circuit
@@ -88,14 +89,17 @@ class NotificationService:
         severity: Severity | str | None = None,
         details: dict[str, Any] | None = None,
         dedup_key: str | None = None,
+        dedup_forever: bool = False,
     ) -> dict[str, Any] | None:
         try:
-            return self._emit(kind, title, body, severity, details, dedup_key)
+            return self._emit(kind, title, body, severity, details, dedup_key, dedup_forever)
         except Exception:
             log.exception("notification failed", extra={"kind": str(kind)})
             return None
 
-    def _emit(self, kind, title, body, severity, details, dedup_key) -> dict[str, Any]:
+    def _emit(
+        self, kind, title, body, severity, details, dedup_key, dedup_forever
+    ) -> dict[str, Any]:
         kind = EventKind(kind)
         sev = Severity(severity) if severity is not None else DEFAULT_SEVERITY[kind]
         message = Message(
@@ -108,7 +112,7 @@ class NotificationService:
         )
         self.log_channel.send(message)
         now = self.clock.now()
-        status, reason, sent_via = self._route(message, sev, dedup_key, now)
+        status, reason, sent_via = self._route(message, sev, dedup_key, now, dedup_forever)
         with self.db.session() as s:
             row = Notification(
                 kind=message.kind,
@@ -129,7 +133,7 @@ class NotificationService:
             return notification_dict(row)
 
     def _route(
-        self, message: Message, sev: Severity, dedup_key: str | None, now
+        self, message: Message, sev: Severity, dedup_key: str | None, now, dedup_forever: bool
     ) -> tuple[str, str | None, list[str]]:
         cfg = self.config
         test = message.kind == EventKind.TEST.value
@@ -143,17 +147,16 @@ class NotificationService:
         if not self.channels:
             return "skipped", "no delivery channel configured (SMTP_* settings)", []
         with self.db.session() as s:
-            if dedup_key and cfg.dedup_minutes and not test:
-                since = now - timedelta(minutes=cfg.dedup_minutes)
-                earlier = s.scalar(
-                    select(Notification.id)
-                    .where(
-                        Notification.dedup_key == dedup_key[:200],
-                        Notification.status == "sent",
-                        Notification.created_at >= since,
-                    )
-                    .limit(1)
+            if dedup_key and (dedup_forever or cfg.dedup_minutes) and not test:
+                previous = select(Notification.id).where(
+                    Notification.dedup_key == dedup_key[:200],
+                    Notification.status == "sent",
                 )
+                if not dedup_forever:
+                    previous = previous.where(
+                        Notification.created_at >= now - timedelta(minutes=cfg.dedup_minutes)
+                    )
+                earlier = s.scalar(previous.limit(1))
                 if earlier is not None:
                     return "suppressed", f"duplicate of notification #{earlier}", []
             if sev is not Severity.CRITICAL:

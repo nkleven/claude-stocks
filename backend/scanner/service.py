@@ -8,10 +8,12 @@ that quantity, never an estimate; a symbol without bars is not ranked.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
 import uuid
+import zlib
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import asdict, replace
@@ -35,6 +37,8 @@ from backend.database.models import (
     EarningsEvent,
     Instrument,
     MLModel,
+    NewsArticle,
+    NewsArticleSymbol,
     PredictionLog,
     ScannerCandidate,
     ScannerEvaluation,
@@ -166,7 +170,8 @@ class ScannerService:
 
     # -- inputs ------------------------------------------------------------------------
 
-    def universe(self) -> tuple[list[str], dict[str, Listing]]:
+    def universe(self, cfg: ScannerConfig | None = None) -> tuple[list[str], dict[str, Listing]]:
+        cfg = cfg or self.get_config()
         u = self.config.universe
         excluded = {*u.market_indexes, *u.sector_etfs, u.benchmark}
         listings: dict[str, Listing] = {}
@@ -176,7 +181,7 @@ class ScannerService:
                     select(Instrument)
                     .where(Instrument.is_active.is_(True))
                     .order_by(Instrument.symbol)
-                    .limit(self.cfg.max_universe)
+                    .limit(cfg.max_universe)
                 )
             )
             known = {r.symbol: r for r in rows}
@@ -200,7 +205,7 @@ class ScannerService:
         for sym in u.symbols:
             if sym not in known and sym not in excluded:
                 listings[sym] = Listing(symbol=sym)  # no instrument row: no_data
-        symbols = sorted(listings)[: self.cfg.max_universe]
+        symbols = sorted(listings)[: cfg.max_universe]
         return symbols, listings
 
     def _earnings(self, symbols: Sequence[str], after: date, as_of: datetime) -> dict[str, date]:
@@ -243,6 +248,7 @@ class ScannerService:
     def run(
         self, as_of: datetime | None = None, triggered_by: str = "system", *, rerun: bool = False
     ) -> dict[str, Any]:
+        live_snapshot = as_of is None
         as_of = ensure_utc(as_of or self.clock.now())
         if as_of > self.clock.now():
             raise ValueError("as_of must not be in the future")
@@ -288,7 +294,7 @@ class ScannerService:
                 return self.get(existing)
             raise LockNotAcquiredError("a scan is already running for this session") from exc
         try:
-            summary = self._run(run_id, as_of, last_session, cfg)
+            summary = self._run(run_id, as_of, last_session, cfg, live_snapshot=live_snapshot)
         except Exception as exc:
             log.exception("scanner run failed")
             with self.db.session() as s:
@@ -298,28 +304,41 @@ class ScannerService:
                 row.finished_at = self.clock.now()
             safe_emit(
                 self.events,
-                EventKind.JOB_FAILURE,
+                EventKind.SCANNER_FAILURE,
                 "Daily scanner failed",
                 f"Scan {run_id} failed: {redact(str(exc))}",
                 dedup_key=f"scanner-failed:{last_session}",
+                dedup_forever=True,
             )
             raise
         safe_emit(
             self.events,
-            EventKind.DAILY_SUMMARY,
+            EventKind.SCANNER_COMPLETED
+            if summary["status"] in {"succeeded", "partial"}
+            else EventKind.SCANNER_FAILURE,
             f"Daily scanner {summary['status']}",
             f"{summary['candidate_count']} candidates for review; "
             f"{summary['eligible_count']} eligible of {summary['universe_size']} evaluated. "
             "Analysis only; no orders placed.",
             details={"run_id": run_id, "status": summary["status"]},
             dedup_key=f"scanner-completed:{last_session}:{summary['status']}",
+            dedup_forever=True,
         )
+        self._notify(summary)
         return summary
 
     def _run(
-        self, run_id: int, as_of: datetime, last_session: date, cfg: ScannerConfig
+        self,
+        run_id: int,
+        as_of: datetime,
+        last_session: date,
+        cfg: ScannerConfig,
+        *,
+        live_snapshot: bool,
     ) -> dict[str, Any]:
-        symbols, listings = self.universe()
+        request_counts = getattr(self.universe_service, "request_counts", None)
+        requests_before = request_counts() if request_counts else {}
+        symbols, listings = self.universe(cfg)
         scope: dict[str, Any] = {
             "scope": "stored",
             "complete": True,
@@ -330,7 +349,7 @@ class ScannerService:
             scope = self.universe_service.prepare(as_of, cfg)
             excluded = {
                 *self.config.universe.market_indexes,
-                *self.config.universe.sector_etfs.values(),
+                *self.config.universe.sector_etfs,
                 self.config.universe.benchmark,
             }
             symbols = [sym for sym in scope["symbols"] if sym not in excluded]
@@ -342,6 +361,11 @@ class ScannerService:
                 )
         elif cfg.universe_source == "provider":
             raise ValueError("provider universe service is unavailable")
+        if live_snapshot:
+            # Facts fetched during preparation are known at the decision, not at job start.
+            as_of = self.clock.now()
+            if self.calendar.last_completed_session(as_of) != last_session:
+                raise ValueError("scan crossed a completed-session boundary; explicitly rerun")
         benchmark = self.config.universe.benchmark
         limit = max(
             cfg.min_history_sessions + 5,
@@ -363,7 +387,7 @@ class ScannerService:
             start = self.calendar.previous_session(start)
         expected = self.calendar.sessions(start, last_session)
         next_session = self.calendar.next_session(last_session)
-        earnings = self._earnings(symbols, last_session - timedelta(days=10), as_of)
+        earnings = self._earnings(symbols, next_session, as_of)
 
         exclusions: Counter[str] = Counter()
         eligible: dict[str, Any] = {}
@@ -378,16 +402,25 @@ class ScannerService:
                 if e_date and e_date >= next_session
                 else (-1 if e_date else None)
             )
-            spread = self._spread(sym, as_of) if frame is not None else None
             result = screen(
                 listings[sym],
                 frame if frame is not None else _empty(),
-                cfg,
+                cfg.model_copy(update={"unknown_spread": "allow_flagged"}),
                 expected_sessions=expected,
                 last_session=last_session,
                 sessions_to_earnings=to_earnings,
-                spread_pct=spread,
             )
+            if result.eligible:
+                spread = self._spread(sym, as_of)
+                result = screen(
+                    listings[sym],
+                    frame,
+                    cfg,
+                    expected_sessions=expected,
+                    last_session=last_session,
+                    sessions_to_earnings=to_earnings,
+                    spread_pct=spread,
+                )
             evaluation = {
                 "listing": asdict(listings[sym]),
                 "reasons": list(result.reasons),
@@ -396,7 +429,7 @@ class ScannerService:
                 "earnings_date": e_date.isoformat() if e_date else None,
                 "status": "eligible" if result.eligible else "excluded",
                 "signals": [],
-                "input_bars": _bars_document(frame) if frame is not None else [],
+                "input_bars": _compressed_bars(frame),
             }
             evaluations[sym] = evaluation
             if not result.eligible:
@@ -521,6 +554,28 @@ class ScannerService:
                 scoring=cand.scoring_explanation,
                 forecast=cand.forecast or {},
                 secondary_strategies=cand.all_setups,
+                candidate_input={
+                    key: getattr(cand, key)
+                    for key in (
+                        "symbol",
+                        "strategy",
+                        "confidence",
+                        "reward_risk",
+                        "entry",
+                        "stop",
+                        "target",
+                        "reason",
+                        "relative_strength",
+                        "volume_ratio",
+                        "forecast",
+                        "metrics",
+                        "risk",
+                        "signals",
+                        "regime_suitability",
+                        "execution_quality",
+                        "all_setups",
+                    )
+                },
             )
             if not cand.risk["eligible"]:
                 ev["status"] = "risk_rejected"
@@ -538,12 +593,14 @@ class ScannerService:
         with self.db.session() as s:
             event_rows = list(
                 s.scalars(
-                    select(DetectedEvent).where(
+                    select(DetectedEvent)
+                    .where(
                         DetectedEvent.symbol.in_(symbols),
                         DetectedEvent.available_at <= as_of,
                         DetectedEvent.available_at >= as_of - timedelta(days=10),
                         DetectedEvent.created_at <= as_of,
                     )
+                    .order_by(DetectedEvent.available_at, DetectedEvent.id)
                 )
             )
             event_map: dict[str, list[dict[str, Any]]] = {}
@@ -556,11 +613,50 @@ class ScannerService:
                         "source": event.source,
                     }
                 )
+            for article, sym in s.execute(
+                select(NewsArticle, NewsArticleSymbol.symbol)
+                .join(NewsArticleSymbol, NewsArticleSymbol.article_id == NewsArticle.id)
+                .where(
+                    NewsArticleSymbol.symbol.in_(symbols),
+                    NewsArticle.available_at <= as_of,
+                    NewsArticle.ingested_at <= as_of,
+                    NewsArticle.published_at >= as_of - timedelta(days=7),
+                )
+                .order_by(NewsArticle.published_at, NewsArticle.id)
+            ):
+                event_map.setdefault(sym, []).append(
+                    {
+                        "type": "news",
+                        "title": article.headline,
+                        "date": article.published_at.isoformat(),
+                        "source": article.provider,
+                    }
+                )
+            for sym, day, provider in s.execute(
+                select(Instrument.symbol, EarningsEvent.report_date, EarningsEvent.provider)
+                .join(Instrument, EarningsEvent.instrument_id == Instrument.id)
+                .where(
+                    Instrument.symbol.in_(symbols),
+                    EarningsEvent.ingested_at <= as_of,
+                    EarningsEvent.updated_at <= as_of,
+                    EarningsEvent.report_date >= last_session - timedelta(days=10),
+                    EarningsEvent.report_date <= last_session,
+                )
+                .order_by(EarningsEvent.report_date)
+            ):
+                event_map.setdefault(sym, []).append(
+                    {
+                        "type": "recent_earnings",
+                        "date": day.isoformat(),
+                        "source": provider,
+                        "title": "Recent earnings announcement; post-earnings gap risk",
+                    }
+                )
             for rank, cand in enumerate(top, start=1):
                 result, e_date, to_earnings = eligible[cand.symbol]
                 frame = hist.frames[cand.symbol]
                 m = result.metrics
-                flags = list(result.flags)
+                flags = list(dict.fromkeys([*result.flags, *evaluations[cand.symbol]["flags"]]))
                 if e_date is None:
                     flags.append("earnings_data_unavailable")
                 if to_earnings is not None and 0 <= to_earnings <= cfg.earnings_warning_sessions:
@@ -577,16 +673,7 @@ class ScannerService:
                 evaluations[cand.symbol]["flags"] = flags
                 events = event_map.get(cand.symbol, [])
                 evaluations[cand.symbol]["events"] = events
-                analysis = {
-                    "summary": _reason(cand, regime_action),
-                    "kind": "rule_based",
-                    "ai_summary": None,
-                    "ai_summary_status": "unavailable_no_validated_narrative_model",
-                    "limitations": [
-                        "Rule-based explanation is not an AI-generated narrative.",
-                        "Predictions are estimates, not guaranteed returns or verified win rates.",
-                    ],
-                }
+                analysis = _analysis(cand, regime_action)
                 s.add(
                     ScannerCandidate(
                         run_id=run_id,
@@ -641,8 +728,8 @@ class ScannerService:
                         reason=_reason(cand, regime_action),
                     )
                 )
-                self._log_predictions(s, cand, frame.index[-1].to_pydatetime())
             row = s.get(ScannerRun, run_id)
+            row.as_of = as_of
             data_codes = {
                 "no_data",
                 "stale_or_halted",
@@ -661,7 +748,7 @@ class ScannerService:
             )
             row.status = (
                 "failed"
-                if not any(len(f) for f in hist.frames.values())
+                if not symbols or not any(len(hist.frames.get(sym, [])) for sym in symbols)
                 else "partial"
                 if incomplete
                 else "succeeded"
@@ -697,6 +784,10 @@ class ScannerService:
                     ev["status"] in {"qualified", "published"} for ev in evaluations.values()
                 ),
             }
+            for ev in evaluations.values():
+                if ev["status"] == "eligible":
+                    ev["status"] = "no_setup"
+                    ev["reasons"].append("no_strategy_qualified")
             inputs = {
                 "evaluations": evaluations,
                 "benchmark_bars": _bars_document(hist.frames.get(benchmark)),
@@ -713,6 +804,14 @@ class ScannerService:
                     "statistics": statistics,
                     "universe": {k: v for k, v in scope.items() if k != "assets"},
                     "providers": hist.providers,
+                    "feed_types": hist.feed_types,
+                    "provider_usage_basis": (
+                        "process_http_counter_delta" if request_counts else "unavailable"
+                    ),
+                    "provider_requests": {
+                        name: count - requests_before.get(name, 0)
+                        for name, count in (request_counts() if request_counts else {}).items()
+                    },
                     "data_timestamp": self.calendar.session(last_session).close,
                     "data_kind": "synthetic" if hist.synthetic else "historical_completed_daily",
                     "data_freshness": "incomplete" if data_failures else "completed_session",
@@ -725,10 +824,9 @@ class ScannerService:
             )
             if row.status == "failed":
                 row.error = "No completed daily data available for the requested universe"
+            for cand in candidates:
+                self._log_predictions(s, cand, hist.frames[cand.symbol].index[-1].to_pydatetime())
             for sym, ev in evaluations.items():
-                if ev["status"] == "eligible":
-                    ev["status"] = "no_setup"
-                    ev["reasons"].append("no_strategy_qualified")
                 s.add(
                     ScannerEvaluation(
                         run_id=run_id, symbol=sym, status=ev["status"], snapshot=json_document(ev)
@@ -849,17 +947,25 @@ class ScannerService:
         out["candidates"] = self.candidates(run_id)
         return out
 
-    def symbol_history(self, symbol: str, limit: int = 100) -> list[dict[str, Any]]:
+    def symbol_history(
+        self, symbol: str, limit: int = 100, run_id: int | None = None
+    ) -> list[dict[str, Any]]:
         symbol = normalize_symbol(symbol)
         with self.db.session() as s:
-            rows = s.execute(
+            query = (
                 select(ScannerCandidate, ScannerRun.session_date)
                 .join(ScannerRun, ScannerRun.id == ScannerCandidate.run_id)
                 .where(ScannerCandidate.symbol == symbol.upper())
                 .order_by(ScannerRun.id.desc())
                 .limit(limit)
-            ).all()
-            return [{**candidate_dict(c), "session_date": d.isoformat()} for c, d in rows]
+            )
+            if run_id is not None:
+                query = query.where(ScannerRun.id <= run_id)
+            rows = s.execute(query).all()
+            return [
+                {**candidate_dict(c), "run_id": c.run_id, "session_date": d.isoformat()}
+                for c, d in rows
+            ]
 
     def evaluations(
         self, run_id: int, limit: int = 100, offset: int = 0, status: str | None = None
@@ -871,7 +977,13 @@ class ScannerService:
             total = s.scalar(select(func.count()).select_from(q.subquery()))
             rows = s.scalars(q.order_by(ScannerEvaluation.symbol).limit(limit).offset(offset))
             return {
-                "items": [{"symbol": r.symbol, **r.snapshot} for r in rows],
+                "items": [
+                    {
+                        "symbol": r.symbol,
+                        **{k: v for k, v in r.snapshot.items() if k != "input_bars"},
+                    }
+                    for r in rows
+                ],
                 "total": total,
                 "limit": limit,
                 "offset": offset,
@@ -880,6 +992,7 @@ class ScannerService:
     def status(self) -> dict[str, Any]:
         now = self.clock.now()
         d = self.calendar.local_date(now)
+        completed = self.calendar.last_completed_session(now)
         with self.db.session() as s:
             success = s.scalar(
                 select(ScannerRun)
@@ -894,12 +1007,188 @@ class ScannerService:
                 else "closed"
                 if self.calendar.is_session(d)
                 else "holiday_or_weekend",
-                "last_completed_session": self.calendar.last_completed_session(now).isoformat(),
+                "last_completed_session": completed.isoformat(),
+                "data_freshness": (
+                    "unavailable"
+                    if latest is None
+                    else "stale"
+                    if latest.session_date != completed
+                    else (latest.audit or {}).get("data_freshness", "unavailable")
+                ),
                 "last_successful_scan": run_dict(success) if success else None,
                 "last_run": run_dict(latest) if latest else None,
                 "analysis_only": True,
                 "execution_enabled": False,
             }
+
+    def recover(self, run_id: int, actor: str) -> dict[str, Any]:
+        """Explicitly close an abandoned job, never silently steal an active run."""
+        cfg = self.get_config()
+        with self.db.session() as s:
+            row = s.get(ScannerRun, run_id, with_for_update=True)
+            if row is None:
+                raise LookupError("scanner run not found")
+            if row.status != "running":
+                raise ValueError("only a running scan can be recovered")
+            if self.clock.now() - row.created_at < timedelta(hours=cfg.abandoned_after_hours):
+                raise ValueError("scan is not old enough to be considered abandoned")
+            row.status = "failed"
+            row.error = "Administrator marked interrupted scan abandoned; explicitly rerun"
+            row.finished_at = self.clock.now()
+            AuditRepository(s).record(
+                actor, "scanner.recovered", self.clock.now(), details={"run_id": run_id}
+            )
+            return run_dict(row)
+
+    def _notify(self, run: dict[str, Any]) -> None:
+        audit = run.get("audit") or {}
+        statistics = audit.get("statistics") or {}
+        day = run["session_date"]
+        if statistics.get("insufficient_data"):
+            safe_emit(
+                self.events,
+                EventKind.MARKET_DATA_FAILURE,
+                "Scanner data coverage incomplete",
+                f"{statistics['insufficient_data']} securities had missing, stale or invalid data.",
+                details={"run_id": run["id"]},
+                dedup_key=f"scanner-data:{day}",
+                dedup_forever=True,
+            )
+        if run["exclusions"].get("risk_rejected"):
+            safe_emit(
+                self.events,
+                EventKind.SCANNER_RISK_FAILURE,
+                "Scanner risk rejections",
+                f"{run['exclusions']['risk_rejected']} setups rejected by reference-account risk.",
+                dedup_key=f"scanner-risk:{day}",
+                dedup_forever=True,
+            )
+        with self.db.session() as s:
+            prior = s.scalar(
+                select(ScannerRun.id)
+                .where(
+                    ScannerRun.id < run["id"],
+                    ScannerRun.session_date < day,
+                    ScannerRun.status.in_(["succeeded", "partial"]),
+                )
+                .order_by(ScannerRun.id.desc())
+                .limit(1)
+            )
+        if prior is None:
+            return
+        previous = {c["symbol"]: c["rank"] for c in self.candidates(prior)}
+        threshold = self.get_config().significant_rank_change
+        changes = [
+            f"{c['symbol']}: {previous[c['symbol']]} -> {c['rank']}"
+            for c in run["candidates"]
+            if c["symbol"] in previous and abs(previous[c["symbol"]] - c["rank"]) >= threshold
+        ]
+        if changes:
+            safe_emit(
+                self.events,
+                EventKind.SCANNER_RANK_CHANGE,
+                "Significant scanner ranking changes",
+                "; ".join(changes),
+                dedup_key=f"scanner-rank:{day}",
+                dedup_forever=True,
+            )
+
+    def performance(self) -> dict[str, Any]:
+        """Resolved model outcomes, never substitute score/rank for realized performance."""
+        with self.db.session() as s:
+            predictions = list(
+                s.scalars(
+                    select(PredictionLog)
+                    .where(PredictionLog.evaluated_at.is_not(None))
+                    .order_by(PredictionLog.id.desc())
+                    .limit(10000)
+                )
+            )
+        direction = [
+            p
+            for p in predictions
+            if p.target == "direction" and p.calibrated and p.actual is not None
+        ]
+        brier = (
+            sum((p.value - p.actual) ** 2 for p in direction) / len(direction)
+            if direction
+            else None
+        )
+        return {
+            "model_accuracy": {
+                "status": "available" if direction else "unavailable_no_resolved_predictions",
+                "observations": len(direction),
+                "brier_score": brier,
+                "source": "resolved_prediction_logs",
+                "maximum_observations": 10000,
+            },
+            "strategy_performance": {
+                "status": "unavailable_no_executed_scanner_trades",
+                "reason": "Scanner is analysis-only; candidate ranks are not realized returns.",
+            },
+        }
+
+    def replay(self, run_id: int) -> dict[str, Any]:
+        """Verify archived inputs, technicals and scores without contacting a provider."""
+        import pandas as pd
+
+        with self.db.session() as s:
+            row = s.get(ScannerRun, run_id)
+            if row is None:
+                raise LookupError("scanner run not found")
+            audit = row.audit
+            evaluations = {
+                r.symbol: r.snapshot
+                for r in s.scalars(
+                    select(ScannerEvaluation)
+                    .where(ScannerEvaluation.run_id == run_id)
+                    .order_by(ScannerEvaluation.symbol)
+                )
+            }
+        inputs = {
+            "evaluations": evaluations,
+            "benchmark_bars": audit["benchmark_bars"],
+            "config": audit["scanner_config"],
+            "strategies": audit["strategy_versions"],
+            "regime": audit["regime_snapshot"],
+        }
+        actual_hash = hashlib.sha256(
+            json.dumps(inputs, sort_keys=True, allow_nan=False).encode()
+        ).hexdigest()
+        errors = [] if actual_hash == audit["input_sha256"] else ["input_fingerprint_mismatch"]
+
+        def frame(records):
+            f = pd.DataFrame(records)
+            if len(f):
+                f.index = pd.DatetimeIndex(pd.to_datetime(f.pop("ts"), utc=True), name="ts")
+            return f
+
+        benchmark = frame(audit["benchmark_bars"])
+        for symbol, ev in evaluations.items():
+            packed = ev["input_bars"]
+            raw = zlib.decompress(base64.b64decode(packed["data"]))
+            if hashlib.sha256(raw).hexdigest() != packed["sha256"]:
+                errors.append(f"{symbol}:bar_fingerprint_mismatch")
+                continue
+            bars = frame(json.loads(raw))
+            if "indicators" in ev:
+                recomputed = snapshot(bars, benchmark["close"])
+                if json_document(recomputed) != ev["indicators"]:
+                    errors.append(f"{symbol}:indicator_mismatch")
+            if "candidate_input" in ev:
+                c = Candidate(**ev["candidate_input"])
+                score([c], audit["scanner_config"]["weights"])
+                if c.score != ev["score"] or c.scoring_explanation != ev["scoring"]:
+                    errors.append(f"{symbol}:score_mismatch")
+        return {
+            "run_id": run_id,
+            "verified": not errors,
+            "errors": errors,
+            "input_sha256": actual_hash,
+            "symbols": len(evaluations),
+            "scope": "archived_input_integrity_technical_and_objective_scoring",
+            "limitations": "Does not retrain artifacts or assert historical universe coverage.",
+        }
 
 
 def _empty():
@@ -979,3 +1268,38 @@ def _model_versions(s: Any, candidates: list[Candidate]) -> list[dict[str, Any]]
         }
         for m in s.scalars(select(MLModel).where(MLModel.id.in_(ids)).order_by(MLModel.id))
     ]
+
+
+def _compressed_bars(frame: Any) -> dict[str, Any]:
+    raw = json.dumps(_bars_document(frame), sort_keys=True, allow_nan=False).encode()
+    return {
+        "encoding": "base64_zlib_json",
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "data": base64.b64encode(zlib.compress(raw)).decode("ascii"),
+    }
+
+
+def _analysis(cand: Candidate, regime: dict[str, Any] | None) -> dict[str, Any]:
+    horizons = (cand.forecast or {}).get("horizons", [])
+    usable = [h for h in horizons if h.get("expected_return") is not None]
+    narrative = (
+        " ".join(
+            f"The validated {h['horizon']}-session return model estimates "
+            f"{h['expected_return']:+.2%}, not a guaranteed outcome."
+            for h in usable
+        )
+        or None
+    )
+    return {
+        "summary": _reason(cand, regime),
+        "kind": "rule_based_with_model_outputs",
+        "ai_summary": narrative,
+        "ai_summary_status": "available" if narrative else "unavailable_no_validated_models",
+        "generation_method": "deterministic_rendering_of_validated_model_predictions",
+        "limitations": [
+            "Technical explanation is rule-based. Model commentary renders numerical AI outputs; "
+            "no language model or independent narrative validation is configured.",
+            "Probabilities estimate positive return, not target-before-stop success.",
+            "Predictions are estimates, not guaranteed returns or verified win rates.",
+        ],
+    }

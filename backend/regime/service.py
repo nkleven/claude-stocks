@@ -58,8 +58,17 @@ class RegimeService:
         indexes = list(dict.fromkeys([cfg.primary_index, *u.market_indexes]))
         with self.db.session() as s:
             hist = load_daily(
-                s, self.config, [*indexes, *u.symbols, *u.sector_etfs], as_of, LOOKBACK_BARS
+                s, self.config, [*indexes, *u.symbols, *u.sector_etfs, "VIX"], as_of, LOOKBACK_BARS
             )
+        expected = self.calendar.last_completed_session(as_of)
+        stale = [
+            symbol
+            for symbol, frame in hist.frames.items()
+            if not len(frame)
+            or self.calendar.local_date(frame.index[-1].to_pydatetime()) != expected
+        ]
+        for symbol in stale:
+            del hist.frames[symbol]
         result = evaluate(
             RegimeInputs(
                 indexes={k: hist.closes(k) for k in indexes if k in hist.frames},
@@ -70,6 +79,18 @@ class RegimeService:
             cfg.weights,
         )
         action = policy_for(result.regime, cfg)
+        vix = hist.closes("VIX")
+        benchmark = hist.closes(cfg.primary_index)
+        result.details["vix"] = float(vix.iloc[-1]) if len(vix) else None
+        result.details["vix_status"] = "completed_daily" if len(vix) else "unavailable"
+        result.details["stale_symbols"] = stale
+        result.details["sector_relative_strength_20"] = {
+            symbol: float(
+                (close.iloc[-1] / close.iloc[-21]) / (benchmark.iloc[-1] / benchmark.iloc[-21]) - 1
+            )
+            for symbol in u.sector_etfs
+            if len(close := hist.closes(symbol)) >= 21 and len(benchmark) >= 21
+        }
         info = {
             "synthetic_data": hist.synthetic,
             "missing_symbols": hist.missing,
@@ -80,6 +101,10 @@ class RegimeService:
             },
         }
         return result, info
+
+    def snapshot(self, as_of: datetime | None = None) -> dict[str, Any]:
+        result, info = self.compute(as_of)
+        return {**result.to_dict(), **info}
 
     def record(self, as_of: datetime | None = None, actor: str = "system") -> dict[str, Any]:
         """Compute and store the regime for the last completed session (idempotent)."""
@@ -148,9 +173,11 @@ class RegimeService:
         try:
             result, _ = self.compute(as_of)
             regime, reasons = result.regime, list(result.reasons)
+            evidence = result.to_dict()
         except Exception as exc:
             log.exception("regime computation failed; applying the unknown-regime policy")
             regime, reasons = Regime.UNKNOWN, [f"regime computation failed: {exc}"]
+            evidence = {"details": {}, "components": {}, "score": None}
         action = policy_for(regime, cfg)
         return {
             "regime": regime.value,
@@ -158,4 +185,5 @@ class RegimeService:
             "exposure_multiplier": action.exposure_multiplier,
             "exit_positions": action.exit_positions,
             "reasons": reasons,
+            "evidence": evidence,
         }

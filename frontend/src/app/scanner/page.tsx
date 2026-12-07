@@ -90,10 +90,11 @@ function Candidate({ symbol, runId, close }: { symbol: string; runId: number; cl
           <JsonDetails title="Forecast features" value={c.forecast?.features} />
           <h3>Ranking movements</h3>
           <p className="note">Historical ranks are not returns, resolved outcomes, or evidence of predictive accuracy. Compare ranks within their own universe and run.</p>
-          <DataTable rows={c.history ?? []} rowKey={(h) => `${h.run_id}:${h.session_date ?? h.as_of}`} empty="No ranking history available." columns={[
+          <DataTable rows={(c.history ?? []).map((h, i, history) => ({ ...h, previousRank: history[i + 1]?.rank }))} rowKey={(h) => `${h.run_id}:${h.session_date ?? h.as_of}`} empty="No ranking history available." columns={[
             { key: "run", label: "Run", render: (h) => h.run_id ?? "unavailable" },
             { key: "session", label: "Session / as of", render: (h) => h.session_date ? sessionDate(h.session_date, { year: true }) : dateTime(h.as_of) },
             { key: "rank", label: "Rank", render: (h) => num(h.rank) },
+            { key: "change", label: "Rank change", render: (h) => h.rank == null || h.previousRank == null ? "Unavailable" : h.previousRank > h.rank ? `Improved ${h.previousRank - h.rank}` : h.previousRank < h.rank ? `Declined ${h.rank - h.previousRank}` : "Unchanged" },
             { key: "score", label: "Score", render: (h) => num(h.score, 2) },
             { key: "status", label: "Status", render: (h) => h.status ?? "unavailable" },
           ]} />
@@ -212,6 +213,8 @@ function RunView({ selection }: { selection: string }) {
           { key: "score", label: "Score", num: true, render: (c) => num(c.score, 2) },
           { key: "strategy", label: "Strategy", render: (c) => c.strategy ?? "Unavailable" },
           { key: "rs", label: "Relative strength", num: true, render: (c) => num(c.relative_strength, 3) },
+          { key: "rsi", label: "RSI 14", num: true, render: (c) => num(c.indicators?.rsi_14, 1) },
+          { key: "adx", label: "ADX 14", num: true, render: (c) => num(c.indicators?.adx_14, 1) },
           { key: "volume", label: "Volume ratio", num: true, render: (c) => num(c.volume_ratio, 2) },
           { key: "expected", label: "Expected return (5 sessions)", num: true, render: (c) => pct(c.expected_return) },
           { key: "up", label: "Probability up (5 sessions)", num: true, render: (c) => pct(c.probability_up) },
@@ -219,6 +222,9 @@ function RunView({ selection }: { selection: string }) {
           { key: "stop", label: "Stop", num: true, render: (c) => money(c.stop) },
           { key: "target", label: "Target", num: true, render: (c) => money(c.target) },
           { key: "rr", label: "Reward / risk", num: true, render: (c) => num(c.risk_reward, 2) },
+          { key: "shares", label: "Suggested shares", num: true, render: (c) => num(c.risk?.shares) },
+          { key: "value", label: "Position value", num: true, render: (c) => money(c.risk?.position_value) },
+          { key: "risk", label: "Dollar risk", num: true, render: (c) => money(c.risk?.dollar_risk) },
           { key: "holding", label: "Holding sessions", num: true, render: (c) => num(c.holding_sessions) },
           { key: "bar", label: "Bar timestamp", render: (c) => dateTime(c.bar_ts) },
           { key: "earnings", label: "Next earnings / sessions", render: (c) => `${sessionDate(c.earnings?.next_report_date, { year: true })} / ${num(c.earnings?.sessions_until)}` },
@@ -284,8 +290,19 @@ interface Backtest {
 
 function Performance() {
   const backtests = useApi<Backtest[]>("/api/v1/backtests?limit=20");
+  const performance = useApi<{
+    model_accuracy: { status: string; observations: number; brier_score: number | null };
+    strategy_performance: { status: string; reason: string };
+  }>(`${ROOT}/performance`);
   return <Panel title="Performance and validation">
-    <p className="note">Scanner performance unavailable; no resolved outcomes are provided by the scanner API. Ranking movement, scores and forecast probabilities are not realized returns or accuracy.</p>
+    <p className="note">Ranking movement, scores and forecast probabilities are not realized returns or accuracy. Scanner performance unavailable until outcomes resolve.</p>
+    <Loading loading={performance.loading} error={performance.error} />
+    {performance.data && <>
+      <p>Model outcome monitoring: {words(performance.data.model_accuracy.status)}.
+        {" "}Resolved calibrated predictions: {num(performance.data.model_accuracy.observations)}.
+        {" "}Brier score: {num(performance.data.model_accuracy.brier_score, 4)} (lower is better; not a win rate).</p>
+      <p>{performance.data.strategy_performance.reason}</p>
+    </>}
     <p>Existing strategy backtests below are separate simulations, not validation of scanner selections. No scanner win rate or return is inferred from them.</p>
     <Loading loading={backtests.loading} error={backtests.error} />
     <DataTable rows={backtests.data} rowKey={(b) => b.backtest_id} empty="No backtest results available." columns={[
@@ -305,7 +322,14 @@ function Performance() {
 export default function Scanner() {
   const session = useSession();
   const status = useApi<ScannerStatus>(`${ROOT}/status`, 60_000);
-  const regime = useApi<{ regime: string; details?: unknown; reasons?: string[] }>(`${ROOT}/market-regime`);
+  const regime = useApi<{
+    regime: string; reasons?: string[];
+    details?: {
+      index_trend?: Record<string, number | null>;
+      vix?: number | null;
+      breadth?: { pct_above_50?: number | null; measured?: number };
+    };
+  }>(`${ROOT}/market-regime`);
   const config = useApi<Record<string, unknown>>(`${ROOT}/config`);
   const [selection, setSelection] = useState("latest");
   const [revision, setRevision] = useState(0);
@@ -334,7 +358,6 @@ export default function Scanner() {
 
   return <div className="stack">
     <div className="page-head"><h1>DAILY MARKET SCANNER</h1></div>
-    <p className="note" role="status">WIP integration preview: scanner backend contracts are pending. This frontend has not been validated against an integrated scanner service; unavailable endpoints are reported below.</p>
     <p className="note">Analysis only. Daily historical / delayed data, not live brokerage quotes, paper execution, or trade recommendations. Execution is disabled. Forecasts are estimates; no order controls are available.</p>
     <Panel title="Scanner status" actions={<button onClick={status.reload}>Refresh status</button>}>
       <Loading loading={status.loading && !status.data} error={status.error} />
@@ -343,9 +366,18 @@ export default function Scanner() {
         <Tile label="Last completed session" value={sessionDate(status.data?.last_completed_session, { year: true })} />
         <Tile label="Last successful scan" value={status.data?.last_successful_scan ? `#${status.data.last_successful_scan.id}` : "None available"} sub={dateTime(status.data?.last_successful_scan?.finished_at)} />
         <Tile label="Last attempt" value={status.data?.last_run ? `#${status.data.last_run.id} ${status.data.last_run.status}` : "None available"} />
+        <Tile label="Current data freshness" value={words(status.data?.data_freshness ?? "unavailable")} />
       </div>
       {status.data && (status.data.execution_enabled !== false || status.data.analysis_only !== true) && <p role="alert" className="error">Unexpected scanner safety status. This dashboard does not enable execution.</p>}
       <p>Current market regime: {regime.data?.regime ?? "unknown"}</p>
+      <div className="grid tiles">
+        {["SPY", "QQQ", "IWM"].map((symbol) => {
+          const trend = regime.data?.details?.index_trend?.[symbol];
+          return <Tile key={symbol} label={`${symbol} trend`} value={trend == null ? "Unavailable" : trend > 0 ? "Positive" : trend < 0 ? "Negative" : "Neutral"} sub={trend == null ? undefined : `Trend score ${num(trend, 2)} (-1 to 1)`} />;
+        })}
+        <Tile label="VIX daily close" value={regime.data?.details?.vix == null ? "Unavailable" : num(regime.data.details.vix, 2)} />
+        <Tile label="Breadth above SMA50" value={pct(regime.data?.details?.breadth?.pct_above_50)} sub={`Configured universe sample: ${num(regime.data?.details?.breadth?.measured)} stocks; not exchange-wide breadth`} />
+      </div>
       <Loading loading={regime.loading} error={regime.error} />
       <p className="note">{regime.data?.reasons?.join("; ") || "No regime explanation available."} Current regime may differ from a historical scan snapshot.</p>
       <JsonDetails title="Current regime evidence" value={regime.data?.details} />

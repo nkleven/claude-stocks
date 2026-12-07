@@ -110,9 +110,16 @@ docs/          architecture, roadmap, risks, providers, strategies, backtesting,
 tests/         unit, integration, api
 ```
 
-## Daily scanner development
+## Daily US market scanner
 
-The next daily US market scanner milestone is **in progress, not complete**.
-See [design and implementation plan](docs/DAILY_SCANNER.md),
+The analysis-only `/scanner` dashboard publishes up to 20 objectively ranked
+setups with technicals, strategy explanations, reference-account sizing, events,
+forecast availability and historical audits. Manual and scheduled runs share
+completed-session validation and duplicate protection. Scanning never places orders.
+
+Provider-wide discovery must be configured; the default stored universe is
+explicitly reported as partial market coverage. Real-market/provider acceptance
+remains unverified, not evidence of profitability or readiness for live trading.
+See [setup and implementation](docs/DAILY_SCANNER.md),
 [objective scoring](docs/SCANNER_SCORING.md), and
-[validation evidence and blockers](docs/SCANNER_VALIDATION.md).
+[validation evidence and limitations](docs/SCANNER_VALIDATION.md).

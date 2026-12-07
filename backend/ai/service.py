@@ -989,11 +989,26 @@ class AIService:
         horizons: list[HorizonForecast] = []
         errors: dict[str, str] = {}
         features: dict[str, float] = {}
+        explanations: dict[str, Any] = {}
         for h in suite.horizons:
             preds: dict[str, dict[str, Any] | None] = {}
             for target in suite.targets:
                 try:
-                    preds[target] = self.predict(symbol, name=family(target, h), as_of=as_of)
+                    prediction = self.predict(symbol, name=family(target, h), as_of=as_of)
+                    model = prediction.get("model") or {}
+                    if (
+                        model.get("status") != "production"
+                        or not model.get("validation_passed")
+                        or any(
+                            model.get(key) is None or model[key] > as_of
+                            for key in ("created_at", "trained_as_of", "promoted_at")
+                        )
+                    ):
+                        raise ModelRegistryError(
+                            "model was not validated and in production at the decision time"
+                        )
+                    preds[target] = prediction
+                    explanations[family(target, h)] = prediction.get("explanation")
                     for name, f in (preds[target] or {}).get("features", {}).items():
                         features.setdefault(name, f["value"])
                 except LookupError:
@@ -1012,6 +1027,7 @@ class AIService:
                 "available": any(f.model_ids for f in horizons),
                 # Model inputs at the decision bar (logged with predictions for drift checks).
                 "features": features,
+                "explanations": explanations,
                 "errors": errors,
                 "disclaimer": DISCLAIMER,
             }

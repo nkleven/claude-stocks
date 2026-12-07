@@ -80,6 +80,7 @@ class ProviderHTTPClient:
         self.limiter = TokenBucket(rate_per_minute, monotonic=monotonic, sleep=sleep)
         self._sleep = sleep
         self._jitter = jitter
+        self.request_count = 0
         self._client = httpx.Client(
             base_url=base_url,
             headers={"User-Agent": "ai-trading-system/0.1", **(headers or {})},
@@ -123,6 +124,7 @@ class ProviderHTTPClient:
         attempt = 0
         while True:
             self.limiter.acquire()
+            self.request_count += 1
             try:
                 response = self._client.get(url, params=params)
             except httpx.HTTPError as exc:

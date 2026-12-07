@@ -14,7 +14,8 @@
 
 Every job is recorded (``worker_runs`` / ``reconciliations``) and a job that
 completed for its slot is not run again, so a restarted worker picks up where
-the last one stopped. A failed job is retried after ``RETRY_AFTER``. Orders are
+the last one stopped. Failed jobs are retried after ``RETRY_AFTER``, except a
+completed failed scanner evaluation (which requires an explicit rerun). Orders are
 sent only while this process holds the leader lock; losing it stops submissions
 at once (the cycle's ``can_submit`` check).
 """
@@ -99,6 +100,14 @@ class TradingWorker:
             if repo.done(self.mode, kind, slot) is not None:
                 return False
             last = repo.latest(self.mode, kind)
+            if (
+                kind == "market_analysis"
+                and last is not None
+                and last.slot == slot
+                and last.finished_at is not None
+                and last.summary.get("scanner_status") == "failed"
+            ):
+                return False
             return not (
                 last is not None and last.slot == slot and now - last.started_at < RETRY_AFTER
             )
@@ -141,6 +150,7 @@ class TradingWorker:
             if (
                 any(x is not None for x in (self.regime, self.scanner, self.monitor))
                 and now >= ingest_at
+                and now >= self.calendar.session(d).close
                 and self._ingested(ingest_at)
                 and self._due("market_analysis", ingest_at, now)
             ):
@@ -166,12 +176,17 @@ class TradingWorker:
             }
         if out.get("status") == "failed":
             kind = EventKind.PROVIDER_FAILURE if name == "ingestion" else EventKind.JOB_FAILURE
+            follow_up = (
+                "The scanner evaluation is complete; review its diagnostics and explicitly "
+                "rerun after correcting its inputs."
+                if out.get("scanner_status") == "failed"
+                else f"It is retried in {int(RETRY_AFTER.total_seconds() // 60)} minutes."
+            )
             safe_emit(
                 self.events,
                 kind,
                 f"Worker job failed: {name}",
-                f"The {name} job failed ({self.mode}); it is retried in "
-                f"{int(RETRY_AFTER.total_seconds() // 60)} minutes.\n"
+                f"The {name} job failed ({self.mode}). {follow_up}\n"
                 f"Error: {out.get('error') or 'see the job record'}\n"
                 f"Record: worker run {out.get('run_id', '-')}",
                 details={k: v for k, v in out.items() if k != "job"},
@@ -223,20 +238,17 @@ class TradingWorker:
             row.summary = summary
             row.error = error
             row.finished_at = self.clock.now()
-        return {"status": status, "run_id": run_id, **({"error": error} if error else {})}
+        return {
+            "status": status,
+            "run_id": run_id,
+            **({"error": error} if error else {}),
+            **(
+                {"scanner_status": summary["scanner_status"]} if "scanner_status" in summary else {}
+            ),
+        }
 
     def _ingest(self, d: date, slot: datetime) -> dict[str, Any]:
-        universe = self.config.universe
-        symbols = list(
-            dict.fromkeys(
-                [
-                    *universe.symbols,
-                    universe.benchmark,
-                    *universe.market_indexes,
-                    *universe.sector_etfs.values(),
-                ]
-            )
-        )
+        symbols = self.config.universe.all_symbols()
 
         def work() -> tuple[str, dict[str, Any]]:
             result = self.ingestion.ingest_bars(
@@ -286,12 +298,18 @@ class TradingWorker:
                 run = self.scanner.run(triggered_by="worker")
                 summary["scanner_run_id"] = run["id"]
                 summary["candidates"] = run["candidate_count"]
+                summary["scanner_status"] = run["status"]
+                if run["status"] == "failed":
+                    status = "failed"
+                elif run["status"] != "succeeded" and status != "failed":
+                    status = "partial"
             if self.monitor is not None:
                 try:
                     summary["model_monitoring"] = self.monitor.run()
                 except Exception as exc:
                     log.exception("model monitoring failed")
-                    status = "partial"
+                    if status != "failed":
+                        status = "partial"
                     summary["monitoring_error"] = redact(f"{type(exc).__name__}: {exc}")[:500]
             return status, summary
 

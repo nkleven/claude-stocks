@@ -26,6 +26,10 @@ class EventKind(StrEnum):
     PARTIAL_FILL = "partial_fill"  # an order is partly filled
     MARKET_DATA_FAILURE = "market_data_failure"  # stale/missing data blocked a decision
     MODEL_DRIFT = "model_drift"  # a production model's inputs or calibration drifted
+    SCANNER_COMPLETED = "scanner_completed"
+    SCANNER_RANK_CHANGE = "scanner_rank_change"
+    SCANNER_FAILURE = "scanner_failure"
+    SCANNER_RISK_FAILURE = "scanner_risk_failure"
     TEST = "test"
 
 
@@ -56,6 +60,10 @@ DEFAULT_SEVERITY: dict[EventKind, Severity] = {
     EventKind.PARTIAL_FILL: Severity.INFO,
     EventKind.MARKET_DATA_FAILURE: Severity.WARNING,
     EventKind.MODEL_DRIFT: Severity.WARNING,
+    EventKind.SCANNER_COMPLETED: Severity.INFO,
+    EventKind.SCANNER_RANK_CHANGE: Severity.INFO,
+    EventKind.SCANNER_FAILURE: Severity.WARNING,
+    EventKind.SCANNER_RISK_FAILURE: Severity.WARNING,
     EventKind.TEST: Severity.INFO,
 }
 
@@ -70,13 +78,24 @@ class EventSink(Protocol):
         severity: Severity | None = None,
         details: dict[str, Any] | None = None,
         dedup_key: str | None = None,
+        dedup_forever: bool = False,
     ) -> Any: ...
 
 
 class NullSink:
     """Discards events (tests and processes without notifications)."""
 
-    def emit(self, kind, title, body, *, severity=None, details=None, dedup_key=None) -> None:
+    def emit(
+        self,
+        kind,
+        title,
+        body,
+        *,
+        severity=None,
+        details=None,
+        dedup_key=None,
+        dedup_forever=False,
+    ) -> None:
         return None
 
 

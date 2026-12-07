@@ -54,6 +54,7 @@ function detail(body: unknown, fallback: string): string {
   if (body && typeof body === "object" && "detail" in body) {
     const d = (body as { detail: unknown }).detail;
     if (typeof d === "string") return d;
+    if (d && typeof d === "object" && "message" in d && typeof d.message === "string") return d.message;
     if (Array.isArray(d)) return d.map((x) => (x as { msg?: string }).msg ?? "invalid").join("; ");
   }
   return fallback;

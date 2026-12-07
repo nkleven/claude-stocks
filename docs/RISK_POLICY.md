@@ -148,7 +148,7 @@ monitor). Severity defaults are in `backend/core/events.py`.
 
 ## Daily scanner reference-account previews
 
-The daily scanner extension is work in progress. Its risk preview calls the
+The daily scanner risk preview calls the
 pure independent RiskEngine with an explicitly hypothetical empty cash account
 (default reference equity $20,000) and next-session time. It does not read a live
 account, mint an approval, place an order or modify risk limits. Each candidate
@@ -158,4 +158,15 @@ Spread and slippage allowances reduce quantity; actual gaps can exceed modeled
 losses. Stops do not guarantee fill prices. All real account holdings, aggregate
 risk, daily loss, drawdown, controls, current quotes and tradability must pass
 the normal independent execution checks before any separately authorized order.
-See [SCANNER_VALIDATION.md](SCANNER_VALIDATION.md) for incomplete validation.
+Publication requires the configured nominal reward/risk minimum (initially 2)
+and positive cost-adjusted reward/risk; both are retained. The objective scoring
+category uses cost-adjusted reward/risk. The most restrictive independent sizing
+limit controls quantity. Unknown spreads use the configured maximum allowance,
+not an invented quote. A zero-share or rejected preview cannot be published.
+
+These are not actual-account approvals. The preview assumes no existing
+positions, losses or drawdown, so account-level position count/aggregate risk
+are not allocation advice for the full list. Existing execution limits remain
+unchanged: 0.5% trade risk, 5 positions, 2% aggregate open risk, 1.5% daily loss,
+8% drawdown and 20% position exposure under the default policy.
+See [SCANNER_VALIDATION.md](SCANNER_VALIDATION.md) for validation limitations.

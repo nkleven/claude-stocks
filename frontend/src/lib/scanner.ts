@@ -112,6 +112,7 @@ export interface ScanRun {
 
 export interface ScannerStatus {
   market_status: string;
+  data_freshness?: string;
   last_completed_session: string | null;
   last_successful_scan: ScanRun | null;
   last_run: ScanRun | null;

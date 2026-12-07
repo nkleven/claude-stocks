@@ -1,6 +1,6 @@
 # Daily scanner scoring
 
-Status: implementation in progress; not approved for trading or production.
+Implemented and deterministically tested; scores are not probabilities of profit.
 
 The configured daily scoring path uses eight categories totaling 100 points.
 Each raw fraction is clipped to [0, 1] and multiplied by its configured maximum.
@@ -24,7 +24,7 @@ The daily service supplies `ScannerConfig.weights` explicitly, selecting the
 objective scoring path. Historical Phase 9 scores are not comparable to the new
 `objective-2` scores.
 
-The proposed default quality threshold is 60 points and nominal reward/risk
+The default quality threshold is 60 points and nominal reward/risk
 at least 2. Costs must leave positive reward/risk. The independent risk engine
 may reject a setup even if its score passes. No threshold is lowered to fill
 20 rows. Cost-adjusted reward/risk is shown separately from nominal reward/risk.

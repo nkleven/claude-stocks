@@ -1,51 +1,86 @@
 # Scanner validation evidence
 
-## Status: incomplete and blocked
+## Status and boundaries
 
-This branch is work in progress, not the completed daily scanner milestone.
-Do not deploy it or rely on its candidate output. No live-trading switch or
-independent risk limit has been changed. No brokerage order was submitted.
+The implementation is integrated and automatically tested, but **real-market
+acceptance remains unverified**. No live-trading switch or independent risk
+limit was changed. No brokerage order was submitted.
 
-## Evidence obtained
+Persistence, API, worker and dashboard integration are exercised, not merely
+proposed. This does not substitute for external provider validation.
 
-- Original backend baseline: **906 passed, 10 skipped**. Skipped tests require
-  PostgreSQL or Redis infrastructure.
-- Original frontend baseline: **25 passed**, TypeScript checking passed.
-- Focused screening, indicator, strategy, objective scoring and risk-preview
-  phase: **217 passed** before persistence integration.
-- Independent provider/universe/ingestion contribution: **51 passed**; its Ruff
-  checks and formatting passed. The application container does not yet wire
-  the new universe service into the scanner.
-- Integrated persistence check initially exposed a migration constraint-name
-  error and expected architecture/legacy-fixture changes. These were addressed.
-- The next persistence check exposed pandas timestamp JSON serialization.
-  Conversion was changed to the existing `json_document` helper.
-- **The required integration-test rerun was denied by Assisted Permissions.**
-  It was not retried through another command, tool or agent.
-- Python syntax compilation of the modified scanner, configuration and models
-  passed after that correction. Syntax checking does not prove behavior.
-- Ruff checks and formatting of the parent-owned scanner changes passed.
-- Independent dashboard contribution: **10 scanner tests passed**, **35 total
-  frontend tests passed**, TypeScript checking and production build passed.
-  The page displays an explicit work-in-progress/backend-integration warning;
-  mocked frontend contracts do not prove the actual API integration works.
+## Automated evidence
 
-## Remaining acceptance work
+- Original backend baseline: **906 passed, 10 skipped**.
+- Final integrated backend regression: **983 passed, 10 skipped**.
+  Infrastructure-dependent tests require
+  PostgreSQL/Redis/pg_dump and are not represented as passing.
+- Real-engine synthetic workflow and scanner API/worker tests: **51 passed**.
+- AI registry/service tests including point-in-time production checks:
+  **23 passed**.
+- Frontend: **35 passed**; TypeScript check and Next.js production build passed,
+  including `/scanner`.
+- Ruff lint/format checks passed.
+- SQLite migration 0012 upgrade, downgrade to 0011, re-upgrade and Alembic
+  metadata consistency check passed.
 
-Revalidate persistence, migration upgrade/downgrade and concurrency; integrate
-universe preparation in the application container; complete scanner API and
-worker completeness propagation; verify dashboard against the real API;
-implement and verify notification/ranking-change handling; run full regression.
-The provider and frontend contributions have independent validation evidence
-reported in the pull request where available.
+Focused phase suites also cover provider pagination and account-eligibility
+facts, missing/stale/invalid bars, causal indicators, all four strategy quality
+gates, exact scoring categories, independent risk caps, configurable unknown
+facts, earnings session counting, partial failures, recovery, immutable input
+fingerprints/replay, and 1,000-symbol history loading in four bounded queries.
 
-No historical real-market fixture has been independently validated for this
-milestone. Deterministic generated fixtures are labeled synthetic, not historical
-market evidence. There is no validated AI narrative generator configured; the
-scanner explicitly reports that summary capability unavailable.
+`tests/api/test_scanner_workflow.py` runs actual container wiring, provider
+discovery and ingestion, indicator calculation, all four real strategy
+evaluators, risk sizing, ranking, database persistence and the authenticated
+candidate/detail contracts consumed by the dashboard. It verifies nonempty
+qualified output, risk eligibility, replay, zero order records, and no duplicate
+run/notification on an ordinary repeated request.
 
-Reproducibility requires the stored completed daily input bars, listing and
-event facts, exact scanner/trading configuration, strategy versions/parameter
-hashes, regime snapshot, and exact signed model artifacts. The new evaluation
-records retain inputs and diagnostics, but end-to-end replay has not yet been
-verified. Today's listing metadata cannot reconstruct a historical universe.
+The scheduled test uses the real worker, ingestion, regime and scanner; its
+trading stub has no brokerage interface. It verifies completed-session results,
+reuse by a subsequent manual API request, no repeated analysis job, stale
+status after the next completed session, and zero orders.
+
+Frontend tests independently exercise rendering, sorting/filtering, history,
+detail charts, scoring/risk/event limitations, missing data, partial/failed
+runs, authentication role controls and manual requests. They use mocked HTTP
+responses; no browser-to-live-provider result is claimed.
+
+## Reproducibility
+
+Deterministic fixtures have fixed timestamps, seeded or explicit OHLCV paths,
+and provider names beginning `synthetic`. They are **not historical market
+results**, recommendations or evidence of predictive performance.
+Repeated fixtures/configuration produce identical ranking and scoring.
+Explicit reruns preserve prior rows. Tampering fails archived-input verification.
+
+Archived bars, listing/event decisions, configuration, regime and exact
+strategy/model versions support auditability. Offline replay verifies input
+hashes and recomputes technicals and objective scoring. It does not retrain
+models, prove historical membership, or replace retention of signed artifacts.
+Model walk-forward/calibration/random-state conventions remain in the existing
+AI framework; no nondeterministic language model is called by scanning.
+
+## External acceptance still required
+
+Public Stooq and Yahoo historical-data retrieval attempts failed DNS resolution
+in this environment. No substitute data was invented or mislabeled. Before
+operational acceptance:
+
+1. Run against licensed, independently checked historical bars, corporate-action
+   adjustments and a documented historical listing universe. Check sampled
+   indicators, event cutoffs and exact repeated-run results.
+2. Exercise full US provider discovery/coverage, quotas, runtime and brokerage
+   asset facts using configured credentials; confirm consolidated-vs-IEX volume.
+3. Execute PostgreSQL/Redis-dependent integration tests and deployment migration/
+   backup recovery with the actual infrastructure.
+4. Validate and promote real-data 2/5/10-session models through the existing
+   registry, then monitor out-of-sample calibration/outcomes. Missing models
+   currently remain unavailable. No prediction accuracy or profitability claim
+   is supported by synthetic fixtures.
+5. Verify configured event-feed coverage, actual SMTP delivery and a real browser
+   session against the deployed authenticated API.
+
+Until then, retain analysis-only use and treat the milestone as awaiting
+external data/operational acceptance, not production/live-trading approval.

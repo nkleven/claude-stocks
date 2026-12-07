@@ -13,12 +13,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 import pandas as pd
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.core.config import TradingConfig
 from backend.core.enums import Timeframe
 from backend.core.provenance import is_synthetic
-from backend.database.repositories.market import BarRepository, InstrumentRepository
+from backend.database.models import Instrument, PriceBar
 
 
 @dataclass
@@ -26,6 +27,7 @@ class DailyHistory:
     frames: dict[str, pd.DataFrame] = field(default_factory=dict)
     providers: dict[str, int] = field(default_factory=dict)
     missing: list[str] = field(default_factory=list)
+    feed_types: dict[str, int] = field(default_factory=dict)
 
     @property
     def synthetic(self) -> bool:
@@ -47,22 +49,45 @@ def load_daily(
 ) -> DailyHistory:
     """The most recent ``limit`` daily bars of each symbol available at ``as_of``."""
     out = DailyHistory()
-    instruments, bars = InstrumentRepository(s), BarRepository(s)
-    adj = config.data.bar_adjustment
-    for symbol in dict.fromkeys(symbols):
-        inst = instruments.get(symbol)
-        if inst is None:
-            out.missing.append(symbol)
-            continue
-        frame = bars.get_frame(inst.id, Timeframe.DAY_1, adj, as_of=as_of, limit=limit)
-        if len(frame) == 0:
-            out.missing.append(symbol)
-            continue
-        for col in ("open", "high", "low", "close", "volume"):
-            frame[col] = frame[col].astype(float)
-        out.frames[symbol] = frame
-        for provider, n in bars.provider_counts(
-            inst.id, Timeframe.DAY_1, adj, start=frame.index[0].to_pydatetime(), as_of=as_of
-        ).items():
-            out.providers[provider] = out.providers.get(provider, 0) + n
+    requested = list(dict.fromkeys(symbols))
+    columns = ["open", "high", "low", "close", "volume", "vwap", "trade_count", "available_at"]
+    # Bounded batches avoid N+1 queries and do not load unlimited history per symbol.
+    for offset in range(0, len(requested), 250):
+        batch = requested[offset : offset + 250]
+        ranked = (
+            select(
+                Instrument.symbol,
+                PriceBar.ts,
+                PriceBar.provider,
+                PriceBar.feed_type,
+                *[getattr(PriceBar, col) for col in columns],
+                func.row_number()
+                .over(partition_by=PriceBar.instrument_id, order_by=PriceBar.ts.desc())
+                .label("position"),
+            )
+            .join(Instrument, Instrument.id == PriceBar.instrument_id)
+            .where(
+                Instrument.symbol.in_(batch),
+                PriceBar.timeframe == Timeframe.DAY_1.value,
+                PriceBar.adjustment == config.data.bar_adjustment.value,
+                PriceBar.available_at <= as_of,
+            )
+            .subquery()
+        )
+        groups: dict[str, list] = {}
+        for row in s.execute(
+            select(ranked).where(ranked.c.position <= limit).order_by(ranked.c.symbol, ranked.c.ts)
+        ).mappings():
+            groups.setdefault(row["symbol"], []).append(row)
+            for key, counts in (("provider", out.providers), ("feed_type", out.feed_types)):
+                counts[row[key]] = counts.get(row[key], 0) + 1
+        for symbol, rows in groups.items():
+            frame = pd.DataFrame(
+                {col: [row[col] for row in rows] for col in columns},
+                index=pd.DatetimeIndex([row["ts"] for row in rows], name="ts"),
+            )
+            for col in ("open", "high", "low", "close", "volume"):
+                frame[col] = frame[col].astype(float)
+            out.frames[symbol] = frame
+    out.missing = [symbol for symbol in requested if symbol not in out.frames]
     return out

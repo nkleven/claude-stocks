@@ -50,7 +50,7 @@ def preview(
     per_share = effective_entry - effective_stop
     effective_rr = (target * (1 - cost_pct) - effective_entry) / per_share
     equity = cfg.reference_equity
-    next_day = calendar.next_session(calendar.last_completed_session(as_of))
+    next_day = calendar.next_session(calendar.local_date(as_of))
     session = calendar.session(next_day)
     hypothetical = session.open + timedelta(minutes=15)
     portfolio = PortfolioState(
@@ -103,6 +103,7 @@ def preview(
         "eligible": decision.approved and not reasons,
         "basis": "hypothetical_empty_reference_account",
         "execution_approved": False,
+        "hypothetical_submission_at": hypothetical.isoformat(),
         "reference_equity": equity,
         "entry": entry,
         "stop": stop,
