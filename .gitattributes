@@ -1,0 +1,2 @@
+# Scripts run inside Linux containers: a CRLF shebang makes them fail to execute.
+*.sh text eol=lf

@@ -13,6 +13,8 @@ COPY pyproject.toml README.md ./
 COPY backend ./backend
 # Optional: behind a TLS-intercepting proxy, pass its CA bundle as a build secret:
 #   docker build --secret id=pip_ca,src=/path/to/ca.crt -f docker/Dockerfile .
+# Optional: a package mirror, e.g. --build-arg PIP_INDEX_URL=https://mirror.example/pypi/simple/
+ARG PIP_INDEX_URL
 RUN --mount=type=secret,id=pip_ca,required=false \
     if [ -f /run/secrets/pip_ca ]; then export PIP_CERT=/run/secrets/pip_ca; fi; \
     pip wheel --wheel-dir /wheels .

@@ -8,6 +8,8 @@ WORKDIR /app
 COPY frontend/package.json frontend/package-lock.json frontend/.npmrc ./
 # Optional: behind a TLS-intercepting proxy, pass its CA bundle as a build secret:
 #   --secret id=npm_ca,src=/path/to/ca.crt
+# Optional: a package mirror, e.g. --build-arg NPM_CONFIG_REGISTRY=https://mirror.example/npm/
+ARG NPM_CONFIG_REGISTRY
 RUN --mount=type=secret,id=npm_ca,required=false \
     if [ -f /run/secrets/npm_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/npm_ca; fi; \
     npm ci --no-audit --no-fund
