@@ -185,6 +185,13 @@ def test_daily_reports(sim):
     assert r.status_code == 200 and r.json()["orders"]["total"] >= 1
     assert client.get(f"{T}/reports/{day}", headers=viewer).json()["session_date"] == day
     assert client.get(f"{T}/reports", headers=viewer).json()[0]["session_date"] == day
+    week = client.get(f"{T}/reports/period/weekly?on={day}", headers=viewer)
+    assert week.status_code == 200 and week.json()["start_date"] == "2024-07-08"
+    assert week.json()["orders"]["total"] >= 1 and week.json()["mode"] == "paper"
+    month = client.get(f"{T}/reports/period/monthly", headers=viewer).json()
+    assert month["start_date"] == "2024-07-01"
+    assert client.get(f"{T}/reports/period/daily", headers=viewer).status_code == 422
+    assert client.get(f"{T}/reports/period/weekly").status_code == 401
 
 
 def test_live_gate_endpoints(sim):

@@ -480,6 +480,13 @@ def test_cli_trading(env, tmp_path, monkeypatch):
     assert json.loads(r.stdout)["session_date"] == "2024-07-13"
     r = runner.invoke(app, ["trade", "report", "--date", "2024-07-20", "--generate"])
     assert r.exit_code == 1 and "future" in r.stderr
+    r = runner.invoke(app, ["trade", "period-report", "--period", "monthly"])
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["start_date"] == "2024-07-01"
+    r = runner.invoke(app, ["trade", "period-report", "--text", "--date", "2024-07-10"])
+    assert r.exit_code == 0 and "Week 2024-07-08 to 2024-07-14" in r.stdout
+    r = runner.invoke(app, ["trade", "period-report", "--period", "yearly"])
+    assert r.exit_code == 2
 
     live = json.loads(runner.invoke(app, ["live", "status"]).stdout)
     assert live["live_orders_allowed"] is False and live["track_record"]["trading_days"] == 0

@@ -68,7 +68,8 @@ Your steps:
 
 ## 3. Market data failure (`market_data_failure`)
 No entry or exit decision is made for a symbol with missing or stale bars. No
-prediction is produced (the forecast returns *unavailable*, not a guess).
+prediction is produced: the forecast reports the quantity as missing (null)
+rather than guessing.
 Positions keep their broker stops.
 1. `trading coverage`, `trading gaps <symbol>` and the ingestion logs (`worker` job `ingestion`).
 2. Check the provider status and keys. Re-run ingestion for the symbols.

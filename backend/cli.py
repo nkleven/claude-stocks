@@ -1407,6 +1407,29 @@ def trade_report(
     _echo(out)
 
 
+@trade_app.command("period-report")
+def trade_period_report(
+    period: Annotated[str, typer.Option(help="weekly or monthly")] = "weekly",
+    day: Annotated[
+        str | None, typer.Option("--date", help="Any date in the period (default: today)")
+    ] = None,
+    text: Annotated[bool, typer.Option(help="Plain-text summary instead of JSON")] = False,
+) -> None:
+    """Weekly or monthly report for this account mode, from the stored records."""
+    from backend.execution.reports import period_summary_text
+
+    if period not in ("weekly", "monthly"):
+        typer.secho("--period must be weekly or monthly", fg=typer.colors.RED, err=True)
+        raise typer.Exit(2)
+    with _container() as c:
+        d = _date(day, "--date") if day else c.calendar.local_date(c.clock.now())
+        out = c.period_reports.build(period, d)
+    if text:
+        typer.echo(period_summary_text(out))
+    else:
+        _echo(out)
+
+
 @live_app.command("status")
 def live_status() -> None:
     """Every live-trading gate, what still blocks live orders, the paper record."""

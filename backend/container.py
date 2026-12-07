@@ -32,7 +32,7 @@ from backend.database.session import Database
 from backend.execution.brokers import build_broker
 from backend.execution.live_gate import LiveGate
 from backend.execution.records import TradingRecords
-from backend.execution.reports import DailyReporter
+from backend.execution.reports import DailyReporter, PeriodReporter
 from backend.execution.service import TradingService
 from backend.execution.validation import PaperValidation
 from backend.notifications.channels import EmailChannel
@@ -99,6 +99,10 @@ class AppContainer:
     orgs: OrganizationService
     broker: Any = None  # the broker adapter, or None with BROKER=none
     trader: TradingService | None = None
+
+    @property
+    def period_reports(self) -> PeriodReporter:
+        return PeriodReporter(self.reports)
 
     @classmethod
     def build(

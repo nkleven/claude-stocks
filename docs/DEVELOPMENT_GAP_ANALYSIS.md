@@ -11,7 +11,7 @@ documents without checking the code.
 | Suite | Result |
 |---|---|
 | `pytest` on SQLite | **750 passed, 7 skipped** (skips need PostgreSQL+pg_dump or Redis) |
-| `pytest` on PostgreSQL 16 + Redis 7 (local services started for the audit) | see [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) |
+| `pytest` on PostgreSQL 16 + Redis 7 (local services started for the audit) | not run at audit time; current results in [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) |
 | Frontend `vitest` | 25 passed (5 files) |
 | Frontend `tsc --noEmit` | clean |
 

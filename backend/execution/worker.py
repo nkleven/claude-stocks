@@ -37,7 +37,13 @@ from backend.core.logging import get_logger, redact
 from backend.data.ingestion import IngestionService
 from backend.database.repositories.trading import ReconciliationRepository, WorkerRunRepository
 from backend.database.session import Database
-from backend.execution.reports import DailyReporter, summary_text
+from backend.execution.reports import (
+    DailyReporter,
+    PeriodReporter,
+    period_bounds,
+    period_summary_text,
+    summary_text,
+)
 from backend.execution.service import TradingService
 
 log = get_logger(__name__)
@@ -302,10 +308,33 @@ class TradingWorker:
                 details={"session_date": d.isoformat()},
                 dedup_key=f"daily-summary:{self.mode}:{d.isoformat()}",
             )
-            return "succeeded", {
+            out: dict[str, Any] = {
                 "session_date": d.isoformat(),
                 "realized_pnl": report["trades"]["realized_pnl"],
             }
+            # After the last session of a week or month, send that period's summary.
+            nxt = self.reporter.calendar.next_session(d)
+            for kind in ("weekly", "monthly"):
+                _, period_end = period_bounds(kind, d)
+                if nxt <= period_end:
+                    continue
+                try:
+                    period = PeriodReporter(self.reporter).build(kind, d)
+                except Exception as exc:
+                    log.exception("period report failed", extra={"period": kind})
+                    out[f"{kind}_error"] = redact(f"{type(exc).__name__}: {exc}")[:500]
+                    continue
+                safe_emit(
+                    self.events,
+                    EventKind.DAILY_SUMMARY,
+                    f"{kind.capitalize()} summary {period['start_date']} to "
+                    f"{period['end_date']} ({self.mode})",
+                    period_summary_text(period),
+                    details={"period": kind, "start_date": period["start_date"]},
+                    dedup_key=f"{kind}-summary:{self.mode}:{period['start_date']}",
+                )
+                out[f"{kind}_summary"] = period["start_date"]
+            return ("partial" if any(k.endswith("_error") for k in out) else "succeeded"), out
 
         return self._record("daily_report", slot, work)
 

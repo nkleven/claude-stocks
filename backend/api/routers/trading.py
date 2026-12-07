@@ -285,6 +285,19 @@ def list_reports(
     return container.reports.list(limit=limit, offset=offset)
 
 
+@router.get("/reports/period/{period}")
+def period_report(
+    period: Literal["weekly", "monthly"],
+    on: date | None = Query(default=None, description="Any date in the period (default: today)"),
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Weekly or monthly report for this deployment's account mode, built from the
+    stored records. Never combined with other modes or with backtests."""
+    today = container.calendar.local_date(container.clock.now())
+    return container.period_reports.build(period, on or today)
+
+
 @router.get("/reports/{session_date}")
 def get_report(
     session_date: date,
