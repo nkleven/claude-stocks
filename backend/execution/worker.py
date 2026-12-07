@@ -63,6 +63,7 @@ class TradingWorker:
         events: EventSink | None = None,
         regime: Any = None,
         scanner: Any = None,
+        monitor: Any = None,
     ):
         self.db = db
         self.config = trading_config.config
@@ -77,6 +78,7 @@ class TradingWorker:
         self.events = events
         self.regime = regime
         self.scanner = scanner
+        self.monitor = monitor
         self._started = False
 
     # -- schedule helpers ---------------------------------------------------------------
@@ -131,7 +133,7 @@ class TradingWorker:
             if now >= ingest_at and self._due("ingestion", ingest_at, now):
                 ran.append(self._job("ingestion", lambda: self._ingest(d, ingest_at)))
             if (
-                (self.regime is not None or self.scanner is not None)
+                any(x is not None for x in (self.regime, self.scanner, self.monitor))
                 and now >= ingest_at
                 and self._ingested(ingest_at)
                 and self._due("market_analysis", ingest_at, now)
@@ -278,6 +280,13 @@ class TradingWorker:
                 run = self.scanner.run(triggered_by="worker")
                 summary["scanner_run_id"] = run["id"]
                 summary["candidates"] = run["candidate_count"]
+            if self.monitor is not None:
+                try:
+                    summary["model_monitoring"] = self.monitor.run()
+                except Exception as exc:
+                    log.exception("model monitoring failed")
+                    status = "partial"
+                    summary["monitoring_error"] = redact(f"{type(exc).__name__}: {exc}")[:500]
             return status, summary
 
         return self._record("market_analysis", slot, work)

@@ -988,11 +988,14 @@ class AIService:
         suite = self.ai.horizon_suite
         horizons: list[HorizonForecast] = []
         errors: dict[str, str] = {}
+        features: dict[str, float] = {}
         for h in suite.horizons:
             preds: dict[str, dict[str, Any] | None] = {}
             for target in suite.targets:
                 try:
                     preds[target] = self.predict(symbol, name=family(target, h), as_of=as_of)
+                    for name, f in (preds[target] or {}).get("features", {}).items():
+                        features.setdefault(name, f["value"])
                 except LookupError:
                     preds[target] = None
                 except (ValueError, ModelRegistryError, artifacts.ModelArtifactError) as exc:
@@ -1007,6 +1010,8 @@ class AIService:
                 "horizons": [f.to_dict() for f in horizons],
                 "best_horizon": best.horizon if best is not None else None,
                 "available": any(f.model_ids for f in horizons),
+                # Model inputs at the decision bar (logged with predictions for drift checks).
+                "features": features,
                 "errors": errors,
                 "disclaimer": DISCLAIMER,
             }

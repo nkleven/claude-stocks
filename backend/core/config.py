@@ -552,6 +552,24 @@ class ScheduleConfig(_Strict):
         return self
 
 
+class PaperValidationConfig(_Strict):
+    """The formal paper-trading validation program (docs/PAPER_TRADING_VALIDATION.md).
+
+    Evaluated only on round trips in the broker's paper account (not the
+    in-process simulated broker, not backtests). Below the minimum observations
+    the verdict is ``insufficient_data`` and testing is extended."""
+
+    min_calendar_days: int = Field(default=90, ge=30)
+    target_closed_trades: int = Field(default=100, ge=30)
+    # Fewer closed trades than this: no verdict on expectancy at all.
+    min_closed_trades_for_verdict: int = Field(default=30, ge=10)
+    # Mean P&L per trade after modeled costs must exceed this (dollars).
+    min_expectancy_after_costs: float = 0.0
+    max_drawdown_pct: float = Field(default=0.08, gt=0, le=0.5)
+    min_reconciliation_success_rate: float = Field(default=0.98, gt=0, le=1)
+    max_job_failure_rate: float = Field(default=0.05, ge=0, le=1)
+
+
 class PaperTradingConfig(_Strict):
     """Minimum paper track record before an administrator may authorize live
     trading. Trading days are sessions with a reconciled paper account snapshot;
@@ -559,6 +577,7 @@ class PaperTradingConfig(_Strict):
 
     min_trading_days: int = Field(default=60, ge=20)
     min_closed_trades: int = Field(default=50, ge=30)
+    validation: PaperValidationConfig = Field(default_factory=PaperValidationConfig)
 
 
 class ExecutionConfig(_Strict):
@@ -734,6 +753,19 @@ class HorizonSuiteConfig(_Strict):
         return values
 
 
+class ModelMonitoringConfig(_Strict):
+    """Live evaluation of production models against realized outcomes (Section 11).
+
+    Drift findings are reported and notified; nothing here retires, promotes or
+    retrains a model, or changes any limit. Model changes need an administrator."""
+
+    min_observations: int = Field(default=50, ge=10)
+    window: int = Field(default=250, ge=20)  # most recent resolved predictions
+    psi_warn: float = Field(default=0.10, gt=0)
+    psi_alert: float = Field(default=0.25, gt=0)
+    psi_bins: int = Field(default=10, ge=4, le=50)
+
+
 class AIConfig(_Strict):
     """Prediction models and text analysis. Model outputs are inputs to strategies
     (features and filters) only; every order still passes the risk engine, and no
@@ -759,6 +791,7 @@ class AIConfig(_Strict):
     walk_forward: AIWalkForwardConfig = Field(default_factory=AIWalkForwardConfig)
     calibration: AICalibrationConfig = Field(default_factory=AICalibrationConfig)
     validation: AIValidationConfig = Field(default_factory=AIValidationConfig)
+    monitoring: ModelMonitoringConfig = Field(default_factory=ModelMonitoringConfig)
     # A challenger replaces the champion only if its pooled out-of-sample loss on
     # identical folds is lower by more than this fraction of the champion's.
     min_challenger_improvement: float = Field(default=0.0, ge=0, le=0.5)

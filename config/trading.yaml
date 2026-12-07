@@ -156,6 +156,16 @@ paper_trading:
   # says nothing about profitability.
   min_trading_days: 60
   min_closed_trades: 50
+  # Formal validation program (docs/PAPER_TRADING_VALIDATION.md). Informational:
+  # passing it never enables live trading; an administrator decides.
+  validation:
+    min_calendar_days: 90
+    target_closed_trades: 100          # extend testing rather than force trades
+    min_closed_trades_for_verdict: 30
+    min_expectancy_after_costs: 0.0    # $ per trade, after modeled commission + spread + slippage
+    max_drawdown_pct: 0.08
+    min_reconciliation_success_rate: 0.98
+    max_job_failure_rate: 0.05
 
 execution:
   # Bracket orders (market entry + stop-loss + take-profit) are good-till-canceled

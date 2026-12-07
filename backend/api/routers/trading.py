@@ -354,3 +354,14 @@ def live_revoke(
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+
+
+@router.get("/validation")
+def paper_validation(
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+):
+    """The paper-trading validation program's criteria and the results by category
+    (paper, simulated, live, backtest; never combined). Informational only: it
+    does not authorize live trading."""
+    return container.validation.evaluate()

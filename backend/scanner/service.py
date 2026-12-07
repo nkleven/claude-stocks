@@ -435,7 +435,7 @@ class ScannerService:
                         bar_ts=bar_ts,
                         value=float(value),
                         calibrated=target in ("direction", "adverse_move"),
-                        features={},
+                        features=json_safe(fc.get("features") or {}),
                         label_due=due,
                         created_at=self.clock.now(),
                     )

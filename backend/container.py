@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from backend import __version__
+from backend.ai.monitoring import PredictionMonitor
 from backend.ai.service import AIService
 from backend.ai.text import TextAnalysisService
 from backend.backtesting.service import BacktestService
@@ -32,6 +33,7 @@ from backend.execution.live_gate import LiveGate
 from backend.execution.records import TradingRecords
 from backend.execution.reports import DailyReporter
 from backend.execution.service import TradingService
+from backend.execution.validation import PaperValidation
 from backend.notifications.channels import EmailChannel
 from backend.notifications.service import NotificationService
 from backend.regime.service import RegimeService
@@ -89,6 +91,8 @@ class AppContainer:
     notifications: NotificationService
     regime: RegimeService
     scanner: ScannerService
+    validation: PaperValidation
+    monitor: PredictionMonitor
     broker: Any = None  # the broker adapter, or None with BROKER=none
     trader: TradingService | None = None
 
@@ -147,6 +151,8 @@ class AppContainer:
         scanner = ScannerService(
             db, trading, clock, calendar, strategies, ai=ai, regime=regime, market_data=market_data
         )
+        validation = PaperValidation(db, trading, clock)
+        monitor = PredictionMonitor(db, trading, clock, calendar, events=notifications)
         reports = DailyReporter(db, trading, clock, calendar, account_mode)
         records = TradingRecords(db, account_mode)
         if broker is None:
@@ -192,6 +198,8 @@ class AppContainer:
             notifications,
             regime,
             scanner,
+            validation,
+            monitor,
             broker,
             trader,
         )

@@ -1224,6 +1224,7 @@ def worker_run(
             events=c.notifications,
             regime=c.regime,
             scanner=c.scanner,
+            monitor=c.monitor,
         )
         if once:
             try:
@@ -1574,3 +1575,30 @@ def scanner_show(
         typer.echo("no scanner run found", err=True)
         raise typer.Exit(1)
     _echo(out)
+
+
+@live_app.command("validation")
+def live_validation(
+    write: Annotated[str | None, typer.Option(help="also write a Markdown report here")] = None,
+) -> None:
+    """Evaluate the paper-trading validation program (never enables live trading)."""
+    from pathlib import Path
+
+    from backend.execution.validation import report_markdown
+
+    with _container() as c:
+        out = c.validation.evaluate()
+    if write:
+        Path(write).write_text(report_markdown(out))
+    _echo(out)
+
+
+@ai_app.command("monitor")
+def ai_monitor(
+    report_only: Annotated[bool, typer.Option(help="do not resolve labels")] = False,
+) -> None:
+    """Compare logged predictions with realized outcomes; report drift (no changes)."""
+    with _container() as c:
+        if not report_only:
+            _echo(c.monitor.run())
+        _echo(c.monitor.report())
