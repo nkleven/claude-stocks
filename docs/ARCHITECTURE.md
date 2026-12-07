@@ -451,9 +451,30 @@ Details: [EXECUTION.md](EXECUTION.md).
   under the API's role checks. Read-only dashboard endpoints added:
   `/trading/performance`, `/trading/equity`, `/notifications`.
 
-### 4.11 Security hardening (Phase 8)
+### 4.11 Security hardening, monitoring, deployment (Phase 8) — implemented
 
-JWT auth with
+* Login throttling (`api/throttle.py`): fixed-window counters in Redis per client
+  address and per username, 429 with `Retry-After` before the password is
+  checked; fails open if Redis is down (the account lock still applies).
+* Monitoring (`monitoring.py`): `/metrics` behind a bearer token; HTTP counts and
+  latency by route template; scrape-time gauges read from the database (kill
+  switch, halt, equity, drawdown, open trades, unsettled orders, last
+  reconciliation and worker runs, notification failures), so a dead worker shows
+  as stale timestamps. Prometheus alert rules in `docker/monitoring/`. Optional
+  Sentry with redacted, PII-free events.
+* Backups (`scripts/backup.sh`, `restore.sh`): pg_dump custom format, manifest
+  of SHA-256 checksums, optional gpg AES-256 encryption, retention; restore
+  verifies before touching the database and runs in one transaction.
+* Dashboard CSP with per-request nonces.
+* Production compose overlay: Caddy (automatic TLS, HSTS) as the only published
+  service; read-only root filesystems, all capabilities dropped,
+  `no-new-privileges`, memory/CPU limits; Prometheus, Alertmanager and a
+  scheduled backup service. Runbooks: [RUNBOOKS.md](RUNBOOKS.md).
+* No secrets are stored in the database (users hold Argon2id hashes; model
+  artifacts are signed, not secret); secrets come from the environment or
+  mounted files only, so no database encryption key is needed.
+
+Earlier parts of the security model: JWT auth with
 role-based access (viewer/trader/admin), Argon2 password hashing, login
 rate limiting, encryption of any secret stored in the database (Fernet with a
 key from the environment), structured JSON logs with secret redaction,

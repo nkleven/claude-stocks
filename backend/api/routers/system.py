@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hmac
 from datetime import date, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from backend import __version__
 from backend.api.deps import CurrentUser, get_container, require_admin, require_viewer
@@ -34,6 +36,27 @@ def ready(response: Response, container: AppContainer = Depends(get_container)) 
         "database": "ok" if db_ok else "unavailable",
         "cache": {"backend": container.cache.backend, "ok": cache_ok},
     }
+
+
+@router.get("/metrics", include_in_schema=False)
+def metrics(request: Request, container: AppContainer = Depends(get_container)) -> Response:
+    """Prometheus metrics. Off (404) unless METRICS_TOKEN is set; then the token
+    must be sent as ``Authorization: Bearer <token>``."""
+    expected = container.settings.metrics_token
+    if expected is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not Found")
+    sent = request.headers.get("authorization", "")
+    scheme, _, value = sent.partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        value.encode(), expected.get_secret_value().encode()
+    ):
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "invalid metrics token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    body = generate_latest(request.app.state.metrics.registry)
+    return Response(body, media_type=CONTENT_TYPE_LATEST)
 
 
 @router.get("/api/v1/system/status")

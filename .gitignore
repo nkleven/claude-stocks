@@ -37,3 +37,6 @@ node_modules/
 
 # Redis snapshots from a local redis-server
 dump.rdb
+docker/monitoring/alertmanager.yml
+docker/secrets/
+docker/backups/

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 
 from backend.api.deps import CurrentUser, get_container, get_current_user, require_admin
 from backend.api.schemas import TokenResponse, UserCreate, UserOut
+from backend.api.throttle import LoginThrottle
 from backend.container import AppContainer
 from backend.core.enums import Role
 from backend.core.security import (
@@ -27,10 +28,26 @@ _DUMMY_HASH = hash_password("dummy-password-for-timing-1A!")
 
 @router.post("/auth/token", response_model=TokenResponse)
 def login(
+    request: Request,
     form: OAuth2PasswordRequestForm = Depends(),
     container: AppContainer = Depends(get_container),
 ) -> TokenResponse:
     now = container.clock.now()
+    settings = container.settings
+    throttle = LoginThrottle(
+        container.cache,
+        per_ip=settings.login_attempts_per_ip,
+        per_user=settings.login_failures_per_user,
+        window_seconds=settings.login_window_seconds,
+    )
+    client = request.client.host if request.client else "unknown"
+    wait = throttle.check(client, form.username)
+    if wait is not None:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="too many login attempts; try again later",
+            headers={"Retry-After": str(wait)},
+        )
     failure = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="incorrect username or password",
@@ -72,6 +89,7 @@ def login(
                 )
             # Commit the failure count/audit before refusing.
             s.commit()
+            throttle.failed(form.username)
             raise failure
         assert user is not None
         if needs_rehash(user.password_hash):
@@ -80,6 +98,7 @@ def login(
         user.last_login_at = now
         role = Role(user.role)
         audit.record(user.username, "auth.login", now, "user", user.username)
+    throttle.succeeded(form.username)
     token, claims = create_access_token(
         user.username,
         role,

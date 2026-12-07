@@ -33,10 +33,13 @@ startup ([EXECUTION.md](EXECUTION.md#live-trading)).
 token is kept in the tab's `sessionStorage` (gone when the tab closes) and sent
 only as an `Authorization` header; a 401 signs the user out.
 
-**Security headers.** CSP (`default-src 'self'`, `connect-src 'self'`,
-`frame-ancestors 'none'`), `X-Frame-Options: DENY`, `nosniff`,
-`Referrer-Policy: no-referrer`; no `X-Powered-By`. Inline scripts are allowed
-because Next.js needs them without a nonce setup; Phase 8 can add nonces.
+**Security headers.** A Content-Security-Policy with a fresh nonce per page
+request (`src/proxy.ts`): only scripts carrying the nonce, and scripts they load,
+run, so injected markup (e.g. an `onerror` handler) does not; `connect-src
+'self'`, `frame-ancestors 'none'`, `object-src 'none'`. Style attributes are
+allowed (React `style` props). Plus `X-Frame-Options: DENY`, `nosniff`,
+`Referrer-Policy: no-referrer`, no `X-Powered-By`; HSTS is added by the TLS proxy
+in production. Pages are rendered per request because of the nonce.
 
 **Figures.** Missing values show as "—", never as zero. Win rates are shown
 with their sample size. Paper results are labelled as simulated fills, model

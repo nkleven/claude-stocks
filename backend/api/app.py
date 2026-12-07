@@ -35,6 +35,7 @@ from backend.core.errors import (
     ProviderRateLimitError,
 )
 from backend.core.logging import get_logger, redact
+from backend.monitoring import Metrics, init_error_reporting
 
 log = get_logger("backend.api")
 
@@ -47,7 +48,9 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         owned = container is None
         c = container or AppContainer.build(get_settings())
         app.state.container = c
+        app.state.metrics = Metrics(c)
         if owned:
+            init_error_reporting(c.settings, "api")
             c.record_startup("api")
         try:
             yield
@@ -66,6 +69,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     )
     if container is not None:
         app.state.container = container
+        app.state.metrics = Metrics(container)
 
     origins = container.settings.cors_origins if container else get_settings().cors_origins
     if origins:
@@ -83,6 +87,15 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         started = time.perf_counter()
         response = await call_next(request)
         elapsed_ms = (time.perf_counter() - started) * 1000
+        metrics = getattr(request.app.state, "metrics", None)
+        if metrics is not None:
+            route = request.scope.get("route")
+            metrics.observe(
+                request.method,
+                getattr(route, "path", "unmatched"),
+                response.status_code,
+                elapsed_ms / 1000,
+            )
         response.headers["X-Request-ID"] = request_id[:64]
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"

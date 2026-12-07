@@ -34,7 +34,9 @@ def test_login_and_me(client):
     assert unknown.status_code == 401 and unknown.json() == bad.json()  # no user enumeration
 
 
-def test_account_lockout_after_repeated_failures(client):
+def test_account_lockout_after_repeated_failures(client, container):
+    # Throttling would refuse these attempts first; lift it to reach the lock.
+    container.settings = container.settings.model_copy(update={"login_failures_per_user": 100})
     for _ in range(10):
         client.post(
             "/api/v1/auth/token", data={"username": "viewer", "password": "wrong-password-1A"}
@@ -45,6 +47,41 @@ def test_account_lockout_after_repeated_failures(client):
     assert locked.status_code == 401
     admin = token(client, "admin")
     assert client.post("/api/v1/users/viewer/unlock", headers=admin).status_code == 200
+    token(client, "viewer")
+
+
+def test_login_throttled_per_username_and_per_address(client, container, cache):
+    bad = {"username": "viewer", "password": "wrong-password-1A"}
+    for _ in range(5):
+        assert client.post("/api/v1/auth/token", data=bad).status_code == 401
+    # Over the limit: refused before the password is checked, even the right one.
+    r = client.post(
+        "/api/v1/auth/token", data={"username": "viewer", "password": PASSWORDS["viewer"]}
+    )
+    assert r.status_code == 429 and 1 <= int(r.headers["Retry-After"]) <= 900
+    token(client, "trader")  # other users are unaffected
+    # A success resets the per-user count.
+    cache.delete(next(k for k in cache._data if k.startswith("login:user:")))
+    token(client, "viewer")
+    client.post("/api/v1/auth/token", data=bad)
+    token(client, "viewer")
+    with container.db.session() as s:
+        assert UserRepository(s).get("viewer").failed_login_count == 0
+
+    container.settings = container.settings.model_copy(update={"login_attempts_per_ip": 3})
+    cache.delete("login:ip:testclient")
+    for _ in range(3):
+        client.post("/api/v1/auth/token", data={"username": "nobody", "password": "x" * 12})
+    r = client.post(
+        "/api/v1/auth/token", data={"username": "admin", "password": PASSWORDS["admin"]}
+    )
+    assert r.status_code == 429
+
+
+def test_login_throttle_fails_open_when_the_cache_is_down(client, container, monkeypatch):
+    monkeypatch.setattr(container.cache, "incr", lambda key, ttl: None)
+    for _ in range(30):
+        client.post("/api/v1/auth/token", data={"username": "nobody", "password": "x" * 12})
     token(client, "viewer")
 
 

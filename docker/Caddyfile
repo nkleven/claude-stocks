@@ -1,0 +1,13 @@
+# TLS termination for the dashboard. Caddy obtains and renews a certificate for
+# ATS_DOMAIN automatically (ports 80 and 443 must be reachable from the internet,
+# or configure a DNS challenge). Only the dashboard is exposed; it forwards /api
+# to the API on the internal network. Caddy replaces any client-sent
+# X-Forwarded-For, so the API's per-address login throttle sees the real address.
+{$ATS_DOMAIN} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+	reverse_proxy frontend:3000
+}
