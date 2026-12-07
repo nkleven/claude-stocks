@@ -41,9 +41,43 @@ export function dateTime(v: string | null | undefined): string {
   }) + " ET";
 }
 
+/** Short ET calendar day of an instant (a timestamp). Not for date-only values: see sessionDate. */
 export function shortDate(v: string | Date): string {
   const d = typeof v === "string" ? new Date(v) : v;
   return d.toLocaleDateString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric" });
+}
+
+/** Parse a date-only "YYYY-MM-DD" (a session/calendar day, not an instant) into its parts. */
+function dateParts(v: string): { y: number; m: number; d: number } | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v.slice(0, 10));
+  if (!match) return null;
+  const [y, m, d] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const check = new Date(Date.UTC(y, m - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== m - 1 || check.getUTCDate() !== d) return null;
+  return { y, m, d };
+}
+
+/**
+ * Label a date-only "YYYY-MM-DD" value as that same calendar day ("Jan 2", or "Jan 2 2025"
+ * with year), never shifted by any timezone.
+ */
+export function sessionDate(v: string | null | undefined, opts: { year?: boolean } = {}): string {
+  const p = v ? dateParts(v) : null;
+  if (!p) return DASH;
+  const label = new Date(Date.UTC(p.y, p.m - 1, p.d)).toLocaleDateString("en-US", {
+    timeZone: "UTC",
+    month: "short",
+    day: "numeric",
+  });
+  return opts.year ? `${label} ${p.y}` : label;
+}
+
+/** Date-only period: "Jan 2 – Dec 4 2026" within one year, "Jan 2 2025 – Dec 4 2026" across years. */
+export function sessionPeriod(start: string | null | undefined, end: string | null | undefined): string {
+  const s = start ? dateParts(start) : null;
+  const e = end ? dateParts(end) : null;
+  if (s && e && s.y === e.y) return `${sessionDate(start)} – ${sessionDate(end, { year: true })}`;
+  return `${sessionDate(start, { year: true })} – ${sessionDate(end, { year: true })}`;
 }
 
 /** Compact axis label: $1.2M, $105k, $950. */

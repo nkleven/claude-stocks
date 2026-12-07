@@ -1,7 +1,7 @@
 "use client";
 
 import { Badge, DataTable, Loading, Panel } from "@/components/ui";
-import { money, num, pct, shortDate, signedMoney } from "@/lib/format";
+import { money, num, pct, sessionPeriod, signedMoney } from "@/lib/format";
 import type { StrategyPerformance } from "@/lib/types";
 import { useApi } from "@/lib/useApi";
 
@@ -50,7 +50,7 @@ export default function Strategies() {
           { key: "id", label: "#", num: true, render: (x) => x.backtest_id },
           { key: "s", label: "Strategy", render: (x) => <strong>{x.strategy}</strong> },
           { key: "k", label: "Kind", render: (x) => x.kind.replaceAll("_", " ") },
-          { key: "d", label: "Period", render: (x) => `${shortDate(x.start_date)} – ${shortDate(x.end_date)} ${x.end_date.slice(0, 4)}` },
+          { key: "d", label: "Period", render: (x) => sessionPeriod(x.start_date, x.end_date) },
           { key: "data", label: "Data", render: (x) => x.synthetic_data ? <Badge tone="warning">synthetic</Badge> : x.synthetic_data === false ? "market" : "—" },
           { key: "tr", label: "Total return", num: true, render: (x) => pct(m(x, "total_return")) },
           { key: "sh", label: "Sharpe", num: true, render: (x) => num(m(x, "sharpe"), 2) },
