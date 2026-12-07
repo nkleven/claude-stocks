@@ -86,6 +86,51 @@ def audit_actions(db) -> list[str]:
         return [e.action for e in reversed(AuditRepository(s).list()) if e.action.startswith("ai.")]
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("created_at", NOW + timedelta(seconds=1)),
+        ("trained_as_of", NOW + timedelta(seconds=1)),
+        ("promoted_at", NOW + timedelta(seconds=1)),
+        ("promoted_at", None),
+        ("status", "candidate"),
+        ("validation_passed", False),
+        (None, None),
+    ],
+)
+def test_forecast_requires_validated_point_in_time_production_model(ai, monkeypatch, field, value):
+    metadata = {
+        "id": 1,
+        "status": "production",
+        "validation_passed": True,
+        "created_at": NOW - timedelta(days=2),
+        "trained_as_of": NOW - timedelta(days=2),
+        "promoted_at": NOW - timedelta(days=1),
+    }
+    if field:
+        metadata[field] = value
+    monkeypatch.setattr(
+        ai,
+        "predict",
+        lambda *args, **kwargs: {
+            "model": metadata,
+            "probability": 0.6,
+            "value": 0.01,
+            "features": {"momentum": {"value": 0.02}},
+            "explanation": {"method": "test fixture"},
+        },
+    )
+    forecast = ai.forecast("AAPL", NOW)
+    if field:
+        assert not forecast["available"]
+        assert forecast["errors"] and not forecast["features"] and not forecast["explanations"]
+        assert all(h["probability_up"] is None for h in forecast["horizons"])
+    else:
+        assert forecast["available"] and not forecast["errors"]
+        assert forecast["explanations"] and forecast["features"]
+        assert all(h["probability_up"] == 0.6 for h in forecast["horizons"])
+
+
 # -- planning -------------------------------------------------------------------------------
 
 

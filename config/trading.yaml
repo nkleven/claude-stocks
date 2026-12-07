@@ -110,7 +110,26 @@ regime:
 # Opportunity scanner (Phase 9): eligibility screen, then ranking. The universe
 # is every active instrument stored in the database plus universe.symbols.
 scanner:
+  universe_source: stored            # provider for full-market discovery (see DAILY_SCANNER.md)
+  refresh_market_data: false         # true to refresh provider bars and supported events
   top_n: 20
+  reference_equity: 20000            # hypothetical empty cash account; not brokerage equity
+  min_score: 60
+  min_reward_risk: 2.0               # nominal; cost-adjusted reward must also remain positive
+  slippage_pct: 0.001
+  unknown_tradability: exclude       # requires explicit read-only brokerage asset eligibility
+  earnings_warning_sessions: 5
+  significant_rank_change: 5
+  abandoned_after_hours: 24
+  weights:
+    relative_strength: 20
+    trend: 15
+    momentum: 15
+    volume: 15
+    setup: 15
+    risk_reward: 10
+    regime: 5
+    liquidity: 5
   min_price: 5.0
   min_avg_dollar_volume: 10000000
   liquidity_lookback_sessions: 20

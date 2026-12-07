@@ -27,6 +27,7 @@ from backend.data.ingestion import IngestionService
 from backend.data.providers.registry import ProviderRegistry, build_registry
 from backend.data.providers.sec_edgar import SecEdgarClient
 from backend.data.service import MarketDataService
+from backend.data.universe import UniverseService
 from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database
 from backend.execution.brokers import build_broker
@@ -157,7 +158,16 @@ class AppContainer:
         live_gate = LiveGate(db, settings, trading, clock, calendar, events=notifications)
         regime = RegimeService(db, trading, clock, calendar)
         scanner = ScannerService(
-            db, trading, clock, calendar, strategies, ai=ai, regime=regime, market_data=market_data
+            db,
+            trading,
+            clock,
+            calendar,
+            strategies,
+            ai=ai,
+            regime=regime,
+            market_data=market_data,
+            universe_service=UniverseService(db, registry, ingestion, clock, calendar),
+            events=notifications,
         )
         validation = PaperValidation(db, trading, clock)
         vault = Vault.from_settings(settings)

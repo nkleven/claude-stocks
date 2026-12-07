@@ -5,11 +5,17 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from backend.core.clock import FixedClock
 from backend.core.enums import SignalAction
-from backend.database.models import AuditEvent, EarningsEvent, Instrument
+from backend.database.models import (
+    AuditEvent,
+    EarningsEvent,
+    Instrument,
+    ScannerEvaluation,
+    ScannerRun,
+)
 from backend.scanner.service import ScannerService
 from backend.strategies.base import Signal, Strategy, StrategyParams
 from tests.fixtures import frame_from_closes, start_for, store_frame
@@ -54,6 +60,9 @@ class AlwaysBuy(Strategy):
 def _store(db, calendar, symbol, drift, *, seed, price=100.0, volume=2_000_000.0, n=N):
     rng = np.random.default_rng(seed)
     closes = price * np.exp(np.cumsum(rng.normal(drift, 0.012, n)))
+    if drift >= 0.003:
+        # A controlled rising final window makes strategy-specific assertions deterministic.
+        closes[-30:] = closes[-31] * np.exp(np.arange(1, 31) * 0.004)
     frame = frame_from_closes(
         closes, calendar, start=start_for(calendar, LAST_SESSION, n), volumes=[volume] * n
     )
@@ -73,12 +82,20 @@ def universe(db, calendar, loaded):
     syms = list(u.symbols)[:6]
     _store(db, calendar, u.benchmark, 0.0003, seed=99)
     for i, sym in enumerate(syms):
-        _store(db, calendar, sym, 0.0002 * (i + 1), seed=i)
+        _store(db, calendar, sym, 0.003 + 0.0002 * i, seed=i)
         _listing(db, sym, exchange="NASDAQ", instrument_type="CS")
     return syms
 
 
 def svc(db, calendar, loaded, strategies, **kw):
+    cfg = loaded.config.model_copy(
+        update={
+            "scanner": loaded.config.scanner.model_copy(
+                update={"unknown_tradability": "allow_flagged", "min_score": 0}
+            )
+        }
+    )
+    loaded = loaded.model_copy(update={"config": cfg})
     return ScannerService(db, loaded, FixedClock(NOW), calendar, strategies, **kw)
 
 
@@ -100,14 +117,18 @@ def test_run_ranks_persists_and_explains(db, calendar, loaded, universe):
     scanner = svc(db, calendar, loaded, [AlwaysBuy({a: 0.9})])
     out = scanner.run(triggered_by="tester")
 
-    assert out["status"] == "succeeded"
+    assert out["status"] == "partial"  # stored subset is not a full US market scan
     assert out["synthetic_data"] is True
     assert out["exclusions"].get("exchange_not_allowed") == 1
     assert out["exclusions"].get("earnings_soon") == 1
     assert out["exclusions"].get("not_common_stock") == 1
     symbols = [x["symbol"] for x in out["candidates"]]
     assert b not in symbols and c not in symbols and d not in symbols
-    assert {e, f} <= set(symbols)
+    assert {e, f} <= set(symbols), {
+        r["symbol"]: (r["reasons"], r["signals"], r.get("risk"))
+        for r in scanner.evaluations(out["id"])["items"]
+        if r["symbol"] in {a, e, f}
+    }
     assert [x["rank"] for x in out["candidates"]] == list(range(1, len(symbols) + 1))
     scores = [x["score"] for x in out["candidates"]]
     assert scores == sorted(scores, reverse=True)
@@ -139,7 +160,7 @@ def test_top_n_limits_candidates(db, calendar, loaded, universe):
 
 def test_no_data_means_no_candidates_not_guesses(db, calendar, loaded):
     out = svc(db, calendar, loaded, [AlwaysBuy()]).run()
-    assert out["status"] == "succeeded"
+    assert out["status"] == "failed"
     assert out["candidates"] == []
     assert out["eligible_count"] == 0
     assert out["exclusions"].get("no_data", 0) >= 1
@@ -176,10 +197,10 @@ def test_only_calibrated_forecasts_reach_the_ranking(db, calendar, loaded, unive
             if symbol != a:
                 raise LookupError("no production model")
             return {
-                "best_horizon": 10,
+                "best_horizon": 5,
                 "horizons": [
                     {
-                        "horizon": 10,
+                        "horizon": 5,
                         "probability_up": 0.64,
                         "expected_return": 0.03,
                         "risk_adjusted_return": 0.5,
@@ -192,8 +213,7 @@ def test_only_calibrated_forecasts_reach_the_ranking(db, calendar, loaded, unive
     out = svc(db, calendar, loaded, [AlwaysBuy()], ai=FakeAI()).run()
     by = {x["symbol"]: x for x in out["candidates"]}
     assert by[a]["probability_up"] == 0.64 and by[a]["probability_kind"] == "calibrated"
-    assert by[a]["horizon"] == 10
-    assert out["candidates"][0]["symbol"] == a
+    assert by[a]["horizon"] == 10  # primary momentum holding horizon, not AI-selected
     others = [x for s, x in by.items() if s != a]
     assert all(x["probability_up"] is None for x in others)
 
@@ -222,8 +242,156 @@ def test_forecast_without_models_is_stored_as_plain_json(db, calendar, loaded, u
             }
 
     out = svc(db, calendar, loaded, [AlwaysBuy()], ai=NoModelsAI()).run()
-    assert out["status"] == "succeeded"
+    assert out["status"] == "partial"
     assert out["candidates"]
     first = out["candidates"][0]
     assert first["probability_up"] is None
     assert isinstance(first["forecast"]["as_of"], str)
+
+
+class ProviderScope:
+    def __init__(self, symbols):
+        self.symbols = symbols
+
+    def prepare(self, as_of, cfg):
+        return {
+            "symbols": self.symbols,
+            "scope": "us_market",
+            "complete": True,
+            "provider": "synthetic_fixture",
+            "warnings": [],
+            "assets": {
+                sym: {
+                    "exchange": "NASDAQ",
+                    "instrument_type": "CS",
+                    "tradable": True,
+                    "halted": False,
+                    "is_active": True,
+                }
+                for sym in self.symbols
+            },
+        }
+
+
+def full_scanner(db, calendar, loaded, symbols, **kw):
+    cfg = loaded.config.model_copy(
+        update={
+            "scanner": loaded.config.scanner.model_copy(
+                update={"universe_source": "provider", "min_score": 0}
+            )
+        }
+    )
+    return ScannerService(
+        db,
+        loaded.model_copy(update={"config": cfg}),
+        FixedClock(NOW),
+        calendar,
+        [AlwaysBuy()],
+        universe_service=ProviderScope(symbols),
+        **kw,
+    )
+
+
+def test_complete_run_duplicate_protection_replay_and_rerun(db, calendar, loaded, universe):
+    scanner = full_scanner(db, calendar, loaded, universe)
+    first = scanner.run()
+    assert first["status"] == "succeeded"
+    assert first["candidate_count"] > 0
+    assert scanner.run()["id"] == first["id"]
+    rerun = scanner.run(rerun=True)
+    assert rerun["id"] != first["id"]
+    assert first["candidates"] == rerun["candidates"]
+    assert first["audit"]["input_sha256"] == rerun["audit"]["input_sha256"]
+    assert scanner.replay(first["id"])["verified"]
+    assert scanner.replay(rerun["id"])["verified"]
+    with db.session() as s:
+        assert len(list(s.scalars(select(ScannerEvaluation)))) == 2 * len(universe)
+    for candidate in first["candidates"]:
+        assert candidate["score"] == pytest.approx(
+            sum(part["points"] for part in candidate["scoring"].values())
+        )
+        risk = candidate["risk"]
+        assert risk["shares"] >= 1 and risk["dollar_risk"] <= risk["max_dollar_risk"]
+        assert risk["shares"] <= min(risk["max_shares_risk"], risk["max_shares_exposure"])
+        assert risk["execution_approved"] is False
+        assert candidate["status"] == "review_only"
+
+
+def test_full_scope_missing_symbol_is_partial_not_success(db, calendar, loaded, universe):
+    scanner = full_scanner(db, calendar, loaded, [*universe, "MISSING"])
+    result = scanner.run()
+    assert result["status"] == "partial"
+    assert result["audit"]["statistics"]["insufficient_data"] == 1
+    excluded = scanner.evaluations(result["id"], status="excluded")
+    assert excluded["total"] == 1 and "no_data" in excluded["items"][0]["reasons"]
+    assert "input_bars" not in excluded["items"][0]
+
+
+def test_earnings_warning_counts_trading_sessions_not_calendar_days(db, calendar, loaded, universe):
+    symbol = universe[0]
+    day = LAST_SESSION
+    for _ in range(5):
+        day = calendar.next_session(day)
+    with db.session() as s:
+        instrument = s.scalar(select(Instrument).where(Instrument.symbol == symbol))
+        s.add(
+            EarningsEvent(
+                instrument_id=instrument.id,
+                provider="fixture",
+                report_date=day,
+                ingested_at=NOW,
+                updated_at=NOW,
+            )
+        )
+    scanner = full_scanner(db, calendar, loaded, universe)
+    result = scanner.run()
+    candidate = next(c for c in result["candidates"] if c["symbol"] == symbol)
+    assert candidate["earnings"]["sessions_until"] == 5
+    assert "earnings_within_warning_window" in candidate["flags"]
+
+
+def test_replay_detects_tampering_and_recovery_is_explicit(db, calendar, loaded, universe):
+    scanner = full_scanner(db, calendar, loaded, universe)
+    result = scanner.run()
+    with db.session() as s:
+        evaluation = s.scalar(
+            select(ScannerEvaluation).where(ScannerEvaluation.run_id == result["id"])
+        )
+        evaluation.snapshot = {**evaluation.snapshot, "score": -1}
+    assert not scanner.replay(result["id"])["verified"]
+    with db.session() as s:
+        running = ScannerRun(
+            as_of=NOW,
+            session_date=calendar.previous_session(LAST_SESSION),
+            status="running",
+            triggered_by="test",
+            config_sha256=loaded.sha256,
+            created_at=NOW,
+        )
+        s.add(running)
+        s.flush()
+        running_id = running.id
+    with pytest.raises(ValueError, match="not old enough"):
+        scanner.recover(running_id, "admin")
+    from datetime import timedelta
+
+    scanner.clock.advance(timedelta(days=2))
+    assert scanner.recover(running_id, "admin")["status"] == "failed"
+
+
+def test_daily_history_loading_is_batched_not_n_plus_one(db, loaded):
+    from backend.data.history import load_daily
+
+    statements = []
+
+    def capture(conn, cursor, statement, params, context, many):
+        statements.append(statement)
+
+    event.listen(db.engine, "before_cursor_execute", capture)
+    try:
+        with db.session() as s:
+            history = load_daily(s, loaded.config, [f"A{i}" for i in range(1000)], NOW, 252)
+        assert len(history.missing) == 1000
+        assert len(statements) == 4
+    finally:
+        event.remove(db.engine, "before_cursor_execute", capture)

@@ -16,7 +16,9 @@ from tests.fixtures import frame_from_closes, start_for
 CAL = TradingCalendar()
 LAST = date(2024, 7, 9)
 N = 260
-GOOD = Listing("AAA", name="A", exchange="NASDAQ", instrument_type="CS", market_cap=5e9)
+GOOD = Listing(
+    "AAA", name="A", exchange="NASDAQ", instrument_type="CS", market_cap=5e9, tradable=True
+)
 
 
 def bars(n=N, *, price=100.0, vol=0.015, volume=1_000_000.0, seed=1, end=LAST, shock=None):

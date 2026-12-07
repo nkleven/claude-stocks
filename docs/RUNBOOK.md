@@ -154,3 +154,34 @@ Never automatic and never part of a deploy or incident fix. Requirements:
 
 Any configuration change voids the authorization. To stop: kill switch on,
 `trading live revoke`, then restart in paper mode.
+
+## Daily market scanner operations
+
+Run migrations before starting the API/worker. Configure providers and scanner
+scope using [DAILY_SCANNER.md](DAILY_SCANNER.md); local stored mode deliberately
+reports partial market coverage. Keep all live-trading gates disabled.
+
+Use `trading scanner status`, `trading scanner run`, and
+`trading scanner show --run-id ID`. An ordinary manual request reuses the
+existing session claim; `trading scanner run --rerun` explicitly appends a run.
+The dashboard is `/scanner`. Its manual action requires trader/admin; scanner
+settings and abandoned-run recovery require admin.
+
+The existing worker's post-close ingestion slot triggers scanner analysis only
+after ingestion finishes. Partial provider results are not relabeled successful.
+Inspect `/api/v1/scanner/history`, `/runs/ID/evaluations`, scan audit errors and
+provider/feed counts before interpreting missing candidates. A valid complete
+scan can publish zero candidates; standards are never lowered to fill 20.
+
+Transient orchestration failures are retryable through the existing worker;
+an existing failed/partial session needs explicit rerun after remediation.
+For a process-crash run stuck `running`, first confirm the worker is no longer
+executing it. After `abandoned_after_hours` (default 24), an admin may
+`POST /api/v1/scanner/runs/ID/recover`, then explicitly rerun. Recovery does not
+silently steal a lease or erase history.
+
+Scanner completion/failure, coverage, ranking-change and risk-calculation events
+use existing email configuration and notification deduplication. Inspect stored
+notifications and delivery errors; SMTP has not been externally exercised here.
+See [SCANNER_VALIDATION.md](SCANNER_VALIDATION.md) for remaining external
+acceptance. No scanner operation authorizes or submits an order.

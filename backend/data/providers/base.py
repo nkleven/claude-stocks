@@ -23,6 +23,7 @@ from backend.data.models import (
     InstrumentInfo,
     NewsItem,
     Quote,
+    UniverseAsset,
 )
 from backend.data.providers.http import ProviderHTTPClient
 
@@ -100,6 +101,10 @@ class MarketDataProvider(ABC):
 
     def get_instrument(self, symbol: str) -> InstrumentInfo:
         raise self._unsupported("instrument metadata")
+
+    def list_assets(self) -> list[UniverseAsset]:
+        """Discover current US listings; no historical membership is implied."""
+        raise self._unsupported("US asset discovery")
 
 
 # -- parsing helpers shared by providers --------------------------------------------

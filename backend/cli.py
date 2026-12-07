@@ -1611,10 +1611,18 @@ app.add_typer(scanner_app, name="scanner")
 @scanner_app.command("run")
 def scanner_run(
     as_of: Annotated[str | None, typer.Option(help="ISO time with offset; default now")] = None,
+    rerun: Annotated[bool, typer.Option(help="Explicitly rerun the completed session")] = False,
 ) -> None:
     """Screen the universe, rank setups and store the run."""
     with _container() as c:
-        _echo(c.scanner.run(_parse_dt(as_of), triggered_by="cli"))
+        _echo(c.scanner.run(_parse_dt(as_of), triggered_by="cli", rerun=rerun))
+
+
+@scanner_app.command("status")
+def scanner_status() -> None:
+    """Show scan status; scanning never submits orders."""
+    with _container() as c:
+        _echo(c.scanner.status())
 
 
 @scanner_app.command("show")

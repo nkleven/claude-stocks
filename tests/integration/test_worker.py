@@ -427,7 +427,7 @@ def test_market_analysis_runs_once_after_ingestion(setup, db):
     class Scanner:
         def run(self, triggered_by):
             calls.append(("scanner", triggered_by))
-            return {"id": 7, "candidate_count": 0}
+            return {"id": 7, "candidate_count": 0, "status": "succeeded"}
 
     w = setup.worker(regime=Regime(), scanner=Scanner())
     setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))  # 17:05 ET
@@ -446,10 +446,97 @@ def test_market_analysis_waits_for_ingestion(setup, db):
     class Scanner:
         def run(self, triggered_by):
             calls.append(triggered_by)
-            return {"id": 1, "candidate_count": 0}
+            return {"id": 1, "candidate_count": 0, "status": "succeeded"}
 
     setup.ingestion.status = IngestionStatus.FAILED
     w = setup.worker(scanner=Scanner())
     setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))
     jobs = [j["job"] for j in w.tick()]
     assert "market_analysis" not in jobs and calls == []
+
+
+@pytest.mark.parametrize("scanner_status", ["partial", "failed"])
+def test_worker_propagates_scanner_status_without_rescanning_terminal_result(
+    setup, db, scanner_status
+):
+    calls = []
+
+    class Scanner:
+        def run(self, triggered_by):
+            calls.append(triggered_by)
+            return {"id": 9, "candidate_count": 0, "status": scanner_status}
+
+    w = setup.worker(scanner=Scanner())
+    setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))
+    result = next(j for j in w.tick() if j["job"] == "market_analysis")
+    assert result["status"] == scanner_status
+    record = next(r for r in rows(db, WorkerRun) if r.kind == "market_analysis")
+    assert record.summary["scanner_status"] == scanner_status
+    setup.clock.advance(timedelta(minutes=6))
+    assert "market_analysis" not in [j["job"] for j in w.tick()]
+    w.leader.release()
+    restarted = setup.worker(scanner=Scanner())
+    assert "market_analysis" not in [j["job"] for j in restarted.tick()]
+    restarted.leader.release()
+    assert calls == ["worker"]
+    assert setup.broker.submissions == 0
+
+
+def test_worker_waits_for_completed_bars_even_when_ingestion_is_scheduled_early(setup, loaded):
+    calls = []
+
+    class Scanner:
+        def run(self, triggered_by):
+            calls.append(triggered_by)
+            return {"id": 1, "candidate_count": 0, "status": "succeeded"}
+
+    w = setup.worker(scanner=Scanner())
+    w.config = loaded.config.model_copy(
+        update={
+            "schedule": loaded.config.schedule.model_copy(update={"daily_ingestion_time": "12:00"})
+        }
+    )
+    setup.clock.set(datetime(2024, 7, 10, 16, 5, tzinfo=UTC))  # 12:05 ET
+    assert "ingestion" in [j["job"] for j in w.tick()]
+    assert calls == []
+    setup.clock.set(datetime(2024, 7, 10, 20, 1, tzinfo=UTC))
+    assert "market_analysis" in [j["job"] for j in w.tick()]
+    assert calls == ["worker"]
+
+
+def test_worker_retries_scanner_infrastructure_errors(setup):
+    calls = []
+
+    class Scanner:
+        def run(self, triggered_by):
+            calls.append(triggered_by)
+            if len(calls) == 1:
+                raise RuntimeError("database temporarily unavailable")
+            return {"id": 1, "candidate_count": 0, "status": "succeeded"}
+
+    w = setup.worker(scanner=Scanner())
+    setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))
+    first = next(j for j in w.tick() if j["job"] == "market_analysis")
+    assert first["status"] == "failed"
+    assert w.tick() == []
+    setup.clock.advance(timedelta(minutes=6))
+    second = next(j for j in w.tick() if j["job"] == "market_analysis")
+    assert second["status"] == "succeeded" and len(calls) == 2
+
+
+def test_scanner_failure_is_not_downgraded_by_monitoring_failure(setup, db):
+    class Scanner:
+        def run(self, triggered_by):
+            return {"id": 2, "candidate_count": 0, "status": "failed"}
+
+    class Monitor:
+        def run(self):
+            raise RuntimeError("monitor unavailable")
+
+    setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))
+    w = setup.worker(scanner=Scanner(), monitor=Monitor())
+    result = next(j for j in w.tick() if j["job"] == "market_analysis")
+    assert result["status"] == "failed"
+    record = next(r for r in rows(db, WorkerRun) if r.kind == "market_analysis")
+    assert record.summary["scanner_status"] == "failed"
+    assert "monitor unavailable" in record.summary["monitoring_error"]

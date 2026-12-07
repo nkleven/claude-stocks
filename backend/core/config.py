@@ -902,7 +902,29 @@ class ScannerConfig(_Strict):
     """Eligibility screen and opportunity ranking (Phase 9). Screening only:
     every order still passes the risk engine."""
 
-    top_n: int = Field(default=20, ge=1, le=100)
+    top_n: int = Field(default=20, ge=1, le=20)
+    universe_source: Literal["stored", "provider"] = "stored"
+    refresh_market_data: bool = False
+    unknown_tradability: Literal["exclude", "allow_flagged"] = "exclude"
+    reference_equity: float = Field(default=20_000, ge=1_000, le=10_000_000)
+    min_score: float = Field(default=60, ge=0, le=100)
+    min_reward_risk: float = Field(default=2, ge=1, le=10)
+    slippage_pct: float = Field(default=0.001, ge=0, le=0.05)
+    earnings_warning_sessions: int = Field(default=5, ge=0, le=20)
+    significant_rank_change: int = Field(default=5, ge=1, le=20)
+    abandoned_after_hours: int = Field(default=24, ge=6, le=168)
+    weights: dict[str, float] = Field(
+        default_factory=lambda: {
+            "relative_strength": 20,
+            "trend": 15,
+            "momentum": 15,
+            "volume": 15,
+            "setup": 15,
+            "risk_reward": 10,
+            "regime": 5,
+            "liquidity": 5,
+        }
+    )
     min_price: float = Field(default=5.0, ge=1.0)
     max_price: float | None = Field(default=None, gt=0)
     min_avg_dollar_volume: float = Field(default=10_000_000, ge=0)
@@ -937,8 +959,27 @@ class ScannerConfig(_Strict):
     # Instrument types: CS (common stock). ETFs and ADRs are not eligible by default.
     allowed_instrument_types: list[str] = Field(default_factory=lambda: ["CS"])
     # Instruments with unknown type/exchange (e.g. CSV imports): exclude or allow and flag.
-    unknown_listing: Literal["exclude", "allow_flagged"] = "allow_flagged"
-    max_universe: int = Field(default=3000, ge=1, le=20000)
+    unknown_listing: Literal["exclude", "allow_flagged"] = "exclude"
+    max_universe: int = Field(default=20000, ge=1, le=20000)
+
+    @field_validator("weights")
+    @classmethod
+    def _scoring_weights(cls, value: dict[str, float]) -> dict[str, float]:
+        keys = {
+            "relative_strength",
+            "trend",
+            "momentum",
+            "volume",
+            "setup",
+            "risk_reward",
+            "regime",
+            "liquidity",
+        }
+        if set(value) != keys or any(not 0 <= v <= 100 for v in value.values()):
+            raise ValueError("weights must contain the eight scanner categories with finite points")
+        if abs(sum(value.values()) - 100) > 1e-8:
+            raise ValueError("scanner weights must sum to 100")
+        return value
 
     @model_validator(mode="after")
     def _ranges(self) -> Self:
@@ -999,6 +1040,10 @@ NotificationKindName = Literal[
     "partial_fill",
     "market_data_failure",
     "model_drift",
+    "scanner_completed",
+    "scanner_rank_change",
+    "scanner_failure",
+    "scanner_risk_failure",
 ]
 
 

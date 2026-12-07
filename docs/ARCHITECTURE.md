@@ -600,3 +600,34 @@ re-promoting the previous version.
 | ML library | scikit-learn only (incl. histogram gradient boosting) | one pinned dependency; deterministic; no native GPU stack; artifacts tied to one version |
 | Model artifacts | signed pickles in PostgreSQL | backed up with the registry; HMAC verified before unpickling; no shared file volume |
 | Local sentiment | finance lexicon with negation | transparent and auditable; no model download; replaceable by a transformer behind the same interface |
+
+## Daily market scanner
+
+The daily scanner extension reuses the existing strategy, indicator, forecast,
+regime, ingestion and independent risk engines. Reference-account risk
+previews do not mint execution approvals. New `scanner_evaluations` records
+retain full per-symbol input/decision snapshots; append-only `scanner_settings`
+records retain scanner-only configuration revisions.
+
+`UniverseService` discovers current provider assets, enriches listing/tradability
+facts, optionally ingests completed bars and events, and reports scope/coverage.
+`ScannerService` screens validated history, runs the four existing swing
+strategies with scanner-only quality gates, calls the independent pure risk
+engine, and objectively ranks qualifying setups. AI forecasts cannot change
+objective scores or bypass sizing. Missing forecasts remain unavailable.
+
+Migration 0012 adds per-symbol evaluations, compressed input-bar archives,
+configuration revisions, partial status, and database-enforced session claims.
+Every run archives its configuration, indicator/strategy/risk decisions, model
+versions, regime and input fingerprint. Default runs are session-idempotent;
+explicit reruns append history and cannot overlap another running scan.
+
+Authenticated `/api/v1/scanner` routes serve the `/scanner` dashboard, manual
+jobs, configuration and audit history. The existing worker performs ingestion
+and analysis after close; scanner exceptions remain retryable and terminal
+partial/failed results remain visible. Notification events use existing delivery
+and deduplication. No scanner dependency can submit orders or mint approvals.
+
+Integration is covered by automated synthetic-data workflows, not independently
+validated market results. See [DAILY_SCANNER.md](DAILY_SCANNER.md) and
+[SCANNER_VALIDATION.md](SCANNER_VALIDATION.md).

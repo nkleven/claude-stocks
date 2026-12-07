@@ -90,3 +90,23 @@ only.
    paper validation does not guarantee live profitability.
 6. SaaS work (SAAS_READINESS.md §3) only after a legal review of the regulatory
    model.
+
+## Daily scanner milestone
+
+Implemented: provider-universe discovery/enrichment, completed-bar screening,
+four existing swing strategies with additional quality gates, eight-category
+objective scoring, independent hypothetical risk sizing, point-in-time
+forecast/event controls, regime evidence, immutable evaluations, authenticated
+APIs, dashboard, scheduling, deduplicated notifications and abandoned-run recovery.
+The dashboard includes market evidence, historical/ranking views, exclusions,
+and resolved-model monitoring without inventing trading returns.
+
+Automated ingestion-to-API and worker-to-scanner workflows exercise real
+strategies on labeled synthetic bars, including persistence, replay, duplicate
+prevention and zero orders. Frontend tests, type checking and production build
+pass; migration 0012 upgrade/downgrade/upgrade matches ORM metadata.
+
+**External acceptance remains open:** no independently verified real historical
+dataset, full-market production run, validated real-data model or SMTP delivery
+was available in this environment. No profitability or live-trading readiness
+claim is made. See [SCANNER_VALIDATION.md](SCANNER_VALIDATION.md).
