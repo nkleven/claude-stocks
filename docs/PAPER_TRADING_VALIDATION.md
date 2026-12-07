@@ -1,9 +1,11 @@
 # Paper-Trading Validation
 
 **Status as of 2026-12-07: not started.** There is **no** paper-trading track
-record. The system has never been connected to a broker's paper account,
-because this build environment has no network access to Alpaca and no API keys.
-Every trade the test suite produces runs against the in-process
+record. On 2026-12-07 the system connected to the Alpaca **paper** account for
+the first time: it read the account, reconciled (no positions, no
+discrepancies) and ingested market data. It placed no orders. The 90-day
+program needs a continuously running worker, which this ephemeral build
+environment cannot host. Every trade the test suite produces runs against the in-process
 `SimulatedBroker` on synthetic bars. Those results are reported in their own
 `simulated` category, which this program never counts.
 
@@ -88,7 +90,7 @@ administrator should apply before authorizing.
 
 | Category | Closed trades | Net P&L after modeled costs | Notes |
 |---|---|---|---|
-| Backtested (real data) | — | — | no real market data has been ingested in this environment |
+| Backtested (real data) | see [BACKTEST_RESULTS.md](BACKTEST_RESULTS.md) | — | 2021-08 to 2026-12, IEX data; no strategy passes walk-forward |
 | Simulated | test fixtures only | — | synthetic bars; not evidence of anything |
 | Paper | **0** | — | not started |
 | Live | **0** | — | not authorized |

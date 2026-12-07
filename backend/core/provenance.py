@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import math
 from collections.abc import Mapping
+from datetime import date, datetime
+from enum import Enum
 from typing import Any
 
 import numpy as np
@@ -37,13 +39,18 @@ def data_fingerprint(frames: Mapping[str, pd.DataFrame]) -> str:
 
 
 def json_safe(value: Any) -> Any:
-    """Recursively replace NaN/inf with None and numpy scalars with Python ones."""
+    """Plain JSON values: NaN/inf become None, numpy scalars Python ones, enums
+    their value and dates/datetimes ISO strings (JSON columns reject the rest)."""
     if isinstance(value, Mapping):
         return {str(k): json_safe(v) for k, v in value.items()}
     if isinstance(value, list | tuple):
         return [json_safe(v) for v in value]
     if isinstance(value, np.ndarray):
         return [json_safe(v) for v in value.tolist()]
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, datetime | date):
+        return value.isoformat()
     if isinstance(value, np.generic):
         value = value.item()
     if isinstance(value, float) and not math.isfinite(value):

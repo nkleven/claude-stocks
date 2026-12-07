@@ -196,3 +196,34 @@ def test_only_calibrated_forecasts_reach_the_ranking(db, calendar, loaded, unive
     assert out["candidates"][0]["symbol"] == a
     others = [x for s, x in by.items() if s != a]
     assert all(x["probability_up"] is None for x in others)
+
+
+def test_forecast_without_models_is_stored_as_plain_json(db, calendar, loaded, universe):
+    """Regression: the real forecast carries an ``as_of`` datetime even when every
+    model is missing; storing it in the JSON column must not fail the run."""
+
+    class NoModelsAI:
+        def forecast(self, symbol, as_of):
+            return {
+                "symbol": symbol,
+                "as_of": as_of,
+                "best_horizon": None,
+                "horizons": [
+                    {
+                        "horizon": h,
+                        "probability_up": None,
+                        "expected_return": None,
+                        "model_ids": {},
+                        "missing": ["direction", "forward_return"],
+                        "complete": False,
+                    }
+                    for h in (2, 5, 10)
+                ],
+            }
+
+    out = svc(db, calendar, loaded, [AlwaysBuy()], ai=NoModelsAI()).run()
+    assert out["status"] == "succeeded"
+    assert out["candidates"]
+    first = out["candidates"][0]
+    assert first["probability_up"] is None
+    assert isinstance(first["forecast"]["as_of"], str)
