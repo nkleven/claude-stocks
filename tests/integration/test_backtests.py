@@ -289,3 +289,50 @@ def test_database_rejects_invalid_backtest_rows(service, seeded, clock):
         s.flush()
     with seeded.session() as s:
         assert s.scalar(select(func.count()).select_from(BacktestTrade)) == 0
+
+
+def test_regime_and_exit_policy_are_applied_and_recorded(service, seeded):
+    plan = service.plan_backtest(strategy="breakout", start=START, end=END, symbols=SYMBOLS)
+    result = service.execute(plan, "tester")
+    with seeded.session() as s:
+        row = BacktestRepository(s).get(result.run_id)
+        regime = row.data["regime_policy"]
+        assert regime["applied"] is True
+        assert sum(regime["sessions_by_regime"].values()) == row.data["sessions"]
+        assert row.data["exit_policy"]["max_holding_sessions"] == 10
+        assert any("Exit policy on completed daily bars" in a for a in row.assumptions)
+        assert any("Open risk across positions" in a for a in row.assumptions)
+        reasons = {t.exit_reason for t in BacktestRepository(s).trades(row.id)}
+        assert reasons <= {
+            "stop",
+            "stop_gap",
+            "target",
+            "target_gap",
+            "signal",
+            "end_of_backtest",
+            "data_ended",
+            "time_exit",
+            "trend_invalidation",
+            "regime_exit",
+            "earnings_exit",
+        }
+
+
+def test_regime_always_without_index_data_blocks_entries(db, calendar, clock, loaded):
+    start = start_for(calendar, END, 520)
+    for i, symbol in enumerate(SYMBOLS):
+        frame = random_walk_frame(calendar, 520, seed=10 + i, start=start)
+        frame["volume"] *= 40
+        store_frame(db, symbol, frame, clock.now())
+    cfg = loaded.config.model_copy(
+        update={
+            "backtest": loaded.config.backtest.model_copy(update={"apply_regime_policy": "always"})
+        }
+    )
+    svc = BacktestService(db, loaded.model_copy(update={"config": cfg}), clock, calendar)
+    plan = svc.plan_backtest(strategy="breakout", start=START, end=END, symbols=SYMBOLS)
+    result = svc.execute(plan, "tester")
+    with db.session() as s:
+        row = BacktestRepository(s).get(result.run_id)
+        assert row.metrics["trades"] == 0
+        assert set(row.data["regime_policy"]["sessions_by_regime"]) == {"unknown"}

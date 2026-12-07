@@ -19,7 +19,10 @@ from backend.api.routers import (
     ingestion,
     market_data,
     notifications,
+    orgs,
+    regime,
     risk,
+    scanner,
     signals,
     system,
     trading,
@@ -156,6 +159,9 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     app.include_router(ai.router)
     app.include_router(trading.router)
     app.include_router(notifications.router)
+    app.include_router(regime.router)
+    app.include_router(scanner.router)
+    app.include_router(orgs.router)
     return app
 
 

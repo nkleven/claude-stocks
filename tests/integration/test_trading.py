@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -390,11 +391,20 @@ def test_a_rejected_order_is_journaled_and_may_be_retried(world, db, calendar, m
                 raise BrokerRejectedError("simulated", "insufficient buying power", status_code=403)
             return super()._place(request)
 
+    class Recorder:
+        def __init__(self):
+            self.kinds = []
+
+        def emit(self, kind, title, body, **_):
+            self.kinds.append(kind.value)
+
+    events = Recorder()
     refusing = Refusing(clock=world.clock, calendar=calendar, price_of=world.prices)
-    env = world.make(broker=refusing)
+    env = world.make(broker=refusing, events=events)
     result = env.svc.run_cycle()
     assert outcomes(result) == [("AAA", "s1", "failed")]
     assert rows(db, Order)[0].status == "rejected"
+    assert "order_rejected" in events.kinds
     refusing.refuse = False
     world.clock.advance(timedelta(minutes=15))
     assert outcomes(env.svc.run_cycle()) == [("AAA", "s1", "submitted")]
@@ -431,3 +441,184 @@ def test_portfolio_counts_open_journal_orders_as_pending(world, db, calendar, ma
     assert pending.symbol == "AAA" and pending.price == pytest.approx(market["AAA"])
     assert state.orders_today == 1 and pending.idempotency_key in state.used_keys
     assert state.buying_power == world.broker.get_account().cash  # no margin
+
+
+# -- the position exit policy in the trading loop -------------------------------------------
+
+
+def _open_and_age(world, db, calendar, market, sessions_ago, **trade_updates):
+    """Open AAA through a cycle, then pretend the entry was ``sessions_ago`` sessions back."""
+    world.signals.signals = [sig(calendar, market, "AAA", "s1")]
+    env = world.make()
+    env.svc.run_cycle()
+    world.signals.signals = []
+    d = calendar.local_date(NOW)
+    for _ in range(sessions_ago):
+        d = calendar.previous_session(d)
+    with db.session() as s:
+        trade = s.query(Trade).one()
+        trade.entry_at = calendar.session(d).open + timedelta(minutes=30)
+        for k, v in trade_updates.items():
+            setattr(trade, k, v)
+    world.clock.advance(timedelta(minutes=15))
+    return env
+
+
+def test_time_exit_closes_a_position_past_the_hard_cap(world, db, calendar, market):
+    env = _open_and_age(world, db, calendar, market, 25)
+    result = env.svc.run_cycle()
+    (proposal,) = result.summary()["proposals"]
+    assert proposal["outcome"] == "submitted" and proposal["exit_policy"] == "time_exit"
+    assert proposal["strategy"] == "s1" and proposal["action"] == "sell"
+    (trade,) = rows(db, Trade)
+    assert trade.status == "closed"
+    exit_ = rows(db, Order, leg="exit")[0]
+    assert exit_.intent == "close" and "exit policy (time_exit)" in exit_.details["note"]
+    assert rows(db, RiskDecisionRecord)[-1].approved
+    # Decided once per completed candle: the next cycle does nothing more.
+    world.clock.advance(timedelta(minutes=15))
+    assert env.svc.run_cycle().summary()["proposals"] == []
+
+
+def test_a_close_through_the_trailing_stop_exits(world, db, calendar, market):
+    env = _open_and_age(world, db, calendar, market, 1, trailing_stop=market["AAA"] * 1.5)
+    (proposal,) = env.svc.run_cycle().summary()["proposals"]
+    assert proposal["exit_policy"] == "trailing_stop" and proposal["outcome"] == "submitted"
+
+
+def test_no_exit_decision_on_stale_daily_data(world, db, calendar, market, loaded):
+    env = _open_and_age(world, db, calendar, market, 25)
+    later = NOW + timedelta(days=7)  # stored bars end 2024-07-09: a week stale
+    cycle = SimpleNamespace(as_of=later, errors=[])
+    assert env.svc._policy_exits(cycle, None, set()) == []
+    assert "exit policy not evaluated" in cycle.errors[0]
+    (trade,) = rows(db, Trade)
+    assert trade.status == "open"
+
+
+def test_exit_policy_can_be_turned_off_for_the_loop(world, db, calendar, market, loaded):
+    exits = loaded.config.exits.model_copy(update={"apply_in_trading_loop": False})
+    off = loaded.model_copy(update={"config": loaded.config.model_copy(update={"exits": exits})})
+    env = _open_and_age(world, db, calendar, market, 25)
+    env.svc.config = off.config
+    assert env.svc.run_cycle().summary()["proposals"] == []
+
+
+# -- the emergency procedure ---------------------------------------------------------------
+
+
+class Resting(SimulatedBroker):
+    """Entries rest at the broker unfilled while ``rest`` is set."""
+
+    rest = True
+
+    def _fill(self, o, price):
+        if self.rest and o["side"] == "buy":
+            return
+        super()._fill(o, price)
+
+
+def _halt(db, now):
+    from backend.database.models import RiskState
+
+    with db.session() as s:
+        row = s.get(RiskState, 1)
+        if row is None:
+            row = RiskState(id=1, kill_switch=False, halt_details={}, updated_at=now)
+            s.add(row)
+        row.halted, row.halt_reason, row.halted_at = True, "drawdown", now
+        row.updated_at = now
+
+
+def _with_policy(env, loaded, policy):
+    risk = loaded.config.risk.model_copy(update={"emergency_position_policy": policy})
+    env.svc.config = loaded.config.model_copy(update={"risk": risk})
+
+
+def test_kill_switch_cancels_resting_entries_and_is_audited(world, db, calendar, market):
+    broker = Resting(clock=world.clock, calendar=calendar, price_of=world.prices)
+    world.signals.signals = [sig(calendar, market, "AAA")]
+    env = world.make(broker=broker)
+    env.svc.run_cycle()
+    (entry,) = rows(db, Order, leg="entry")
+    assert entry.status in ("submitted", "new", "accepted")
+    env.risk.activate_kill_switch("ops", "broker incident")
+    out = env.svc.apply_controls("ops")
+    assert out["cancelled_entries"] == ["AAA"] and out["kill_switch"] is True
+    (entry,) = rows(db, Order, leg="entry")
+    assert entry.status == "canceled"
+    with db.session() as s:
+        (event,) = AuditRepository(s).list(action="risk.emergency_procedure")
+        assert event.details["cancelled_entries"] == ["AAA"]
+    # Idempotent: nothing left to cancel.
+    again = env.svc.apply_controls("ops")
+    assert again["cancelled_entries"] == [] and again["uncancellable_entries"] == []
+
+
+def test_no_emergency_procedure_while_trading_is_allowed(world, calendar, market):
+    assert world.make().svc.apply_controls() is None
+
+
+def test_halt_holds_positions_with_stops_by_default(world, db, calendar, market):
+    world.signals.signals = [sig(calendar, market, "AAA")]
+    env = world.make()
+    env.svc.run_cycle()
+    _halt(db, world.clock.now())
+    world.signals.signals = []
+    world.clock.advance(timedelta(minutes=15))
+    result = env.svc.run_cycle()
+    em = result.summary()["emergency"]
+    assert em["halted"] and em["position_policy"] == "hold_with_stops"
+    assert em["held"] == ["AAA"] and em["unprotected_positions"] == [] and em["closes"] == []
+    assert world.broker.get_positions()[0].symbol == "AAA"
+
+
+def test_hold_policy_reports_a_position_without_a_working_stop(world, db, calendar, market):
+    world.signals.signals = [sig(calendar, market, "AAA")]
+    env = world.make()
+    env.svc.run_cycle()
+    stop = next(o for o in rows(db, Order) if o.leg == "stop_loss")
+    world.broker.cancel_order(stop.broker_order_id)
+    env.svc.reconcile("test")
+    _halt(db, world.clock.now())
+    out = env.svc.apply_controls()
+    assert out["unprotected_positions"] == ["AAA"]
+
+
+def test_flatten_when_safe_closes_with_risk_checked_orders(world, db, calendar, market, loaded):
+    world.signals.signals = [sig(calendar, market, "AAA")]
+    env = world.make()
+    env.svc.run_cycle()
+    _halt(db, world.clock.now())
+    _with_policy(env, loaded, "flatten_when_safe")
+    world.clock.advance(timedelta(minutes=15))
+    out = env.svc.apply_controls("ops")
+    (close,) = out["closes"]
+    assert close["symbol"] == "AAA" and close["outcome"] == "submitted"
+    assert world.broker.get_positions() == []
+    env.svc.reconcile("test")
+    (trade,) = rows(db, Trade)
+    assert trade.status == "closed"
+
+
+def test_flatten_waits_for_an_open_market(world, db, calendar, market, loaded):
+    world.signals.signals = [sig(calendar, market, "AAA")]
+    env = world.make()
+    env.svc.run_cycle()
+    _halt(db, world.clock.now())
+    _with_policy(env, loaded, "flatten_when_safe")
+    world.clock.set(datetime(2024, 7, 11, 2, 0, tzinfo=UTC))  # 22:00 ET
+    out = env.svc.apply_controls()
+    assert out["closes"] == [] and out["held"] == ["AAA"]
+    assert out["flatten_skipped"] == "the market is closed"
+    assert world.broker.get_positions()[0].symbol == "AAA"
+
+
+def test_flatten_never_runs_under_the_kill_switch(world, db, calendar, market, loaded):
+    world.signals.signals = [sig(calendar, market, "AAA")]
+    env = world.make()
+    env.svc.run_cycle()
+    env.risk.activate_kill_switch("ops", "test")
+    _with_policy(env, loaded, "flatten_when_safe")
+    out = env.svc.apply_controls()
+    assert out["closes"] == [] and "kill switch" in out["flatten_skipped"]

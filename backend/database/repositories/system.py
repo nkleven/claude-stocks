@@ -110,6 +110,12 @@ class AuditRepository:
         self.s.flush()
         return event
 
+    def count_action_between(self, action: str, start: datetime, end: datetime) -> int:
+        q = select(func.count(AuditEvent.id)).where(
+            AuditEvent.action == action, AuditEvent.ts >= start, AuditEvent.ts < end
+        )
+        return int(self.s.scalar(q) or 0)
+
     def list(
         self, action: str | None = None, actor: str | None = None, limit: int = 100
     ) -> list[AuditEvent]:

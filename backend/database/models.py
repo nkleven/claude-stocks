@@ -17,6 +17,7 @@ from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
@@ -28,6 +29,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -230,6 +232,14 @@ class User(Base):
     failed_login_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime())
     last_login_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    # TOTP MFA: the seed is stored encrypted by the credential vault, never in
+    # clear; the last accepted time step blocks code reuse.
+    mfa_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    mfa_secret_enc: Mapped[str | None] = mapped_column(Text)
+    mfa_last_step: Mapped[int | None] = mapped_column(BigInteger)
+    # Incremented to revoke every token issued before (logout everywhere, password
+    # change, MFA reset).
+    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class AuditEvent(Base):
@@ -886,6 +896,9 @@ class Trade(Base):
     entry_price: Mapped[float] = mapped_column(Float)
     entry_at: Mapped[datetime] = mapped_column(UTCDateTime())
     stop_price: Mapped[float | None] = mapped_column(Float)
+    # The exit policy's trailing stop (raised only), checked on completed daily
+    # closes; the broker-side protective stop stays at ``stop_price``.
+    trailing_stop: Mapped[float | None] = mapped_column(Float)
     target_price: Mapped[float | None] = mapped_column(Float)
     exit_qty: Mapped[int] = mapped_column(Integer, default=0)
     exit_price: Mapped[float | None] = mapped_column(Float)
@@ -931,7 +944,8 @@ class WorkerRun(Base):
     __table_args__ = (
         CheckConstraint("mode IN ('paper', 'live')", name="valid_mode"),
         CheckConstraint(
-            "kind IN ('trading_cycle', 'ingestion', 'daily_report')", name="valid_kind"
+            "kind IN ('trading_cycle', 'ingestion', 'daily_report', 'market_analysis')",
+            name="valid_kind",
         ),
         CheckConstraint(
             "status IN ('running', 'succeeded', 'partial', 'failed', 'skipped')",
@@ -1021,3 +1035,239 @@ class Notification(Base):
     reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
     sent_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+# -- Phase 8-9: market regime, opportunity scanner, prediction tracking ----------------
+
+REGIME_VALUES = (
+    "'strong_bullish', 'moderate_bullish', 'neutral', 'moderate_bearish', "
+    "'strong_bearish', 'unknown'"
+)
+
+
+class MarketRegimeRecord(Base):
+    """The market regime computed after each completed session (history kept)."""
+
+    __tablename__ = "market_regimes"
+    __table_args__ = (
+        CheckConstraint(f"regime IN ({REGIME_VALUES})", name="valid_regime"),
+        UniqueConstraint("session_date"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    session_date: Mapped[date] = mapped_column(Date, index=True)
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime())
+    regime: Mapped[str] = mapped_column(String(24))
+    score: Mapped[float | None] = mapped_column(Float)
+    components: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    reasons: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    policy: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    synthetic_data: Mapped[bool] = mapped_column(Boolean, default=False)
+    config_sha256: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class ScannerRun(Base):
+    __tablename__ = "scanner_runs"
+    __table_args__ = (
+        CheckConstraint("status IN ('running', 'succeeded', 'failed')", name="valid_status"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    session_date: Mapped[date] = mapped_column(Date, index=True)
+    status: Mapped[str] = mapped_column(String(16))
+    triggered_by: Mapped[str] = mapped_column(String(64))
+    universe_size: Mapped[int] = mapped_column(Integer, default=0)
+    eligible_count: Mapped[int] = mapped_column(Integer, default=0)
+    candidate_count: Mapped[int] = mapped_column(Integer, default=0)
+    exclusions: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    regime: Mapped[str | None] = mapped_column(String(24))
+    synthetic_data: Mapped[bool] = mapped_column(Boolean, default=False)
+    config_sha256: Mapped[str] = mapped_column(String(64))
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class ScannerCandidate(Base):
+    """One ranked opportunity. Every number is computed from stored data at the
+    run's ``as_of``; quantities that could not be computed are NULL, never estimated."""
+
+    __tablename__ = "scanner_candidates"
+    __table_args__ = (
+        UniqueConstraint("run_id", "rank"),
+        UniqueConstraint("run_id", "symbol"),
+        CheckConstraint("rank >= 1", name="positive_rank"),
+        CheckConstraint("stop < entry AND entry < target", name="long_levels"),
+        CheckConstraint(
+            "probability_up IS NULL OR (probability_up >= 0 AND probability_up <= 1)",
+            name="probability_range",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("scanner_runs.id", ondelete="CASCADE"), index=True
+    )
+    rank: Mapped[int] = mapped_column(Integer)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str | None] = mapped_column(String(256))
+    price: Mapped[float] = mapped_column(Price)
+    bar_ts: Mapped[datetime] = mapped_column(UTCDateTime())
+    strategy: Mapped[str] = mapped_column(String(64))
+    score: Mapped[float] = mapped_column(Float)
+    horizon: Mapped[int | None] = mapped_column(Integer)
+    expected_return: Mapped[float | None] = mapped_column(Float)
+    probability_up: Mapped[float | None] = mapped_column(Float)  # calibrated only
+    entry: Mapped[float] = mapped_column(Price)
+    stop: Mapped[float] = mapped_column(Price)
+    target: Mapped[float] = mapped_column(Price)
+    risk_reward: Mapped[float] = mapped_column(Float)
+    holding_sessions: Mapped[int] = mapped_column(Integer)
+    relative_strength: Mapped[float | None] = mapped_column(Float)
+    volume_ratio: Mapped[float | None] = mapped_column(Float)
+    liquidity: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    earnings: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    indicators: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    forecast: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    flags: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    reason: Mapped[str] = mapped_column(Text)
+
+
+class PredictionLog(Base):
+    """Every production-model prediction used by the scanner, kept so it can be
+    compared with what actually happened (continuous evaluation)."""
+
+    __tablename__ = "prediction_logs"
+    __table_args__ = (
+        UniqueConstraint("model_id", "symbol", "bar_ts"),
+        Index("ix_prediction_logs_pending", "evaluated_at", "label_due"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    model_id: Mapped[int] = mapped_column(ForeignKey("ml_models.id", ondelete="CASCADE"))
+    model_name: Mapped[str] = mapped_column(String(64), index=True)
+    target: Mapped[str] = mapped_column(String(16))
+    kind: Mapped[str] = mapped_column(String(16))
+    horizon: Mapped[int] = mapped_column(Integer)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    bar_ts: Mapped[datetime] = mapped_column(UTCDateTime())  # the decision bar
+    value: Mapped[float] = mapped_column(Float)
+    calibrated: Mapped[bool] = mapped_column(Boolean, default=False)
+    features: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    label_due: Mapped[date] = mapped_column(Date)  # session whose close completes the label
+    actual: Mapped[float | None] = mapped_column(Float)
+    evaluated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+# -- Phase 14: organizations (tenants) ---------------------------------------------------
+#
+# Tenant-owned rows carry ``org_id``. On PostgreSQL they are protected by
+# row-level security policies (migration 0011): a session sees only the rows of
+# the organization in ``app.org_id`` unless it is a platform-administrator
+# session (``app.platform_admin = on``). The services also filter by org_id
+# explicitly (defense in depth); SQLite has no RLS and relies on that filter.
+
+
+class Organization(Base):
+    __tablename__ = "organizations"
+    __table_args__ = (
+        CheckConstraint("status IN ('active', 'suspended')", name="valid_status"),
+        CheckConstraint(
+            "subscription_status IN ('none', 'trialing', 'active', 'past_due', 'canceled')",
+            name="valid_subscription_status",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    slug: Mapped[str] = mapped_column(String(64), unique=True)
+    name: Mapped[str] = mapped_column(String(128))
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    # Subscription placeholders for a future billing integration (no billing here).
+    plan: Mapped[str] = mapped_column(String(32), default="none")
+    subscription_status: Mapped[str] = mapped_column(String(16), default="none")
+    billing_customer_ref: Mapped[str | None] = mapped_column(String(64))
+    created_by: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class Membership(Base):
+    __tablename__ = "memberships"
+    __table_args__ = (
+        UniqueConstraint("org_id", "user_id"),
+        CheckConstraint("role IN ('owner', 'admin', 'trader', 'viewer')", name="valid_role"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    org_id: Mapped[int] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    role: Mapped[str] = mapped_column(String(16))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class BrokerConnection(Base):
+    """An organization's own brokerage credentials, encrypted by the credential
+    vault with a purpose bound to (org, broker, environment). Paper and live are
+    separate rows; a live connection is unusable until live trading is
+    authorized through the live gate. Plaintext never leaves the backend."""
+
+    __tablename__ = "broker_connections"
+    __table_args__ = (
+        UniqueConstraint("org_id", "broker", "environment"),
+        CheckConstraint("environment IN ('paper', 'live')", name="valid_environment"),
+        CheckConstraint("status IN ('active', 'revoked')", name="valid_status"),
+        CheckConstraint(
+            "status <> 'revoked' OR (key_id_enc IS NULL AND secret_enc IS NULL)",
+            name="revoked_has_no_secret",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    org_id: Mapped[int] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE"), index=True
+    )
+    broker: Mapped[str] = mapped_column(String(16))
+    environment: Mapped[str] = mapped_column(String(8))
+    key_id_enc: Mapped[str | None] = mapped_column(Text)
+    secret_enc: Mapped[str | None] = mapped_column(Text)
+    key_fingerprint: Mapped[str | None] = mapped_column(String(16))
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    created_by: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class OrgRiskSettings(Base):
+    """Per-organization risk overrides. Each may only *tighten* the platform limit
+    of the same name (validated on write and again on read)."""
+
+    __tablename__ = "org_risk_settings"
+
+    org_id: Mapped[int] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE"), primary_key=True
+    )
+    overrides: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    updated_by: Mapped[str] = mapped_column(String(64))
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class UsageEvent(Base):
+    """Metered usage per organization (scanner runs, backtests, forecasts ...),
+    for future plans and quotas. Nothing here bills anyone."""
+
+    __tablename__ = "usage_events"
+    __table_args__ = (CheckConstraint("quantity >= 0", name="non_negative_quantity"),)
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    org_id: Mapped[int] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE"), index=True
+    )
+    kind: Mapped[str] = mapped_column(String(32))
+    quantity: Mapped[int] = mapped_column(Integer, default=1)
+    actor: Mapped[str] = mapped_column(String(64))
+    ts: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)

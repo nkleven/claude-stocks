@@ -126,6 +126,35 @@ def init_db() -> None:
     typer.echo("database migrated to head")
 
 
+@app.command("grant-app-role")
+def grant_app_role() -> None:
+    """Create or update the least-privilege PostgreSQL role the API and worker use.
+
+    Run as the schema owner after `init-db`. Needs APP_DATABASE_PASSWORD; the role
+    name is APP_DATABASE_ROLE (default trading_app). The role can read and write
+    rows but not change the schema, and row-level security applies to it.
+    """
+    from backend.database.roles import RoleSetupError, ensure_app_role
+    from backend.database.session import Database
+
+    settings = get_settings()
+    if settings.app_database_password is None:
+        typer.secho("APP_DATABASE_PASSWORD is not set", fg=typer.colors.RED, err=True)
+        raise typer.Exit(2)
+    db = Database(settings.database_url)
+    try:
+        result = ensure_app_role(
+            db.engine, settings.app_database_role, settings.app_database_password.get_secret_value()
+        )
+    except RoleSetupError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(2) from None
+    finally:
+        db.dispose()
+    action = "created" if result["created"] else "updated"
+    typer.echo(f"application role {result['role']} {action} (no superuser, no BYPASSRLS)")
+
+
 @app.command("create-user")
 def create_user(
     username: str,
@@ -1195,9 +1224,9 @@ def worker_run(
     with _container() as c:
         trader = _trader_or_exit(c)
         if isinstance(c.cache, MemoryCache):
-            if c.settings.environment is Environment.PRODUCTION:
+            if c.settings.environment in (Environment.STAGING, Environment.PRODUCTION):
                 typer.secho(
-                    "REDIS_URL is required for the worker in production (leader lock)",
+                    "REDIS_URL is required for the worker in staging and production (leader lock)",
                     fg=typer.colors.RED,
                     err=True,
                 )
@@ -1222,6 +1251,9 @@ def worker_run(
             leader=LeaderLock(c.cache),
             poll_seconds=poll_seconds,
             events=c.notifications,
+            regime=c.regime,
+            scanner=c.scanner,
+            monitor=c.monitor,
         )
         if once:
             try:
@@ -1375,6 +1407,29 @@ def trade_report(
     _echo(out)
 
 
+@trade_app.command("period-report")
+def trade_period_report(
+    period: Annotated[str, typer.Option(help="weekly or monthly")] = "weekly",
+    day: Annotated[
+        str | None, typer.Option("--date", help="Any date in the period (default: today)")
+    ] = None,
+    text: Annotated[bool, typer.Option(help="Plain-text summary instead of JSON")] = False,
+) -> None:
+    """Weekly or monthly report for this account mode, from the stored records."""
+    from backend.execution.reports import period_summary_text
+
+    if period not in ("weekly", "monthly"):
+        typer.secho("--period must be weekly or monthly", fg=typer.colors.RED, err=True)
+        raise typer.Exit(2)
+    with _container() as c:
+        d = _date(day, "--date") if day else c.calendar.local_date(c.clock.now())
+        out = c.period_reports.build(period, d)
+    if text:
+        typer.echo(period_summary_text(out))
+    else:
+        _echo(out)
+
+
 @live_app.command("status")
 def live_status() -> None:
     """Every live-trading gate, what still blocks live orders, the paper record."""
@@ -1457,6 +1512,74 @@ def notify_test() -> None:
         raise typer.Exit(1)
 
 
+# -- Phase 8: regime, forecast suite ------------------------------------------------------
+
+regime_app = typer.Typer(
+    help="Market regime (descriptive; policy in config).", no_args_is_help=True
+)
+app.add_typer(regime_app, name="regime")
+
+
+@regime_app.command("show")
+def regime_show(
+    as_of: Annotated[str | None, typer.Option(help="ISO time with offset; default now")] = None,
+) -> None:
+    """Compute the regime from stored bars (stores nothing)."""
+    with _container() as c:
+        result, info = c.regime.compute(_parse_dt(as_of))
+    _echo({**result.to_dict(), **info})
+
+
+@regime_app.command("record")
+def regime_record() -> None:
+    """Compute and store the regime for the last completed session."""
+    with _container() as c:
+        _echo(c.regime.record(actor="cli"))
+
+
+@regime_app.command("history")
+def regime_history(limit: int = 30) -> None:
+    with _container() as c:
+        _echo(c.regime.history(limit=limit))
+
+
+@ai_app.command("train-suite")
+def ai_train_suite(
+    start: Start,
+    end: End,
+    symbols: SymbolsOpt = None,
+    algorithm: Annotated[str | None, typer.Option(help="xgboost | gbm")] = None,
+) -> None:
+    """Train every (target, horizon) family of ai.horizon_suite as *candidates*.
+
+    Each family still needs validation, administrator approval and promotion."""
+    with _container() as c:
+        plans = _ai_call(
+            c.ai.plan_suite,
+            start=_date(start, "start"),
+            end=_date(end, "end"),
+            symbols=_symbols(c, symbols, universe_only=True) if symbols else None,
+            algorithm=algorithm,
+        )
+        out = []
+        for plan in plans:
+            typer.secho(f"training: {json.dumps(plan.describe())}", err=True)
+            result = _ai_call(c.ai.train, plan, "cli")
+            _warn_synthetic(result.model)
+            out.append(result.summary())
+    _echo(out)
+
+
+@ai_app.command("forecast")
+def ai_forecast(
+    symbol: str,
+    as_of: Annotated[str | None, typer.Option(help="ISO time with offset; default now")] = None,
+) -> None:
+    """Multi-horizon forecast from production models (missing models reported)."""
+    with _container() as c:
+        _echo(_ai_call(c.ai.forecast, symbol, _parse_dt(as_of)))
+
+
 @app.command("serve")
 def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
     """Run the API server."""
@@ -1477,3 +1600,57 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+# -- Phase 9: scanner -----------------------------------------------------------------------
+
+scanner_app = typer.Typer(help="Ranked swing-trade candidates.", no_args_is_help=True)
+app.add_typer(scanner_app, name="scanner")
+
+
+@scanner_app.command("run")
+def scanner_run(
+    as_of: Annotated[str | None, typer.Option(help="ISO time with offset; default now")] = None,
+) -> None:
+    """Screen the universe, rank setups and store the run."""
+    with _container() as c:
+        _echo(c.scanner.run(_parse_dt(as_of), triggered_by="cli"))
+
+
+@scanner_app.command("show")
+def scanner_show(
+    run_id: Annotated[int | None, typer.Option(help="default: the latest run")] = None,
+) -> None:
+    with _container() as c:
+        out = c.scanner.get(run_id) if run_id else c.scanner.latest()
+    if out is None:
+        typer.echo("no scanner run found", err=True)
+        raise typer.Exit(1)
+    _echo(out)
+
+
+@live_app.command("validation")
+def live_validation(
+    write: Annotated[str | None, typer.Option(help="also write a Markdown report here")] = None,
+) -> None:
+    """Evaluate the paper-trading validation program (never enables live trading)."""
+    from pathlib import Path
+
+    from backend.execution.validation import report_markdown
+
+    with _container() as c:
+        out = c.validation.evaluate()
+    if write:
+        Path(write).write_text(report_markdown(out))
+    _echo(out)
+
+
+@ai_app.command("monitor")
+def ai_monitor(
+    report_only: Annotated[bool, typer.Option(help="do not resolve labels")] = False,
+) -> None:
+    """Compare logged predictions with realized outcomes; report drift (no changes)."""
+    with _container() as c:
+        if not report_only:
+            _echo(c.monitor.run())
+        _echo(c.monitor.report())

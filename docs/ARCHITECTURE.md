@@ -79,7 +79,8 @@ degrades to a pass-through; locks fail closed (no job runs rather than two).
 ```
 backend/
   core/           config, enums, logging, clock, trading calendar, cache/locks,
-                  rate limiting, circuit breaker, security (hashing, JWT), errors
+                  rate limiting, circuit breaker, security (hashing, JWT), TOTP,
+                  credential vault, errors
   database/       SQLAlchemy models, session management, repositories, Alembic migrations
   data/           domain models, provider abstraction + providers, validation,
                   data quality (gaps, staleness), ingestion and read services
@@ -93,12 +94,18 @@ backend/
   brokerages/     broker interface, Alpaca adapter, simulated broker, broker HTTP client
   execution/      order gateway (the only caller of submit_order), order journal,
                   trading service (cycles), reconciliation, worker, live gate,
-                  daily report, read-only records
+                  exit policy, emergency procedure, daily/weekly/monthly reports,
+                  paper validation, read-only records
+  regime/         market regime engine (labels, tighten-only exposure rules)
+  scanner/        eligibility screen, ranking, persisted scanner runs
+  tenancy/        organizations, memberships, broker connections, org risk, usage
   notifications/  (Phase 7) notifier interface, email
   api/            FastAPI app, routers, dependencies, schemas
   cli.py          operator CLI (`trading ...`)
 config/           trading.yaml: universe, providers, risk limits, schedule (no secrets)
-docker/           Dockerfile, docker-compose.yml, entrypoint
+docker/           Dockerfile, docker-compose.yml (+ .prod.yml), entrypoint
+deploy/aws/ecs/   ECS Fargate task definition templates (not deployed)
+config/environments/  staging and production settings templates (no secrets)
 docs/             this document, roadmap, risks, setup, data providers
 frontend/         (Phase 7) Next.js + TypeScript dashboard
 tests/            unit/, integration/, api/ ... ; fixtures are synthetic and labelled as such
@@ -470,15 +477,49 @@ Details: [EXECUTION.md](EXECUTION.md).
   service; read-only root filesystems, all capabilities dropped,
   `no-new-privileges`, memory/CPU limits; Prometheus, Alertmanager and a
   scheduled backup service. Runbooks: [RUNBOOKS.md](RUNBOOKS.md).
-* No secrets are stored in the database (users hold Argon2id hashes; model
-  artifacts are signed, not secret); secrets come from the environment or
-  mounted files only, so no database encryption key is needed.
+* Platform secrets come from the environment or mounted files only. Since
+  Phase 12, two kinds of secret are stored in the database, always encrypted
+  with the credential vault: MFA seeds and per-organization broker keys (see
+  4.12).
 
 Earlier parts of the security model: JWT auth with
 role-based access (viewer/trader/admin), Argon2 password hashing, login
 rate limiting, encryption of any secret stored in the database (Fernet with a
 key from the environment), structured JSON logs with secret redaction,
 database backups, health/readiness endpoints, error monitoring hook.
+
+### 4.12 Phases 8–15 additions — implemented
+
+* **Regime engine** (`regime/`): labels each session from completed index and
+  sector closes. Human-written rules map a label to entry permission, an
+  exposure multiplier and an exit flag; they can only tighten. `unknown` blocks
+  entries and never forces exits.
+* **Scanner** (`scanner/`): eligibility screen (`scanner/eligibility.py`:
+  common stock, exchange, price, liquidity, history, volatility, gaps, spread,
+  earnings proximity), then a ranking score. The AI component counts only with
+  a calibrated forecast. Runs, candidates and the logged predictions are
+  persisted. Scanner and regime code cannot import execution, brokers or risk
+  (architecture tests).
+* **Exit policy** (`strategies/exits.py`, shared by the backtester and the
+  trading loop): trailing, time, trend, regime and earnings exits on completed
+  daily candles. A policy exit is a CLOSE order through the risk engine and the
+  gateway.
+* **Emergency procedure** (`TradingService._emergency`): see RISK_POLICY.md §6.
+* **Paper validation** (`execution/validation.py`): backtested, simulated, paper
+  and live results are kept in separate categories, and only paper results count.
+* **Model monitoring** (`ai/monitoring.py`): resolves logged predictions with the
+  training labeller. Computes accuracy, calibration, by-regime performance and
+  feature PSI, and emits `model_drift`. Retraining and promotion stay manual.
+* **Period reports** (`execution/reports.py`): weekly and monthly reports from
+  stored records of one mode.
+* **Security**: TOTP MFA (`core/totp.py`); admin endpoints require an MFA
+  session where configured. Per-user `token_version` revokes tokens. The Fernet
+  vault (`core/vault.py`) binds each ciphertext to a purpose. The least-privilege
+  DB role comes from `database/roles.py`.
+* **Tenancy** (`tenancy/`): organizations, memberships, encrypted broker
+  connections (write-only API), tighten-only risk overrides, usage events, and
+  PostgreSQL RLS keyed on `app.org_id`/`app.user_id`/`app.platform_admin`. The
+  trading tables are **not** tenant-scoped yet (SAAS_READINESS.md).
 
 ## 5. Key data flows
 
@@ -503,7 +544,7 @@ re-promoting the previous version.
 | Mode | Broker | Data | How enabled |
 |---|---|---|---|
 | `backtest` | backtest engine (simulated fills) | stored bars only, replayed session by session | CLI / API job |
-| `paper` (default) | none, simulated, or Alpaca paper API (`BROKER`) | live/delayed provider data | default `TRADING_MODE` |
+| `paper` (default) | none, simulated, or Alpaca paper API (`BROKER`) | live/delayed provider data | default `TRADING_MODE`; the only mode staging accepts |
 | `live` | Alpaca live API | live provider data | env flag + confirmation phrase + admin authorization + paper record (never automatic) |
 
 ## 7. Security model
@@ -511,7 +552,11 @@ re-promoting the previous version.
 * Secrets only in environment variables or a secrets manager; `SecretStr`
   everywhere; redaction filter on all logs; `.env` git-ignored.
 * Authentication: OAuth2 password flow issuing short-lived JWTs (HS256,
-  secret from env; startup fails in production without one).
+  secret from env; startup fails in staging and production without one).
+  Optional TOTP MFA, required for administrator actions in staging and
+  production; tokens are revocable per user.
+* Database: migrations run as the schema owner; the API and worker connect as a
+  role without SUPERUSER or BYPASSRLS (production compose and AWS design).
 * Authorization: `viewer` (read), `trader` (run ingestion/backtests, dry-run
   risk evaluations, turn the kill switch on, manage paper trading), `admin`
   (users, turning the kill switch off, resetting halts, live authorization,

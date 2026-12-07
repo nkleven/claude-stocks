@@ -60,7 +60,7 @@ def test_status_without_any_stored_state(risk):
     assert st["kill_switch"] is False and st["halted"] is False
     assert st["trading_allowed"] is True and st["exits_allowed"] is True
     assert st["account"] is None and st["account_mode"] == "paper"
-    assert st["limits"]["max_daily_loss_pct"] == 0.02
+    assert st["limits"]["max_daily_loss_pct"] == 0.015
     assert st["config_sha256"] == risk.trading.sha256
 
 
@@ -129,9 +129,9 @@ def snapshot(risk, equity, ts, **kw):
 @pytest.mark.parametrize(
     ("equity", "halts"),
     [
-        (98_001.0, False),  # 1.999% down: just below the 2% limit
-        (98_000.0, True),  # exactly 2%: the limit is reached
-        (97_999.0, True),  # just above
+        (98_501.0, False),  # 1.499% down: just below the 1.5% limit
+        (98_500.0, True),  # exactly 1.5%: the limit is reached
+        (98_499.0, True),  # just above
     ],
 )
 def test_daily_loss_limit_halts_trading_at_the_threshold(risk, db, calendar, equity, halts):
@@ -148,7 +148,7 @@ def test_daily_loss_limit_halts_trading_at_the_threshold(risk, db, calendar, equ
     if halts:
         assert st["halt_reason"] == "daily_loss"
         assert st["halt_details"]["reference_equity"] == 100_000.0
-        assert st["halt_details"]["limit_pct"] == 0.02
+        assert st["halt_details"]["limit_pct"] == 0.015
         assert actions(db) == ["risk.halted"]
     else:
         assert actions(db) == []
@@ -183,17 +183,18 @@ def test_without_an_earlier_snapshot_the_first_of_the_session_is_the_reference(r
     assert second.daily_reference_equity == 50_000.0 and second.halt_triggered == "daily_loss"
 
 
-@pytest.mark.parametrize(("days", "halts"), [(6, False), (7, True)])
+@pytest.mark.parametrize(("days", "halts"), [(8, False), (9, True)])
 def test_drawdown_limit_halts_across_sessions(risk, db, calendar, days, halts):
-    """1.5% down every session never reaches the 2% daily limit, but the 10%
-    drawdown from the peak is reached on the 7th day (0.985**7 = 0.8995)."""
+    """1% down every session never reaches the 1.5% daily limit, but the 8%
+    drawdown from the peak is reached on the 9th day (0.99**8 = 0.9227,
+    0.99**9 = 0.9135)."""
     first = start_for(calendar, TODAY, days + 1)
     sessions = calendar.sessions(first, TODAY)
     results = [
-        snapshot(risk, 110_000.0 * 0.985**k, at_close(calendar, d, minutes=10))
+        snapshot(risk, 110_000.0 * 0.99**k, at_close(calendar, d, minutes=10))
         for k, d in enumerate(sessions)
     ]
-    assert all(r.daily_loss_pct < 0.02 for r in results)
+    assert all(r.daily_loss_pct < 0.015 for r in results)
     assert results[-1].peak_equity == 110_000.0
     assert results[-1].halt_triggered == ("drawdown" if halts else None)
     assert risk.status()["halt_reason"] == ("drawdown" if halts else None)
@@ -209,7 +210,7 @@ def test_admin_reset_rebases_references_not_limits(risk, db, calendar):
     assert st["daily_reference_session"] == TODAY.isoformat()
     assert st["daily_reference_equity"] == 97_900.0 and st["peak_equity"] == 97_900.0
     assert st["last_reset_by"] == "admin1"
-    assert st["limits"]["max_daily_loss_pct"] == 0.02  # unchanged
+    assert st["limits"]["max_daily_loss_pct"] == 0.015  # unchanged
     # A further small loss today is measured from the reset equity...
     small = snapshot(risk, 97_500.0, MORNING + timedelta(hours=1))
     assert small.daily_reference_equity == 97_900.0 and small.halted is False

@@ -285,6 +285,19 @@ def list_reports(
     return container.reports.list(limit=limit, offset=offset)
 
 
+@router.get("/reports/period/{period}")
+def period_report(
+    period: Literal["weekly", "monthly"],
+    on: date | None = Query(default=None, description="Any date in the period (default: today)"),
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Weekly or monthly report for this deployment's account mode, built from the
+    stored records. Never combined with other modes or with backtests."""
+    today = container.calendar.local_date(container.clock.now())
+    return container.period_reports.build(period, on or today)
+
+
 @router.get("/reports/{session_date}")
 def get_report(
     session_date: date,
@@ -354,3 +367,14 @@ def live_revoke(
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+
+
+@router.get("/validation")
+def paper_validation(
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+):
+    """The paper-trading validation program's criteria and the results by category
+    (paper, simulated, live, backtest; never combined). Informational only: it
+    does not authorize live trading."""
+    return container.validation.evaluate()

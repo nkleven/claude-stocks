@@ -89,6 +89,9 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+psycopg://trading:trading@localhost:5432/trading"
     database_echo: bool = False
+    # Least-privilege login role for the API and worker (see `trading grant-app-role`).
+    app_database_role: str = "trading_app"
+    app_database_password: SecretStr | None = None
     redis_url: str | None = "redis://localhost:6379/0"
     trading_config_path: Path = DEFAULT_TRADING_CONFIG
 
@@ -159,6 +162,17 @@ class Settings(BaseSettings):
     # ephemeral key is used, so models trained then cannot be loaded after a restart.
     model_signing_key: SecretStr | None = None
 
+    # Encrypts stored secrets (MFA seeds, per-organization broker credentials) with
+    # Fernet (AES-128-CBC + HMAC-SHA256). Comma-separated urlsafe-base64 32-byte
+    # keys; the first encrypts, all decrypt (rotation). Required in production;
+    # in development an ephemeral key is used (stored secrets do not survive a
+    # restart). Generate: python -c "from cryptography.fernet import Fernet;
+    # print(Fernet.generate_key().decode())"
+    credential_encryption_keys: SecretStr | None = None
+    # Administrator actions (halt reset, kill-switch release, model promotion,
+    # live authorization, user administration) need a session that passed MFA.
+    require_admin_mfa: bool = False
+
     http_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
     http_max_retries: int = Field(default=4, ge=0, le=10)
 
@@ -192,6 +206,7 @@ class Settings(BaseSettings):
         "redis_url",
         "sec_edgar_user_agent",
         "model_signing_key",
+        "credential_encryption_keys",
         "smtp_host",
         "smtp_username",
         "smtp_password",
@@ -299,14 +314,21 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _check_production(self) -> Self:
-        if self.environment is Environment.PRODUCTION:
+        if self.environment is Environment.STAGING and self.trading_mode is not TradingMode.PAPER:
+            raise ValueError("staging is paper-only: TRADING_MODE must be paper")
+        if self.environment in (Environment.STAGING, Environment.PRODUCTION):
+            name = self.environment.value
             if self.jwt_secret is None or len(self.jwt_secret.get_secret_value()) < 32:
-                raise ValueError("JWT_SECRET of at least 32 characters is required in production")
+                raise ValueError(f"JWT_SECRET of at least 32 characters is required in {name}")
             key = self.model_signing_key
             if key is None or len(key.get_secret_value()) < 32:
                 raise ValueError(
-                    "MODEL_SIGNING_KEY of at least 32 characters is required in production"
+                    f"MODEL_SIGNING_KEY of at least 32 characters is required in {name}"
                 )
+            if self.credential_encryption_keys is None:
+                raise ValueError(f"CREDENTIAL_ENCRYPTION_KEYS is required in {name}")
+            if not self.require_admin_mfa:
+                raise ValueError(f"REQUIRE_ADMIN_MFA must be true in {name}")
         return self
 
     @field_validator("sec_edgar_user_agent")
@@ -500,9 +522,22 @@ class RiskConfig(_Strict):
     approval_ttl_seconds: int = Field(default=60, ge=5, le=900)
     require_stop_loss: bool = True
     allow_short: bool = False
+    # Sum over open positions and pending entries of (entry - stop) x shares,
+    # as a fraction of equity: the loss if every stop filled at its price.
+    max_portfolio_risk_pct: float = Field(default=0.02, gt=0, le=0.10)
+    # Market value in one sector (unknown sectors count together as one).
+    max_sector_exposure_pct: float = Field(default=0.40, gt=0, le=1.0)
+    # On a daily-loss/drawdown halt or kill switch: cancel resting entry orders.
+    cancel_pending_entries_on_halt: bool = True
+    # What happens to open positions on a critical breach. hold_with_stops keeps
+    # every position with its protective stop at the broker; flatten_when_safe
+    # closes positions only when market data is fresh and the market is open.
+    emergency_position_policy: Literal["hold_with_stops", "flatten_when_safe"] = "hold_with_stops"
 
     @model_validator(mode="after")
     def _consistency(self) -> Self:
+        if self.max_portfolio_risk_pct < self.max_risk_per_trade_pct:
+            raise ValueError("max_portfolio_risk_pct cannot be below max_risk_per_trade_pct")
         if self.max_risk_per_trade_pct > self.max_daily_loss_pct:
             raise ValueError("max_risk_per_trade_pct cannot exceed max_daily_loss_pct")
         if self.max_position_pct > self.max_gross_exposure_pct:
@@ -539,6 +574,24 @@ class ScheduleConfig(_Strict):
         return self
 
 
+class PaperValidationConfig(_Strict):
+    """The formal paper-trading validation program (docs/PAPER_TRADING_VALIDATION.md).
+
+    Evaluated only on round trips in the broker's paper account (not the
+    in-process simulated broker, not backtests). Below the minimum observations
+    the verdict is ``insufficient_data`` and testing is extended."""
+
+    min_calendar_days: int = Field(default=90, ge=30)
+    target_closed_trades: int = Field(default=100, ge=30)
+    # Fewer closed trades than this: no verdict on expectancy at all.
+    min_closed_trades_for_verdict: int = Field(default=30, ge=10)
+    # Mean P&L per trade after modeled costs must exceed this (dollars).
+    min_expectancy_after_costs: float = 0.0
+    max_drawdown_pct: float = Field(default=0.08, gt=0, le=0.5)
+    min_reconciliation_success_rate: float = Field(default=0.98, gt=0, le=1)
+    max_job_failure_rate: float = Field(default=0.05, ge=0, le=1)
+
+
 class PaperTradingConfig(_Strict):
     """Minimum paper track record before an administrator may authorize live
     trading. Trading days are sessions with a reconciled paper account snapshot;
@@ -546,6 +599,7 @@ class PaperTradingConfig(_Strict):
 
     min_trading_days: int = Field(default=60, ge=20)
     min_closed_trades: int = Field(default=50, ge=30)
+    validation: PaperValidationConfig = Field(default_factory=PaperValidationConfig)
 
 
 class ExecutionConfig(_Strict):
@@ -621,6 +675,12 @@ class BacktestConfig(_Strict):
     # Processes used to generate signals across dates (1 = in-process).
     signal_workers: int = Field(default=1, ge=1, le=32)
     walk_forward: WalkForwardConfig = Field(default_factory=WalkForwardConfig)
+    # Phase 9: apply the `exits:` policy (trailing, time, trend, regime, earnings).
+    apply_exit_policy: bool = True
+    # Apply the `regime:` policy per session. when_available: only when the
+    # primary index has stored bars for the period (otherwise a warning says the
+    # regime was not applied); always: missing index data means no entries.
+    apply_regime_policy: Literal["always", "when_available", "never"] = "when_available"
 
 
 class StrategyEntry(_Strict):
@@ -692,20 +752,68 @@ class SecEdgarConfig(_Strict):
     max_document_bytes: int = Field(default=2_000_000, ge=10_000, le=20_000_000)
 
 
+class HorizonSuiteConfig(_Strict):
+    """The 2/5/10-session forecast suite: one model family per (target, horizon).
+
+    A forecast for a horizon is reported only from models in production; a
+    missing model is reported as missing, never filled in."""
+
+    horizons: list[int] = Field(default_factory=lambda: [2, 5, 10], min_length=1, max_length=5)
+    targets: list[Literal["direction", "forward_return", "volatility", "adverse_move"]] = Field(
+        default_factory=lambda: ["direction", "forward_return", "volatility", "adverse_move"],
+        min_length=1,
+    )
+    algorithm: Literal["xgboost", "gbm"] = "xgboost"
+
+    @field_validator("horizons")
+    @classmethod
+    def _suite_horizons(cls, values: list[int]) -> list[int]:
+        if sorted(set(values)) != values:
+            raise ValueError("horizons must be distinct and increasing")
+        if any(not 2 <= h <= 20 for h in values):
+            raise ValueError("suite horizons must be between 2 and 20 sessions")
+        return values
+
+
+class ModelMonitoringConfig(_Strict):
+    """Live evaluation of production models against realized outcomes (Section 11).
+
+    Drift findings are reported and notified; nothing here retires, promotes or
+    retrains a model, or changes any limit. Model changes need an administrator."""
+
+    min_observations: int = Field(default=50, ge=10)
+    window: int = Field(default=250, ge=20)  # most recent resolved predictions
+    psi_warn: float = Field(default=0.10, gt=0)
+    psi_alert: float = Field(default=0.25, gt=0)
+    psi_bins: int = Field(default=10, ge=4, le=50)
+
+
 class AIConfig(_Strict):
     """Prediction models and text analysis. Model outputs are inputs to strategies
     (features and filters) only; every order still passes the risk engine, and no
     model is used for anything until an administrator promotes it."""
 
     feature_set: Literal["tech-v1", "tech-sent-v1"] = "tech-v1"
-    default_horizons: dict[Literal["direction", "volatility", "trend", "momentum"], int] = Field(
-        default_factory=lambda: {"direction": 5, "volatility": 10, "trend": 10, "momentum": 20}
+    default_horizons: dict[
+        Literal["direction", "volatility", "trend", "momentum", "forward_return", "adverse_move"],
+        int,
+    ] = Field(
+        default_factory=lambda: {
+            "direction": 5,
+            "volatility": 10,
+            "trend": 10,
+            "momentum": 20,
+            "forward_return": 5,
+            "adverse_move": 5,
+        }
     )
+    horizon_suite: HorizonSuiteConfig = Field(default_factory=lambda: HorizonSuiteConfig())
     max_training_symbols: int = Field(default=500, ge=1, le=5000)
     seed: int = Field(default=7, ge=0, le=2**31 - 1)
     walk_forward: AIWalkForwardConfig = Field(default_factory=AIWalkForwardConfig)
     calibration: AICalibrationConfig = Field(default_factory=AICalibrationConfig)
     validation: AIValidationConfig = Field(default_factory=AIValidationConfig)
+    monitoring: ModelMonitoringConfig = Field(default_factory=ModelMonitoringConfig)
     # A challenger replaces the champion only if its pooled out-of-sample loss on
     # identical folds is lower by more than this fraction of the champion's.
     min_challenger_improvement: float = Field(default=0.0, ge=0, le=0.5)
@@ -722,6 +830,158 @@ class AIConfig(_Strict):
         return values
 
 
+class RegimeRule(_Strict):
+    allow_new_entries: bool = True
+    exposure_multiplier: float = Field(default=1.0, ge=0, le=1.0)  # only ever reduces
+    exit_positions: bool = False
+
+
+def _default_regime_rules() -> dict[str, RegimeRule]:
+    return {
+        "strong_bullish": RegimeRule(),
+        "moderate_bullish": RegimeRule(),
+        "neutral": RegimeRule(exposure_multiplier=0.75),
+        "moderate_bearish": RegimeRule(exposure_multiplier=0.5),
+        "strong_bearish": RegimeRule(
+            allow_new_entries=False, exposure_multiplier=0.0, exit_positions=True
+        ),
+        "unknown": RegimeRule(allow_new_entries=False, exposure_multiplier=0.0),
+    }
+
+
+REGIME_NAMES = (
+    "strong_bullish",
+    "moderate_bullish",
+    "neutral",
+    "moderate_bearish",
+    "strong_bearish",
+    "unknown",
+)
+
+
+class RegimePolicyConfig(_Strict):
+    """Human-set policy per market regime. It can only reduce exposure or block
+    entries; it never raises a risk limit."""
+
+    enabled: bool = True
+    primary_index: str = "SPY"
+    weights: dict[Literal["trend", "momentum", "breadth", "volatility", "sectors"], float] = Field(
+        default_factory=lambda: {
+            "trend": 0.30,
+            "momentum": 0.20,
+            "breadth": 0.20,
+            "volatility": 0.20,
+            "sectors": 0.10,
+        }
+    )
+    rules: dict[str, RegimeRule] = Field(default_factory=_default_regime_rules)
+
+    @field_validator("rules")
+    @classmethod
+    def _all_regimes(cls, values: dict[str, RegimeRule]) -> dict[str, RegimeRule]:
+        unknown = set(values) - set(REGIME_NAMES)
+        missing = set(REGIME_NAMES) - set(values)
+        if unknown or missing:
+            raise ValueError(
+                f"regime rules must name exactly {', '.join(REGIME_NAMES)} "
+                f"(missing: {sorted(missing)}, unknown: {sorted(unknown)})"
+            )
+        if values["unknown"].allow_new_entries:
+            raise ValueError("new entries cannot be allowed when the regime is unknown")
+        return values
+
+    @field_validator("weights")
+    @classmethod
+    def _weights(cls, values: dict[str, float]) -> dict[str, float]:
+        if any(not 0 <= w <= 1 for w in values.values()) or sum(values.values()) <= 0:
+            raise ValueError("regime weights must be in [0, 1] and not all zero")
+        return values
+
+
+class ScannerConfig(_Strict):
+    """Eligibility screen and opportunity ranking (Phase 9). Screening only:
+    every order still passes the risk engine."""
+
+    top_n: int = Field(default=20, ge=1, le=100)
+    min_price: float = Field(default=5.0, ge=1.0)
+    max_price: float | None = Field(default=None, gt=0)
+    min_avg_dollar_volume: float = Field(default=10_000_000, ge=0)
+    liquidity_lookback_sessions: int = Field(default=20, ge=5, le=252)
+    min_history_sessions: int = Field(default=252, ge=50, le=2520)
+    max_missing_session_pct: float = Field(default=0.02, ge=0, le=0.5)
+    max_spread_pct: float = Field(default=0.005, gt=0, le=0.05)
+    # Without a live quote the spread is unknown: exclude, or allow and flag.
+    unknown_spread: Literal["exclude", "allow_flagged"] = "allow_flagged"
+    min_market_cap: float | None = Field(default=300_000_000, ge=0)
+    unknown_market_cap: Literal["exclude", "allow_flagged"] = "allow_flagged"
+    min_annual_volatility: float = Field(default=0.10, ge=0, le=5)
+    max_annual_volatility: float = Field(default=1.20, gt=0, le=10)
+    # Bar-to-bar moves larger than this without a recorded corporate action are
+    # treated as unadjusted data and the symbol is excluded.
+    max_unexplained_gap_pct: float = Field(default=0.45, gt=0, le=5)
+    exclude_earnings_within_sessions: int = Field(default=2, ge=0, le=20)
+    allowed_exchanges: list[str] = Field(
+        default_factory=lambda: [
+            "NYSE",
+            "NASDAQ",
+            "AMEX",
+            "ARCA",
+            "BATS",
+            "NYSEARCA",
+            "XNYS",
+            "XNAS",
+            "XASE",
+            "ARCX",
+        ]
+    )
+    # Instrument types: CS (common stock). ETFs and ADRs are not eligible by default.
+    allowed_instrument_types: list[str] = Field(default_factory=lambda: ["CS"])
+    # Instruments with unknown type/exchange (e.g. CSV imports): exclude or allow and flag.
+    unknown_listing: Literal["exclude", "allow_flagged"] = "allow_flagged"
+    max_universe: int = Field(default=3000, ge=1, le=20000)
+
+    @model_validator(mode="after")
+    def _ranges(self) -> Self:
+        if self.max_price is not None and self.max_price <= self.min_price:
+            raise ValueError("max_price must exceed min_price")
+        if self.max_annual_volatility <= self.min_annual_volatility:
+            raise ValueError("max_annual_volatility must exceed min_annual_volatility")
+        return self
+
+
+class ExitPolicyConfig(_Strict):
+    """Position exits shared by backtests and the trading loop (Phase 9)."""
+
+    # Trailing stop: highest close since entry minus this many ATRs; 0 disables.
+    trailing_stop_atr: float = Field(default=3.0, ge=0, le=10)
+    # The trail starts only once the position has gained this many R (initial risk).
+    trailing_activation_r: float = Field(default=1.0, ge=0, le=10)
+    min_holding_sessions: int = Field(default=2, ge=1, le=10)
+    max_holding_sessions: int = Field(default=10, ge=2, le=60)
+    # At the maximum holding period, keep holding if the trend is intact (close
+    # above the trend average and above the entry), up to the hard cap.
+    extend_if_trend_intact: bool = True
+    hard_max_holding_sessions: int = Field(default=20, ge=2, le=120)
+    # Exit when a completed close is below this simple moving average; 0 disables.
+    trend_invalidation_sma: int = Field(default=20, ge=0, le=200)
+    regime_exit: bool = True
+    # Before a scheduled earnings release: exit, or hold (stop stays at the broker).
+    earnings_policy: Literal["exit_before", "hold"] = "exit_before"
+    earnings_buffer_sessions: int = Field(default=1, ge=0, le=10)
+    # Evaluate this policy for open positions in the trading loop (completed daily
+    # candles; exits are risk-checked CLOSE orders). Backtests use
+    # ``backtest.apply_exit_policy``.
+    apply_in_trading_loop: bool = True
+
+    @model_validator(mode="after")
+    def _holding(self) -> Self:
+        if not self.min_holding_sessions <= self.max_holding_sessions:
+            raise ValueError("min_holding_sessions cannot exceed max_holding_sessions")
+        if self.hard_max_holding_sessions < self.max_holding_sessions:
+            raise ValueError("hard_max_holding_sessions cannot be below max_holding_sessions")
+        return self
+
+
 NotificationKindName = Literal[
     "opportunity",
     "order_executed",
@@ -735,6 +995,10 @@ NotificationKindName = Literal[
     "reconciliation",
     "job_failure",
     "live_gate",
+    "order_rejected",
+    "partial_fill",
+    "market_data_failure",
+    "model_drift",
 ]
 
 
@@ -764,6 +1028,9 @@ class TradingConfig(_Strict):
     strategies: dict[str, StrategyEntry] = Field(default_factory=dict)
     backtest: BacktestConfig = Field(default_factory=BacktestConfig)
     ai: AIConfig = Field(default_factory=AIConfig)
+    regime: RegimePolicyConfig = Field(default_factory=RegimePolicyConfig)
+    scanner: ScannerConfig = Field(default_factory=ScannerConfig)
+    exits: ExitPolicyConfig = Field(default_factory=ExitPolicyConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
 
 

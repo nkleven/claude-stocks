@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from backend import __version__
+from backend.ai.monitoring import PredictionMonitor
 from backend.ai.service import AIService
 from backend.ai.text import TextAnalysisService
 from backend.backtesting.service import BacktestService
@@ -21,6 +22,7 @@ from backend.core.config import LoadedTradingConfig, Settings, load_trading_conf
 from backend.core.enums import TradingMode
 from backend.core.jobs import JobManager
 from backend.core.logging import configure_logging, get_logger, register_secrets
+from backend.core.vault import Vault
 from backend.data.ingestion import IngestionService
 from backend.data.providers.registry import ProviderRegistry, build_registry
 from backend.data.providers.sec_edgar import SecEdgarClient
@@ -30,14 +32,18 @@ from backend.database.session import Database
 from backend.execution.brokers import build_broker
 from backend.execution.live_gate import LiveGate
 from backend.execution.records import TradingRecords
-from backend.execution.reports import DailyReporter
+from backend.execution.reports import DailyReporter, PeriodReporter
 from backend.execution.service import TradingService
+from backend.execution.validation import PaperValidation
 from backend.notifications.channels import EmailChannel
 from backend.notifications.service import NotificationService
+from backend.regime.service import RegimeService
 from backend.risk.service import RiskService
+from backend.scanner.service import ScannerService
 from backend.strategies.base import Strategy
 from backend.strategies.registry import build_strategies
 from backend.strategies.service import SignalService
+from backend.tenancy.service import OrganizationService
 
 log = get_logger(__name__)
 
@@ -85,8 +91,18 @@ class AppContainer:
     reports: DailyReporter
     records: TradingRecords
     notifications: NotificationService
+    regime: RegimeService
+    scanner: ScannerService
+    validation: PaperValidation
+    monitor: PredictionMonitor
+    vault: Vault
+    orgs: OrganizationService
     broker: Any = None  # the broker adapter, or None with BROKER=none
     trader: TradingService | None = None
+
+    @property
+    def period_reports(self) -> PeriodReporter:
+        return PeriodReporter(self.reports)
 
     @classmethod
     def build(
@@ -139,6 +155,19 @@ class AppContainer:
         ai = AIService(db, trading, clock, calendar, key, key_persistent)
         text = TextAnalysisService(db, trading, clock, edgar)
         live_gate = LiveGate(db, settings, trading, clock, calendar, events=notifications)
+        regime = RegimeService(db, trading, clock, calendar)
+        scanner = ScannerService(
+            db, trading, clock, calendar, strategies, ai=ai, regime=regime, market_data=market_data
+        )
+        validation = PaperValidation(db, trading, clock)
+        vault = Vault.from_settings(settings)
+        orgs = OrganizationService(db, trading, clock, vault)
+        if not vault.persistent:
+            log.warning(
+                "CREDENTIAL_ENCRYPTION_KEYS is not set: secrets stored by this process "
+                "(MFA seeds, broker credentials) cannot be read after it exits"
+            )
+        monitor = PredictionMonitor(db, trading, clock, calendar, events=notifications)
         reports = DailyReporter(db, trading, clock, calendar, account_mode)
         records = TradingRecords(db, account_mode)
         if broker is None:
@@ -156,6 +185,7 @@ class AppContainer:
                 broker=broker,
                 live_gate=live_gate,
                 events=notifications,
+                regime=regime,
             )
             if broker is not None
             else None
@@ -181,6 +211,12 @@ class AppContainer:
             reports,
             records,
             notifications,
+            regime,
+            scanner,
+            validation,
+            monitor,
+            vault,
+            orgs,
             broker,
             trader,
         )

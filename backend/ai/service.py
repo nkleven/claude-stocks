@@ -37,6 +37,7 @@ from backend.ai.features import (
     FeatureStore,
     feature_names,
 )
+from backend.ai.forecast import HorizonForecast, best_horizon, combine, family
 from backend.ai.labels import TARGETS, Target, parse_target
 from backend.ai.sentiment import LEXICON, article_text, combined_score, provider_score
 from backend.ai.training import (
@@ -956,6 +957,65 @@ class AIService:
                 "top": [{"feature": k, "importance": v} for k, v in list(importance.items())[:5]],
             }
         return json_safe(result)
+
+    # -- multi-horizon suite -----------------------------------------------------------
+
+    def plan_suite(
+        self,
+        *,
+        start: date,
+        end: date,
+        symbols: Sequence[str] | None = None,
+        algorithm: str | None = None,
+    ) -> list[TrainingPlan]:
+        """One training plan per (target, horizon) of ``ai.horizon_suite``."""
+        suite = self.ai.horizon_suite
+        algo = algorithm or suite.algorithm
+        return [
+            self.plan(
+                target=target, algorithm=algo, start=start, end=end, horizon=h, symbols=symbols
+            )
+            for h in suite.horizons
+            for target in suite.targets
+        ]
+
+    def forecast(self, symbol: str, as_of: datetime | None = None) -> dict[str, Any]:
+        """Multi-horizon forecast from the production models of the suite.
+
+        Missing or stale models are reported as missing; nothing is estimated in
+        their place."""
+        as_of = as_of or self.clock.now()
+        suite = self.ai.horizon_suite
+        horizons: list[HorizonForecast] = []
+        errors: dict[str, str] = {}
+        features: dict[str, float] = {}
+        for h in suite.horizons:
+            preds: dict[str, dict[str, Any] | None] = {}
+            for target in suite.targets:
+                try:
+                    preds[target] = self.predict(symbol, name=family(target, h), as_of=as_of)
+                    for name, f in (preds[target] or {}).get("features", {}).items():
+                        features.setdefault(name, f["value"])
+                except LookupError:
+                    preds[target] = None
+                except (ValueError, ModelRegistryError, artifacts.ModelArtifactError) as exc:
+                    preds[target] = None
+                    errors[family(target, h)] = str(exc)
+            horizons.append(combine(h, preds))
+        best = best_horizon(horizons)
+        return json_safe(
+            {
+                "symbol": normalize_symbol(symbol),
+                "as_of": as_of,
+                "horizons": [f.to_dict() for f in horizons],
+                "best_horizon": best.horizon if best is not None else None,
+                "available": any(f.model_ids for f in horizons),
+                # Model inputs at the decision bar (logged with predictions for drift checks).
+                "features": features,
+                "errors": errors,
+                "disclaimer": DISCLAIMER,
+            }
+        )
 
 
 def _meaning(target: str, horizon: int) -> str:

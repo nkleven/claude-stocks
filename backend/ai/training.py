@@ -397,7 +397,17 @@ def library_versions() -> dict[str, str]:
         "scikit-learn": sklearn.__version__,
         "numpy": np.__version__,
         "pandas": pd.__version__,
+        "xgboost": _xgboost_version(),
     }
+
+
+def _xgboost_version() -> str:
+    try:
+        import xgboost
+
+        return str(xgboost.__version__)
+    except ImportError:  # pragma: no cover - xgboost is a declared dependency
+        return ""
 
 
 def fit_final(

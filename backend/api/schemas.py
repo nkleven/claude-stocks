@@ -16,6 +16,25 @@ class TokenResponse(BaseModel):
     token_type: Literal["bearer"] = "bearer"  # noqa: S105 - OAuth2 token type, not a secret
     expires_at: datetime
     role: Role
+    mfa: bool = False
+
+
+class MfaSetupOut(BaseModel):
+    """Shown once, to the user enrolling. The secret is stored only encrypted."""
+
+    secret: str
+    provisioning_uri: str
+
+
+class MfaCode(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    code: str = Field(min_length=6, max_length=8, pattern=r"^[0-9 ]+$")
+
+
+class MfaDisable(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    password: str = Field(min_length=1, max_length=256)
+    code: str = Field(min_length=6, max_length=8, pattern=r"^[0-9 ]+$")
 
 
 class UserOut(BaseModel):
@@ -27,6 +46,7 @@ class UserOut(BaseModel):
     is_active: bool
     created_at: datetime
     last_login_at: datetime | None
+    mfa_enabled: bool = False
 
 
 class UserCreate(BaseModel):
@@ -1139,6 +1159,7 @@ class CycleOut(BaseModel):
     proposals: list[dict[str, Any]]
     reconciliations: list[int]
     errors: list[str]
+    regime: dict[str, Any] | None = None
 
 
 class BrokerAccountOut(BaseModel):

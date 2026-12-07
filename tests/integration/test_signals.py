@@ -68,8 +68,8 @@ def count_signals(db) -> int:
 def test_generate_stores_signals_run_and_audit(service, seeded, loaded):
     result = service.generate(symbols=SYMBOLS, triggered_by="tester")
     assert result.status is RunStatus.SUCCEEDED, result.errors
-    assert len(result.signals) == 7 * len(SYMBOLS)
-    assert result.inserted == 42 and count_signals(seeded) == 42
+    assert len(result.signals) == 8 * len(SYMBOLS)
+    assert result.inserted == 48 and count_signals(seeded) == 48
 
     by_key = {(s.strategy, s.symbol): s for s in result.signals}
     assert by_key[("momentum", "AAPL")].action is SignalAction.BUY
@@ -79,7 +79,7 @@ def test_generate_stores_signals_run_and_audit(service, seeded, loaded):
 
     with seeded.session() as s:
         run = StrategyRunRepository(s).get(result.run_id)
-        assert run.status == "succeeded" and run.signals_inserted == 42
+        assert run.status == "succeeded" and run.signals_inserted == 48
         assert run.config_sha256 == loaded.sha256
         assert {st["name"] for st in run.strategies} == {
             "momentum",
@@ -88,6 +88,7 @@ def test_generate_stores_signals_run_and_audit(service, seeded, loaded):
             "breakout",
             "mean_reversion",
             "relative_strength",
+            "pullback",
             "volume",
         }
         stored = SignalRepository(s).list(symbol="AAPL", strategy="momentum")
@@ -105,7 +106,7 @@ def test_generate_stores_signals_run_and_audit(service, seeded, loaded):
 def test_rerun_keeps_first_recorded_signals(service, seeded):
     first = service.generate(symbols=SYMBOLS)
     second = service.generate(as_of=first.as_of, symbols=SYMBOLS)
-    assert second.inserted == 0 and count_signals(seeded) == 42
+    assert second.inserted == 0 and count_signals(seeded) == 48
     with seeded.session() as s:
         assert len(StrategyRunRepository(s).list()) == 2
 
@@ -155,7 +156,7 @@ def test_a_crashing_strategy_does_not_stop_the_others(service, monkeypatch):
     result = service.generate(symbols=SYMBOLS)
     assert result.status is RunStatus.PARTIAL
     assert result.errors == [{"strategy": "volume", "symbol": None, "error": "RuntimeError: bug"}]
-    assert len(result.signals) == 6 * len(SYMBOLS)
+    assert len(result.signals) == 7 * len(SYMBOLS)
 
 
 def test_failure_is_recorded_and_raised(service, seeded, monkeypatch):

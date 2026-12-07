@@ -8,6 +8,8 @@
   reconciliation (fills, trades, account snapshot and automatic halts);
 * after ``schedule.daily_ingestion_time``: daily bars for the universe, once per
   session;
+* once that ingestion has completed: market analysis (record the session's
+  regime, run the scanner), once per session;
 * after ``schedule.daily_report_time``: the daily report, once per session.
 
 Every job is recorded (``worker_runs`` / ``reconciliations``) and a job that
@@ -35,7 +37,13 @@ from backend.core.logging import get_logger, redact
 from backend.data.ingestion import IngestionService
 from backend.database.repositories.trading import ReconciliationRepository, WorkerRunRepository
 from backend.database.session import Database
-from backend.execution.reports import DailyReporter, summary_text
+from backend.execution.reports import (
+    DailyReporter,
+    PeriodReporter,
+    period_bounds,
+    period_summary_text,
+    summary_text,
+)
 from backend.execution.service import TradingService
 
 log = get_logger(__name__)
@@ -59,6 +67,9 @@ class TradingWorker:
         leader: LeaderLock,
         poll_seconds: float = 15.0,
         events: EventSink | None = None,
+        regime: Any = None,
+        scanner: Any = None,
+        monitor: Any = None,
     ):
         self.db = db
         self.config = trading_config.config
@@ -71,6 +82,9 @@ class TradingWorker:
         self.mode = trading.mode
         self.poll_seconds = poll_seconds
         self.events = events
+        self.regime = regime
+        self.scanner = scanner
+        self.monitor = monitor
         self._started = False
 
     # -- schedule helpers ---------------------------------------------------------------
@@ -124,6 +138,13 @@ class TradingWorker:
             ingest_at = self._at(d, self.config.schedule.daily_ingestion_time)
             if now >= ingest_at and self._due("ingestion", ingest_at, now):
                 ran.append(self._job("ingestion", lambda: self._ingest(d, ingest_at)))
+            if (
+                any(x is not None for x in (self.regime, self.scanner, self.monitor))
+                and now >= ingest_at
+                and self._ingested(ingest_at)
+                and self._due("market_analysis", ingest_at, now)
+            ):
+                ran.append(self._job("market_analysis", lambda: self._analyse(ingest_at)))
             report_at = self._at(d, self.config.schedule.daily_report_time)
             if now >= report_at and self._due("daily_report", report_at, now):
                 ran.append(self._job("daily_report", lambda: self._report(d, report_at)))
@@ -239,6 +260,43 @@ class TradingWorker:
 
         return self._record("ingestion", slot, work)
 
+    def _ingested(self, slot: datetime) -> bool:
+        """Daily ingestion for the slot finished (fully or partly): analysis may use it."""
+        with self.db.session() as s:
+            return WorkerRunRepository(s).done(self.mode, "ingestion", slot) is not None
+
+    def _analyse(self, slot: datetime) -> dict[str, Any]:
+        """After ingestion: record the session's regime, then run the scanner.
+
+        Both read completed daily bars only. A regime failure does not stop the
+        scanner (which then records the unknown policy on its run)."""
+
+        def work() -> tuple[str, dict[str, Any]]:
+            summary: dict[str, Any] = {}
+            status = "succeeded"
+            if self.regime is not None:
+                try:
+                    row = self.regime.record(actor="worker")
+                    summary["regime"] = row.get("regime")
+                except Exception as exc:
+                    log.exception("regime recording failed")
+                    status = "partial"
+                    summary["regime_error"] = redact(f"{type(exc).__name__}: {exc}")[:500]
+            if self.scanner is not None:
+                run = self.scanner.run(triggered_by="worker")
+                summary["scanner_run_id"] = run["id"]
+                summary["candidates"] = run["candidate_count"]
+            if self.monitor is not None:
+                try:
+                    summary["model_monitoring"] = self.monitor.run()
+                except Exception as exc:
+                    log.exception("model monitoring failed")
+                    status = "partial"
+                    summary["monitoring_error"] = redact(f"{type(exc).__name__}: {exc}")[:500]
+            return status, summary
+
+        return self._record("market_analysis", slot, work)
+
     def _report(self, d: date, slot: datetime) -> dict[str, Any]:
         def work() -> tuple[str, dict[str, Any]]:
             report = self.reporter.generate(d, triggered_by="worker")
@@ -250,10 +308,33 @@ class TradingWorker:
                 details={"session_date": d.isoformat()},
                 dedup_key=f"daily-summary:{self.mode}:{d.isoformat()}",
             )
-            return "succeeded", {
+            out: dict[str, Any] = {
                 "session_date": d.isoformat(),
                 "realized_pnl": report["trades"]["realized_pnl"],
             }
+            # After the last session of a week or month, send that period's summary.
+            nxt = self.reporter.calendar.next_session(d)
+            for kind in ("weekly", "monthly"):
+                _, period_end = period_bounds(kind, d)
+                if nxt <= period_end:
+                    continue
+                try:
+                    period = PeriodReporter(self.reporter).build(kind, d)
+                except Exception as exc:
+                    log.exception("period report failed", extra={"period": kind})
+                    out[f"{kind}_error"] = redact(f"{type(exc).__name__}: {exc}")[:500]
+                    continue
+                safe_emit(
+                    self.events,
+                    EventKind.DAILY_SUMMARY,
+                    f"{kind.capitalize()} summary {period['start_date']} to "
+                    f"{period['end_date']} ({self.mode})",
+                    period_summary_text(period),
+                    details={"period": kind, "start_date": period["start_date"]},
+                    dedup_key=f"{kind}-summary:{self.mode}:{period['start_date']}",
+                )
+                out[f"{kind}_summary"] = period["start_date"]
+            return ("partial" if any(k.endswith("_error") for k in out) else "succeeded"), out
 
         return self._record("daily_report", slot, work)
 

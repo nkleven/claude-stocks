@@ -634,10 +634,13 @@ class RiskService:
         adj = self.config.data.bar_adjustment
         out: dict[str, SymbolMarket] = {}
         summary: dict[str, Any] = {}
+        sectors: dict[str, str] = {}
         with self.db.session() as s:
             instruments, bars = InstrumentRepository(s), BarRepository(s)
             for symbol in sorted(set(symbols)):
                 inst = instruments.get(symbol)
+                if inst is not None and inst.sector:
+                    sectors[symbol] = inst.sector
                 frame = (
                     bars.get_frame(inst.id, Timeframe.DAY_1, adj, start=start_ts, as_of=submit_at)
                     if inst is not None
@@ -710,9 +713,11 @@ class RiskService:
             window_end=window_end,
             symbols=out,
             return_dates=tuple(dates),
+            sectors=sectors,
         )
         info = {
             "submit_at": submit_at,
+            "sectors": sectors,
             "session_open": session_open,
             "window_start": window_start,
             "window_end": window_end,

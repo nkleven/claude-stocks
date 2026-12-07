@@ -81,7 +81,7 @@ jobs:
       - run: docker build -f docker/backup.Dockerfile -t ai-trading-system-backup:ci .
       - name: Production compose file is valid
         run: >
-          ATS_DOMAIN=ats.example.com POSTGRES_PASSWORD=ci
+          ATS_DOMAIN=ats.example.com POSTGRES_PASSWORD=ci APP_DATABASE_PASSWORD=ci-app-password
           docker compose -f docker/docker-compose.yml -f docker/docker-compose.prod.yml
           --profile trading config -q
       - name: Alert rules and Prometheus config are valid

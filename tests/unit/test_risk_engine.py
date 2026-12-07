@@ -115,7 +115,10 @@ def close(symbol="AAA", qty=None, side=OrderSide.SELL, key="c1"):
     )
 
 
-ENGINE = RiskEngine(RiskConfig(), "sha")
+# Tests of the original limits isolate them from the aggregate checks added in
+# Phase 10 (portfolio open risk, sector exposure); those have their own tests below.
+LEGACY = RiskConfig(max_portfolio_risk_pct=0.10, max_sector_exposure_pct=1.0)
+ENGINE = RiskEngine(LEGACY, "sha")
 
 
 def run(proposal=None, pf=None, mk=None, controls=None, engine=ENGINE):
@@ -125,7 +128,8 @@ def run(proposal=None, pf=None, mk=None, controls=None, engine=ENGINE):
 
 
 def holding(symbol, value, price=100.0, qty_sign=1):
-    return Holding(symbol, qty_sign * int(value / price), price, price)
+    # Stop at the market price: no open risk, so only the limit under test binds.
+    return Holding(symbol, qty_sign * int(value / price), price, price, stop=price)
 
 
 # -- helpers -----------------------------------------------------------------------------
@@ -245,7 +249,9 @@ def test_gross_exposure_full(held_value, ok):
 
 def test_pending_entries_count_against_gross_exposure_and_buying_power():
     held = {f"H{i}": holding(f"H{i}", 15_000) for i in range(1, 5)}  # 60,000
-    pending = [PendingOrder("H5", OrderSide.BUY, OrderIntent.OPEN, 150, 100.0, "p1")]  # 15,000
+    pending = [
+        PendingOrder("H5", OrderSide.BUY, OrderIntent.OPEN, 150, 100.0, "p1", stop=100.0)
+    ]  # 15,000
     d = run(
         buy(), portfolio(holdings=held, pending=pending, buying_power=40_000), uncorrelated_market()
     )

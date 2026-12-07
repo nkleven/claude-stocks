@@ -36,7 +36,7 @@ from __future__ import annotations
 import hashlib
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
 from typing import Any
@@ -68,8 +68,16 @@ from backend.core.errors import (
 )
 from backend.core.events import EventKind, EventSink, safe_emit
 from backend.core.logging import get_logger, redact
+from backend.data.history import load_daily
 from backend.data.service import MarketDataService
-from backend.database.models import Instrument, Order, RiskDecisionRecord, SignalRecord, Trade
+from backend.database.models import (
+    EarningsEvent,
+    Instrument,
+    Order,
+    RiskDecisionRecord,
+    SignalRecord,
+    Trade,
+)
 from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.trading import (
     OrderRepository,
@@ -84,6 +92,7 @@ from backend.execution.reconcile import Reconciler, ReconcileResult
 from backend.risk.models import Holding, OrderProposal, PendingOrder, PortfolioState, PriceSnapshot
 from backend.risk.service import RiskService, json_safe
 from backend.strategies.base import Signal
+from backend.strategies.exits import OpenPosition, evaluate_exit
 from backend.strategies.service import SignalService
 
 log = get_logger(__name__)
@@ -122,6 +131,8 @@ class CycleResult:
     errors: list[str] = field(default_factory=list)
     reconciliations: list[int] = field(default_factory=list)
     skipped_reason: str | None = None
+    regime: dict[str, Any] | None = None
+    emergency: dict[str, Any] | None = None
 
     def count(self, outcome: str) -> int:
         return sum(1 for p in self.proposals if p["outcome"] == outcome)
@@ -134,6 +145,7 @@ class CycleResult:
                 "as_of": self.as_of,
                 "status": self.status.value,
                 "skipped_reason": self.skipped_reason,
+                "emergency": self.emergency,
                 "signals_run_id": self.signals_run_id,
                 "signals": self.signals,
                 "actionable": self.actionable,
@@ -144,8 +156,27 @@ class CycleResult:
                 "proposals": self.proposals,
                 "reconciliations": self.reconciliations,
                 "errors": self.errors,
+                "regime": self.regime,
             }
         )
+
+
+@dataclass(frozen=True)
+class PolicyExit:
+    """An exit required by the position exit policy (``exits:``), decided on the
+    completed daily candle. It goes through the same path as a strategy SELL:
+    risk engine, protective-leg release, gateway. Duck-types the fields of
+    ``Signal`` that path reads."""
+
+    symbol: str
+    strategy: str  # the strategy that opened the trade
+    params_hash: str  # of the exit policy configuration
+    bar_ts: datetime  # the completed candle the decision used
+    entry: float  # that candle's close (reference price)
+    reason: str
+    exit_reason: str  # regime_exit | earnings_exit | trend_invalidation | time_exit | trailing_stop
+    action: SignalAction = SignalAction.SELL
+    confidence: float = 1.0
 
 
 class TradingService:
@@ -164,6 +195,7 @@ class TradingService:
         live_gate: LiveGate,
         sleep: Callable[[float], None] = time.sleep,
         events: EventSink | None = None,
+        regime: Any = None,
     ):
         self.db = db
         self.trading = trading
@@ -179,6 +211,8 @@ class TradingService:
         self.mode = risk.account_mode
         self.sleep = sleep
         self.events = events
+        # RegimeService (or None: no regime policy). Duck-typed: current_action().
+        self.regime = regime
         self.journal = OrderJournal(db, clock, self.mode, broker.name)
         self.gateway = OrderGateway(
             broker, clock, self.journal, self.config.execution.entry_time_in_force
@@ -226,7 +260,203 @@ class TradingService:
     def reconcile(self, triggered_by: str = "system") -> ReconcileResult:
         """Reconcile under the cycle lock (never at the same time as a cycle)."""
         with self.cache.lock(CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL):
-            return self.reconciler.run(triggered_by)
+            rec = self.reconciler.run(triggered_by)
+            if rec.ok:
+                self._emergency(triggered_by)
+            return rec
+
+    def apply_controls(self, triggered_by: str = "system") -> dict[str, Any] | None:
+        """Run the emergency procedure now (e.g. right after the kill switch is
+        turned on), under the cycle lock. None when trading is not halted."""
+        with self.cache.lock(CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL):
+            return self._emergency(triggered_by)
+
+    # -- emergency procedure -----------------------------------------------------------
+
+    def _emergency(
+        self, triggered_by: str, can_submit: Callable[[], bool] = lambda: True
+    ) -> dict[str, Any] | None:
+        """While the kill switch is on or trading is halted:
+
+        1. new entries are already refused by the risk engine;
+        2. resting entry orders are cancelled (``risk.cancel_pending_entries_on_halt``);
+           an entry without a broker id cannot be cancelled and is reported;
+        3. open positions follow ``risk.emergency_position_policy``:
+           ``hold_with_stops`` keeps them and reports any without a working stop;
+           ``flatten_when_safe`` closes them with risk-checked CLOSE orders only
+           when the broker says the market is open, the broker is reachable and
+           the symbol has a fresh price. Never under the kill switch (which blocks
+           every order). Positions that are not safe to close are held and reported;
+        4. the outcome is audited and notified. Only an administrator resets a
+           halt or turns the kill switch off (review).
+
+        Repeated calls are idempotent: final orders are not touched again, and a
+        close is never sent twice for the same completed candle."""
+        controls = self.risk.controls()
+        if not (controls.kill_switch or controls.halted):
+            return None
+        rcfg = self.config.risk
+        out: dict[str, Any] = {
+            "kill_switch": controls.kill_switch,
+            "halted": controls.halted,
+            "reason": controls.kill_switch_reason or controls.halt_reason,
+            "cancelled_entries": [],
+            "uncancellable_entries": [],
+            "position_policy": rcfg.emergency_position_policy,
+            "unprotected_positions": [],
+            "closes": [],
+            "held": [],
+        }
+        if rcfg.cancel_pending_entries_on_halt:
+            self._cancel_entries(out)
+        with self.db.session() as s:
+            trades = list(TradeRepository(s).open(self.mode))
+            orders = OrderRepository(s)
+            for t in trades:
+                stops = [
+                    o
+                    for o in orders.for_trade(t.id)
+                    if o.leg == OrderLeg.STOP_LOSS.value and not OrderStatus(o.status).is_final
+                ]
+                if not stops:
+                    out["unprotected_positions"].append(t.symbol)
+            s.expunge_all()
+        if rcfg.emergency_position_policy == "flatten_when_safe" and trades:
+            self._flatten(trades, out, can_submit)
+        else:
+            out["held"] = sorted({t.symbol for t in trades})
+        acted = (
+            out["cancelled_entries"]
+            or out["uncancellable_entries"]
+            or out["unprotected_positions"]
+            or out["closes"]
+        )
+        if acted:
+            now = self.clock.now()
+            with self.db.session() as s:
+                AuditRepository(s).record(
+                    triggered_by,
+                    "risk.emergency_procedure",
+                    now,
+                    details=json_safe(out),
+                )
+            control_at = controls.kill_switch_reason or controls.halt_reason or ""
+            lines = [
+                f"Trading is {'kill-switched' if controls.kill_switch else 'halted'}: "
+                f"{out['reason']}.",
+                f"Entry orders cancelled: {', '.join(out['cancelled_entries']) or 'none'}.",
+            ]
+            if out["uncancellable_entries"]:
+                lines.append(
+                    "Entry orders that could not be cancelled (check the broker): "
+                    + ", ".join(out["uncancellable_entries"])
+                )
+            if out["unprotected_positions"]:
+                lines.append(
+                    "Positions WITHOUT a working stop: " + ", ".join(out["unprotected_positions"])
+                )
+            if out["closes"]:
+                lines.append(
+                    "Close orders: "
+                    + ", ".join(f"{c['symbol']} {c['outcome']}" for c in out["closes"])
+                )
+            if out["held"]:
+                lines.append("Positions held: " + ", ".join(out["held"]))
+            lines.append("An administrator must review and reset before trading resumes.")
+            safe_emit(
+                self.events,
+                EventKind.EMERGENCY_SHUTDOWN,
+                "Emergency procedure applied",
+                "\n".join(lines),
+                details=json_safe(out),
+                dedup_key="emergency:"
+                + hashlib.sha256(
+                    f"{self.mode}|{control_at}|{sorted(out['cancelled_entries'])}|"
+                    f"{sorted(out['unprotected_positions'])}|{len(out['closes'])}".encode()
+                ).hexdigest()[:24],
+            )
+        return out
+
+    def _cancel_entries(self, out: dict[str, Any]) -> None:
+        with self.db.session() as s:
+            entries = [
+                (o.id, o.symbol, o.client_order_id, o.broker_order_id)
+                for o in OrderRepository(s).open(self.mode, legs=[OrderLeg.ENTRY.value])
+                if o.filled_qty == 0
+            ]
+        now = self.clock.now()
+        for order_id, symbol, client_id, broker_id in entries:
+            if not broker_id:
+                out["uncancellable_entries"].append(symbol)
+                continue
+            try:
+                self.broker.cancel_order(broker_id)
+                bo = self.broker.get_order(client_id)
+            except BrokerError as exc:
+                log.error(
+                    "could not cancel an entry order on halt",
+                    extra={"symbol": symbol, "error": redact(str(exc))},
+                )
+                out["uncancellable_entries"].append(symbol)
+                continue
+            if bo is not None:
+                with self.db.session() as s:
+                    self.journal.apply(s, OrderRepository(s).lock(order_id), bo, now)
+            if bo is not None and bo.status is OrderStatus.CANCELED:
+                out["cancelled_entries"].append(symbol)
+            else:
+                out["uncancellable_entries"].append(symbol)
+
+    def _flatten(
+        self, trades: Sequence[Trade], out: dict[str, Any], can_submit: Callable[[], bool]
+    ) -> None:
+        if out["kill_switch"]:
+            out["held"] = sorted({t.symbol for t in trades})
+            out["flatten_skipped"] = "the kill switch blocks every order"
+            return
+        try:
+            open_now = self.broker.get_clock().is_open
+            account = self.broker.get_account()
+            positions = self.broker.get_positions()
+        except BrokerError as exc:
+            out["held"] = sorted({t.symbol for t in trades})
+            out["flatten_skipped"] = f"broker unavailable: {redact(str(exc))}"
+            return
+        if not open_now:
+            out["held"] = sorted({t.symbol for t in trades})
+            out["flatten_skipped"] = "the market is closed"
+            return
+        symbols = sorted({t.symbol for t in trades})
+        prices, price_info = self._prices(symbols)
+        state = self.portfolio(account, positions)
+        market, market_info = self.risk.market_state(set(symbols), self.clock.now(), prices)
+        market_info = {**market_info, "quotes": price_info}
+        result = CycleResult(0, self.clock.now(), RunStatus.RUNNING, self.mode)
+        open_trades = {t.symbol: t for t in trades}
+        bar_ts = self.calendar.daily_bar_timestamp(
+            self.calendar.last_completed_session(self.clock.now())
+        )
+        for sym in symbols:
+            snap = market.symbol(sym).price
+            if snap is None or not snap.valid or snap.stale:
+                out["held"].append(sym)
+                out.setdefault("held_reasons", {})[sym] = "no fresh price"
+                continue
+            trade = open_trades[sym]
+            req = PolicyExit(
+                symbol=sym,
+                strategy=trade.strategy or "",
+                params_hash=hashlib.sha256(b"emergency").hexdigest(),
+                bar_ts=bar_ts,
+                entry=float(snap.price),
+                reason=f"emergency procedure: {out['reason']}",
+                exit_reason="emergency",
+            )
+            outcome = self._exit(
+                req, {}, open_trades, state, market, market_info, result, can_submit
+            )
+            out["closes"].append({"symbol": sym, **outcome})
+            state = self._with_pending(state, outcome)
 
     # -- the cycle ---------------------------------------------------------------------
 
@@ -287,6 +517,7 @@ class TradingService:
             result.status = RunStatus.FAILED
             result.errors.append(f"reconciliation failed: {rec.error}")
             return
+        result.emergency = self._emergency(triggered_by, can_submit)
         clock = self.broker.get_clock()
         if not clock.is_open:
             return self._skip(result, "the broker reports the market closed")
@@ -299,7 +530,13 @@ class TradingService:
         result.signals = len(run.signals)
         actionable = [s for s in run.signals if s.is_actionable]
         result.actionable = len(actionable)
-        if not actionable:
+        regime_action = None
+        if self.regime is not None:
+            regime_action = self.regime.current_action(result.as_of)
+            result.regime = regime_action
+        strategy_exits = {s.symbol for s in actionable if s.action is SignalAction.SELL}
+        policy_exits = self._policy_exits(result, regime_action, skip=strategy_exits)
+        if not actionable and not policy_exits:
             result.status = RunStatus.SUCCEEDED
             self._post_reconcile(result, triggered_by)
             return
@@ -308,20 +545,31 @@ class TradingService:
         with self.db.session() as s:
             open_trades = {t.symbol: t for t in TradeRepository(s).open(self.mode)}
             s.expunge_all()
-        exits = [sig for sig in actionable if sig.action is SignalAction.SELL]
+        exits: list[Any] = [sig for sig in actionable if sig.action is SignalAction.SELL]
+        exits += policy_exits
         entries = sorted(
             (sig for sig in actionable if sig.action is SignalAction.BUY),
             key=lambda sg: (-sg.confidence, sg.symbol, sg.strategy),
         )
-        symbols = {sig.symbol for sig in actionable} | set(state.holdings)
+        symbols = {sig.symbol for sig in (*actionable, *policy_exits)} | set(state.holdings)
         prices, price_info = self._prices(sorted(symbols))
         market, market_info = self.risk.market_state(symbols, self.clock.now(), prices)
         market_info = {**market_info, "quotes": price_info}
+        if regime_action is not None:
+            market = replace(
+                market,
+                regime=regime_action["regime"],
+                regime_allows_entries=bool(regime_action["allow_new_entries"]),
+                regime_exposure_multiplier=float(regime_action["exposure_multiplier"]),
+            )
+            market_info = {**market_info, "regime": regime_action}
 
         for sig in exits:
             outcome = self._exit(
                 sig, ids, open_trades, state, market, market_info, result, can_submit
             )
+            if isinstance(sig, PolicyExit):
+                outcome["exit_policy"] = sig.exit_reason
             result.proposals.append(outcome)
             state = self._with_pending(state, outcome)
         pdt_blocked = (
@@ -368,6 +616,121 @@ class TradingService:
         failed = result.count("failed")
         result.status = RunStatus.PARTIAL if failed or result.errors else RunStatus.SUCCEEDED
         self._post_reconcile(result, triggered_by)
+
+    def _policy_exits(
+        self,
+        result: CycleResult,
+        regime_action: Mapping[str, Any] | None,
+        skip: set[str],
+    ) -> list[PolicyExit]:
+        """Exits the position exit policy requires for this system's open long
+        trades, from completed daily candles; raises (never lowers) stored trailing
+        stops. A position whose daily data is missing or stale gets no decision:
+        nothing is closed on data the system cannot trust (its broker stop stays)."""
+        policy = self.config.exits
+        if not policy.apply_in_trading_loop:
+            return []
+        as_of = result.as_of
+        last_session = self.calendar.last_completed_session(as_of)
+        nxt = self.calendar.next_session(last_session)
+        regime_exit = bool(regime_action and regime_action.get("exit_positions"))
+        params_hash = hashlib.sha256(
+            policy.model_dump_json().encode() + b"|exit_policy"
+        ).hexdigest()
+        out: list[PolicyExit] = []
+        with self.db.session() as s:
+            trades = [
+                t
+                for t in TradeRepository(s).open(self.mode)
+                if t.strategy and t.direction == "long" and t.symbol not in skip
+            ]
+            if not trades:
+                return []
+            symbols = sorted({t.symbol for t in trades})
+            hist = load_daily(s, self.config, symbols, as_of, 300)
+            earnings: dict[str, date] = {}
+            for sym, d in s.execute(
+                select(Instrument.symbol, EarningsEvent.report_date)
+                .join(Instrument, Instrument.id == EarningsEvent.instrument_id)
+                .where(Instrument.symbol.in_(symbols), EarningsEvent.report_date >= nxt)
+                .order_by(EarningsEvent.report_date)
+            ).all():
+                earnings.setdefault(sym, d)
+            for t in trades:
+                frame = hist.frames.get(t.symbol)
+                if frame is None or len(frame) == 0:
+                    result.errors.append(f"{t.symbol}: no daily bars; exit policy not evaluated")
+                    continue
+                sessions = [self.calendar.local_date(ts) for ts in frame.index]
+                if sessions[-1] != last_session:
+                    msg = (
+                        f"{t.symbol}: daily bars end {sessions[-1].isoformat()}, not "
+                        f"{last_session.isoformat()}; exit policy not evaluated"
+                    )
+                    result.errors.append(msg)
+                    safe_emit(
+                        self.events,
+                        EventKind.MARKET_DATA_FAILURE,
+                        f"Stale daily data for open position {t.symbol}",
+                        msg + ". The broker-side stop stays in place; no exit decision was "
+                        "made on stale data.",
+                        details={"symbol": t.symbol, "last_bar": sessions[-1].isoformat()},
+                        dedup_key=f"stale-exit:{t.symbol}:{last_session.isoformat()}",
+                    )
+                    continue
+                entry_session = self.calendar.local_date(t.entry_at)
+                held = frame[[d >= entry_session for d in sessions]]
+                closes = held["close"].astype(float)
+                initial = t.stop_price if t.stop_price is not None else t.entry_price
+                stop = max(initial, t.trailing_stop or initial)
+                e_date = earnings.get(t.symbol)
+                decision = evaluate_exit(
+                    OpenPosition(
+                        symbol=t.symbol,
+                        entry_price=t.entry_price,
+                        initial_stop=initial,
+                        stop=stop,
+                        sessions_held=len(held),
+                        highest_close=float(closes.max()) if len(closes) else t.entry_price,
+                    ),
+                    frame.iloc[-260:],
+                    policy,
+                    regime_exit=regime_exit,
+                    sessions_to_earnings=len(self.calendar.sessions(nxt, e_date)) - 1
+                    if e_date
+                    else None,
+                )
+                last_close = float(frame["close"].iloc[-1])
+                reason, notes = decision.reason if decision.exit else None, decision.notes
+                if reason is None and t.trailing_stop is not None and last_close <= t.trailing_stop:
+                    reason = "trailing_stop"
+                    notes = (*notes, f"close {last_close:.2f} at or below {t.trailing_stop:.2f}")
+                if decision.new_stop is not None and decision.new_stop > stop and reason is None:
+                    row = s.get(Trade, t.id)
+                    row.trailing_stop = decision.new_stop
+                    row.updated_at = self.clock.now()
+                    AuditRepository(s).record(
+                        "system",
+                        "trade.trailing_stop_raised",
+                        self.clock.now(),
+                        entity_type="trade",
+                        entity_id=t.id,
+                        details={"symbol": t.symbol, "from": stop, "to": decision.new_stop},
+                    )
+                if reason is None:
+                    continue
+                out.append(
+                    PolicyExit(
+                        symbol=t.symbol,
+                        strategy=t.strategy,
+                        params_hash=params_hash,
+                        bar_ts=frame.index[-1].to_pydatetime(),
+                        entry=last_close,
+                        reason=f"exit policy ({reason}): " + "; ".join(notes),
+                        exit_reason=reason,
+                    )
+                )
+        return out
 
     def _post_reconcile(self, result: CycleResult, triggered_by: str) -> None:
         rec = self.reconciler.run(triggered_by)
@@ -454,6 +817,16 @@ class TradingService:
             unknown = not isinstance(
                 exc, (BrokerRejectedError, BrokerAuthError, RiskViolationError)
             )
+            if isinstance(exc, BrokerRejectedError):
+                safe_emit(
+                    self.events,
+                    EventKind.ORDER_REJECTED,
+                    f"Order rejected: {approval.side.value} {approval.qty} {sig.symbol}",
+                    f"The broker rejected an approved {approval.intent.value} order for "
+                    f"{sig.symbol} ({self.mode}): {redact(str(exc))}",
+                    details={"symbol": sig.symbol, "key": key},
+                    dedup_key=f"rejected:{key}",
+                )
             return self._outcome(
                 sig,
                 "failed",
@@ -473,6 +846,7 @@ class TradingService:
             side=approval.side.value,
             intent=approval.intent.value,
             price=decision.get("market_price"),
+            stop=approval.stop if approval.intent is OrderIntent.OPEN else None,
             broker_order_id=ack.broker_order_id,
             status=ack.status,
         )
@@ -641,6 +1015,7 @@ class TradingService:
             int(outcome["qty"]),
             float(outcome.get("price") or 0.0) or 1.0,
             outcome["key"],
+            stop=outcome.get("stop"),
         )
         return PortfolioState(
             as_of=state.as_of,
@@ -667,18 +1042,41 @@ class TradingService:
         daily_ref, peak = self.risk.loss_references(now)
         sod = daily_ref if daily_ref is not None else account.equity
         peak = max(peak or account.equity, account.equity)
-        holdings = {
-            p.symbol: Holding(
-                p.symbol, int(p.qty), p.avg_entry_price, p.market_price or p.avg_entry_price
-            )
-            for p in positions
-            if int(p.qty) != 0
-        }
         day = self.calendar.local_date(now)
         day_start = ensure_utc(datetime.combine(day, dtime(0, 0), tzinfo=NY))
         with self.db.session() as s:
+            # The protective stop of each open trade (positions not opened by this
+            # system have none and count as fully at risk in the engine).
+            stops = {
+                t.symbol: t.stop_price
+                for t in TradeRepository(s).open(self.mode)
+                if t.stop_price is not None
+            }
+            holdings = {
+                p.symbol: Holding(
+                    p.symbol,
+                    int(p.qty),
+                    p.avg_entry_price,
+                    p.market_price or p.avg_entry_price,
+                    stop=stops.get(p.symbol),
+                )
+                for p in positions
+                if int(p.qty) != 0
+            }
             repo = OrderRepository(s)
             open_rows = repo.open(self.mode, legs=(OrderLeg.ENTRY.value, OrderLeg.EXIT.value))
+            entry_ids = [r.id for r in open_rows if r.intent == OrderIntent.OPEN.value]
+            leg_stops = (
+                dict(
+                    s.execute(
+                        select(Order.parent_id, Order.stop_price).where(
+                            Order.parent_id.in_(entry_ids), Order.stop_price.is_not(None)
+                        )
+                    ).all()
+                )
+                if entry_ids
+                else {}
+            )
             decision_ids = [r.decision_id for r in open_rows if r.decision_id]
             prices = (
                 dict(
@@ -711,6 +1109,7 @@ class TradingService:
                         remaining,
                         float(price),
                         r.client_order_id,
+                        stop=leg_stops.get(r.id) or r.stop_price,
                     )
                 )
             today = repo.created_between(self.mode, day_start, now + timedelta(seconds=1))

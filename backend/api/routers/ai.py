@@ -218,6 +218,19 @@ def predict(
     return _call(container.ai.predict, symbol, name=name, model_id=model_id, as_of=_aware(as_of))
 
 
+@router.get("/forecast/{symbol}")
+def forecast(
+    symbol: str,
+    as_of: datetime | None = None,
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+):
+    """Multi-horizon (2/5/10-session) forecast from the production models of the
+    suite. Quantities without a production model are reported missing; a
+    probability is shown only when it is calibrated."""
+    return _call(container.ai.forecast, symbol, as_of=_aware(as_of))
+
+
 # -- sentiment, events, filings -----------------------------------------------------------------
 
 
@@ -318,3 +331,23 @@ def list_events(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get("/monitoring")
+def model_monitoring(
+    model_id: int | None = None,
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+):
+    """Live performance of production (and retired) models against realized
+    outcomes, calibration, by-regime results and drift findings. Read-only."""
+    return container.monitor.report(model_id)
+
+
+@router.post("/monitoring/run")
+def run_model_monitoring(
+    _: CurrentUser = Depends(require_trader),
+    container: AppContainer = Depends(get_container),
+):
+    """Resolve due prediction labels and notify drift. Changes no model."""
+    return container.monitor.run()

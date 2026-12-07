@@ -64,15 +64,20 @@ data:
     allow_extended_hours: false
 
 risk:
+  # Phase 10 initial configuration (MAX_RISK_PER_TRADE=0.005, MAX_OPEN_POSITIONS=5,
+  # MAX_PORTFOLIO_RISK=0.02, MAX_DAILY_LOSS=0.015, MAX_DRAWDOWN=0.08,
+  # MAX_SINGLE_POSITION_EXPOSURE=0.20). See docs/RISK_POLICY.md.
   max_risk_per_trade_pct: 0.005      # 0.5% of equity at risk (entry-to-stop) per trade
-  max_position_pct: 0.10             # no single position above 10% of equity
+  max_portfolio_risk_pct: 0.02       # 2% of equity at risk across all positions and entries
+  max_position_pct: 0.20             # no single position above 20% of equity
   max_gross_exposure_pct: 0.80       # at most 80% of equity invested; no leverage
-  max_daily_loss_pct: 0.02           # halt new trading after a 2% daily loss
-  max_drawdown_pct: 0.10             # halt trading after a 10% peak-to-trough drawdown
+  max_sector_exposure_pct: 0.40      # at most 40% of equity in one sector (unknowns grouped)
+  max_daily_loss_pct: 0.015          # halt new trading after a 1.5% daily loss
+  max_drawdown_pct: 0.08             # halt trading after an 8% peak-to-trough drawdown
   max_correlated_exposure_pct: 0.25  # combined exposure of highly correlated positions
   correlation_threshold: 0.70
   correlation_lookback_days: 60
-  max_open_positions: 10
+  max_open_positions: 5
   max_orders_per_day: 20
   min_avg_dollar_volume: 20000000
   max_participation_of_adv: 0.01     # largest order: 1% of average daily share volume
@@ -81,6 +86,60 @@ risk:
   approval_ttl_seconds: 60           # an approval expires if not submitted in time
   require_stop_loss: true
   allow_short: false
+  # Critical breach (halt or kill switch): cancel resting entry orders, keep
+  # positions with their protective stops, notify, and wait for an administrator.
+  cancel_pending_entries_on_halt: true
+  emergency_position_policy: hold_with_stops   # hold_with_stops | flatten_when_safe
+
+# Market regime policy (Phase 8). The regime is computed from completed daily
+# closes of the index ETFs, the universe (breadth) and the sector ETFs. The policy
+# can only block new entries or shrink the gross-exposure limit; it never raises
+# a risk limit. An unknown regime (missing data) always blocks new entries.
+regime:
+  enabled: true
+  primary_index: SPY
+  weights: {trend: 0.30, momentum: 0.20, breadth: 0.20, volatility: 0.20, sectors: 0.10}
+  rules:
+    strong_bullish:   {allow_new_entries: true,  exposure_multiplier: 1.0,  exit_positions: false}
+    moderate_bullish: {allow_new_entries: true,  exposure_multiplier: 1.0,  exit_positions: false}
+    neutral:          {allow_new_entries: true,  exposure_multiplier: 0.75, exit_positions: false}
+    moderate_bearish: {allow_new_entries: true,  exposure_multiplier: 0.5,  exit_positions: false}
+    strong_bearish:   {allow_new_entries: false, exposure_multiplier: 0.0,  exit_positions: true}
+    unknown:          {allow_new_entries: false, exposure_multiplier: 0.0,  exit_positions: false}
+
+# Opportunity scanner (Phase 9): eligibility screen, then ranking. The universe
+# is every active instrument stored in the database plus universe.symbols.
+scanner:
+  top_n: 20
+  min_price: 5.0
+  min_avg_dollar_volume: 10000000
+  liquidity_lookback_sessions: 20
+  min_history_sessions: 252
+  max_missing_session_pct: 0.02
+  max_spread_pct: 0.005
+  unknown_spread: allow_flagged      # exclude | allow_flagged (no live quote available)
+  min_market_cap: 300000000
+  unknown_market_cap: allow_flagged  # exclude | allow_flagged (no market-cap source)
+  min_annual_volatility: 0.10
+  max_annual_volatility: 1.20
+  max_unexplained_gap_pct: 0.45
+  exclude_earnings_within_sessions: 2
+  allowed_instrument_types: [CS]
+  unknown_listing: allow_flagged     # exclude | allow_flagged (type/exchange unknown)
+
+# Exits shared by backtests and the trading loop (Phase 9).
+exits:
+  trailing_stop_atr: 3.0             # highest close since entry - 3 ATR; 0 disables
+  trailing_activation_r: 1.0         # trail only after a gain of 1R
+  min_holding_sessions: 2
+  max_holding_sessions: 10
+  extend_if_trend_intact: true       # keep holding past 10 while trend is intact ...
+  hard_max_holding_sessions: 20      # ... up to this cap
+  trend_invalidation_sma: 20         # exit on a completed close below SMA20; 0 disables
+  regime_exit: true                  # exit when the regime rule says exit_positions
+  earnings_policy: exit_before       # exit_before | hold
+  earnings_buffer_sessions: 1
+  apply_in_trading_loop: true       # evaluate for open positions in each trading cycle
 
 schedule:
   timezone: America/New_York
@@ -97,6 +156,16 @@ paper_trading:
   # says nothing about profitability.
   min_trading_days: 60
   min_closed_trades: 50
+  # Formal validation program (docs/PAPER_TRADING_VALIDATION.md). Informational:
+  # passing it never enables live trading; an administrator decides.
+  validation:
+    min_calendar_days: 90
+    target_closed_trades: 100          # extend testing rather than force trades
+    min_closed_trades_for_verdict: 30
+    min_expectancy_after_costs: 0.0    # $ per trade, after modeled commission + spread + slippage
+    max_drawdown_pct: 0.08
+    min_reconciliation_success_rate: 0.98
+    max_job_failure_rate: 0.05
 
 execution:
   # Bracket orders (market entry + stop-loss + take-profit) are good-till-canceled
@@ -189,6 +258,22 @@ strategies:
       atr_period: 14
       stop_atr: 2.5
       reward_risk: 2.0
+  pullback:
+    enabled: true
+    params:
+      fast: 50
+      slow: 200
+      pullback_ema: 20
+      swing_lookback: 10
+      min_pullback_atr: 1.0
+      max_pullback_atr: 4.0
+      ema_tolerance: 0.01
+      rsi_period: 14
+      rsi_min: 35
+      rsi_max: 60
+      atr_period: 14
+      stop_atr: 2.0
+      reward_risk: 2.0
   volume:
     enabled: true
     params:
@@ -221,6 +306,8 @@ backtest:
   daily_loss_halt_reset: next_session   # next_session | never
   drawdown_halt_reset: never            # never | next_session
   signal_workers: 1                # processes for signal generation (1 = in-process)
+  apply_exit_policy: true          # `exits:` (trailing, time, trend, regime, earnings)
+  apply_regime_policy: when_available   # always | when_available | never
   walk_forward:
     train_sessions: 504            # ~2 years
     test_sessions: 126             # ~6 months
@@ -246,6 +333,14 @@ ai:
     volatility: 10
     trend: 10
     momentum: 20
+    forward_return: 5
+    adverse_move: 5
+  # The 2/5/10-session suite (Phase 8): one family per (target, horizon), each
+  # validated, approved and promoted on its own. `trading ai train-suite`.
+  horizon_suite:
+    horizons: [2, 5, 10]
+    targets: [direction, forward_return, volatility, adverse_move]
+    algorithm: xgboost
   max_training_symbols: 500
   seed: 7                          # fixed, so retraining on the same data is reproducible
   walk_forward:                    # purged walk-forward validation

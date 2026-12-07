@@ -209,6 +209,177 @@ class DailyReporter:
             ]
 
 
+def period_bounds(kind: str, d: date) -> tuple[date, date]:
+    """Calendar bounds (inclusive) of the ISO week or month containing ``d``."""
+    if kind == "weekly":
+        start = d - timedelta(days=d.weekday())
+        return start, start + timedelta(days=6)
+    if kind == "monthly":
+        start = d.replace(day=1)
+        nxt = (start + timedelta(days=32)).replace(day=1)
+        return start, nxt - timedelta(days=1)
+    raise ValueError("period must be weekly or monthly")
+
+
+def _trade_stats(closed: list[Trade]) -> dict[str, Any]:
+    pnl = [t.realized_pnl for t in closed if t.realized_pnl is not None]
+    wins = [x for x in pnl if x > 0]
+    losses = [x for x in pnl if x < 0]
+    by_strategy: dict[str, dict[str, Any]] = {}
+    for t in closed:
+        row = by_strategy.setdefault(t.strategy or "manual", {"closed": 0, "realized_pnl": 0.0})
+        row["closed"] += 1
+        row["realized_pnl"] += t.realized_pnl or 0.0
+    return {
+        "closed": len(closed),
+        "closed_without_price": len(closed) - len(pnl),
+        "realized_pnl": sum(pnl) if pnl else 0.0,
+        "winners": len(wins),
+        "losers": len(losses),
+        # Ratios are null when undefined rather than a misleading 0 or infinity.
+        "win_rate": len(wins) / len(pnl) if pnl else None,
+        "average_win": sum(wins) / len(wins) if wins else None,
+        "average_loss": sum(losses) / len(losses) if losses else None,
+        "profit_factor": sum(wins) / -sum(losses) if wins and losses else None,
+        "expectancy": sum(pnl) / len(pnl) if pnl else None,
+        "by_strategy": by_strategy,
+        "exit_reasons": dict(Counter(t.exit_reason for t in closed)),
+    }
+
+
+class PeriodReporter:
+    """Weekly and monthly reports, built on demand from the stored records of one
+    account mode. Not combined with any other mode or with backtests."""
+
+    def __init__(self, daily: DailyReporter):
+        self.daily = daily
+
+    def build(self, kind: str, d: date) -> dict[str, Any]:
+        first, last = period_bounds(kind, d)
+        start, _ = self.daily._day(first)
+        _, end = self.daily._day(last)
+        mode = self.daily.mode
+        with self.daily.db.session() as s:
+            snaps = list(
+                s.scalars(
+                    select(AccountSnapshot)
+                    .where(
+                        AccountSnapshot.mode == mode,
+                        AccountSnapshot.session_date >= first,
+                        AccountSnapshot.session_date <= last,
+                    )
+                    .order_by(AccountSnapshot.ts, AccountSnapshot.id)
+                )
+            )
+            account: dict[str, Any] | None = None
+            if snaps:
+                peak, max_dd = snaps[0].equity, 0.0
+                for x in snaps:
+                    peak = max(peak, x.equity)
+                    if peak > 0:
+                        max_dd = max(max_dd, (peak - x.equity) / peak)
+                begin, final = snaps[0].equity, snaps[-1].equity
+                account = {
+                    "snapshots": len(snaps),
+                    "sessions_with_snapshots": len({x.session_date for x in snaps}),
+                    "start_equity": begin,
+                    "end_equity": final,
+                    "change": final - begin,
+                    "change_pct": (final - begin) / begin if begin else None,
+                    "max_drawdown_in_period_pct": max_dd,
+                    "halts_triggered": [x.halt_triggered for x in snaps if x.halt_triggered],
+                }
+            closed = TradeRepository(s).closed_between(mode, start, end)
+            opened = s.scalars(
+                select(Trade.id).where(
+                    Trade.mode == mode, Trade.entry_at >= start, Trade.entry_at < end
+                )
+            ).all()
+            orders = OrderRepository(s).created_between(mode, start, end)
+            decisions = list(
+                s.scalars(
+                    select(RiskDecisionRecord).where(
+                        RiskDecisionRecord.mode == mode,
+                        RiskDecisionRecord.evaluated_at >= start,
+                        RiskDecisionRecord.evaluated_at < end,
+                    )
+                )
+            )
+            recs = ReconciliationRepository(s).between(mode, start, end)
+            emergencies = AuditRepository(s).count_action_between(
+                "risk.emergency_procedure", start, end
+            )
+            report = {
+                "period": kind,
+                "start_date": first,
+                "end_date": last,
+                "sessions": len(self.daily.calendar.sessions(first, last)),
+                "mode": mode,
+                "generated_at": self.daily.clock.now(),
+                "config_sha256": self.daily.trading.sha256,
+                "account": account,
+                "trades": {"opened": len(opened), **_trade_stats(closed)},
+                "orders": {
+                    "total": len(orders),
+                    "by_status": dict(Counter(o.status for o in orders)),
+                },
+                "risk_decisions": {
+                    "total": len(decisions),
+                    "approved": sum(1 for x in decisions if x.approved),
+                    "rejected": sum(1 for x in decisions if not x.approved),
+                    "rejections_by_limit": dict(
+                        Counter(x.binding_limit for x in decisions if not x.approved)
+                    ),
+                },
+                "reconciliations": {
+                    "runs": len(recs),
+                    "failed": sum(1 for r in recs if r.status == "failed"),
+                    "with_discrepancies": sum(1 for r in recs if r.discrepancies),
+                },
+                "emergency_procedures": emergencies,
+                "disclaimer": DISCLAIMER,
+            }
+        return json_safe(report)
+
+
+def period_summary_text(report: dict[str, Any]) -> str:
+    """Plain-text weekly or monthly summary for e-mail."""
+    account = report.get("account")
+    trades = report["trades"]
+    title = "Week" if report["period"] == "weekly" else "Month"
+    lines = [
+        f"{title} {report['start_date']} to {report['end_date']} ({report['mode']} mode, "
+        f"{report['sessions']} sessions)",
+        "",
+    ]
+    if account:
+        pct = account.get("change_pct")
+        lines.append(
+            f"Equity: {_money(account['start_equity'])} -> {_money(account['end_equity'])}"
+            + (f" ({100 * pct:+.2f}%)" if isinstance(pct, int | float) else "")
+            + f"; max drawdown in period {100 * account['max_drawdown_in_period_pct']:.2f}%"
+        )
+    else:
+        lines.append("Equity: no account snapshots recorded in this period")
+    win_rate = trades["win_rate"]
+    lines += [
+        f"Trades: {trades['opened']} opened, {trades['closed']} closed; realized P&L "
+        f"{_money(trades['realized_pnl'])}; win rate "
+        + (f"{100 * win_rate:.0f}%" if win_rate is not None else "n/a")
+        + f"; expectancy {_money(trades['expectancy'])} per trade",
+        f"Orders: {report['orders']['total']}; risk decisions "
+        f"{report['risk_decisions']['approved']} approved / "
+        f"{report['risk_decisions']['rejected']} rejected",
+        f"Reconciliations: {report['reconciliations']['runs']} runs, "
+        f"{report['reconciliations']['failed']} failed; emergency procedures "
+        f"{report['emergency_procedures']}",
+    ]
+    for name, row in sorted(trades["by_strategy"].items()):
+        lines.append(f"  {name}: {row['closed']} closed, {_money(row['realized_pnl'])}")
+    lines += ["", report["disclaimer"]]
+    return "\n".join(lines)
+
+
 def _money(value: Any) -> str:
     return f"{value:,.2f}" if isinstance(value, int | float) else "n/a"
 

@@ -52,4 +52,13 @@ def load(blob: bytes, sha256_hex: str, signature_hex: str, key: bytes) -> Traine
             f"model was trained with scikit-learn {stored}; this process runs "
             f"{sklearn.__version__}. Retrain it with the installed version."
         )
+    if model.spec.get("algorithm") == "xgboost":
+        import xgboost
+
+        stored_xgb = model.library_versions.get("xgboost", "")
+        if _minor(stored_xgb) != _minor(xgboost.__version__):
+            raise ModelArtifactError(
+                f"model was trained with xgboost {stored_xgb or 'unknown'}; this process runs "
+                f"{xgboost.__version__}. Retrain it with the installed version."
+            )
     return model

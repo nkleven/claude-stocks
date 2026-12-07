@@ -24,6 +24,24 @@ and (explicitly gated, disabled by default) live execution.
 | 7 | Dashboard and notifications | **done** — see [Phase 7 report](docs/ROADMAP.md#phase-7-report) |
 | 8 | Optimization, security hardening, monitoring, deployment | **done** — see [Phase 8 report](docs/ROADMAP.md#phase-8-report) |
 
+Second development cycle (new specification; numbering continues from the
+specification, not the table above). Honest status in
+[DEVELOPMENT_STATUS.md](docs/DEVELOPMENT_STATUS.md):
+
+| Phase | Scope | Status |
+|---|---|---|
+| 8 | XGBoost, 2/5/10-session models, calibration, market regime engine | implemented and tested; never trained on real data |
+| 9 | Scanner and ranking, pullback strategy, shared exit policy | implemented and tested |
+| 10 | Spec risk limits, portfolio and sector risk, emergency procedure | implemented and tested |
+| 11 | Paper-validation program, prediction monitoring and drift | implemented and tested; **0 paper trades so far** |
+| 12 | MFA, token revocation, credential vault, least-privilege DB role | implemented and tested; open findings in [SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md) |
+| 13 | AWS deployment design, staging/production templates | design and validated templates; **not deployed** |
+| 14 | Organizations, broker connections, per-org risk, RLS | foundation only; see [SAAS_READINESS.md](docs/SAAS_READINESS.md) |
+| 15 | Readiness assessment, runbook, weekly/monthly reports | done |
+
+**Not production-ready for live trading.** There is no paper-trading track
+record, and nothing in this repository is evidence of profitability.
+
 No market data is bundled. Connect providers with your own API keys
 ([docs/DATA_PROVIDERS.md](docs/DATA_PROVIDERS.md)) or load your own CSV files.
 
@@ -51,7 +69,15 @@ Local development, configuration, the live-trading gate, API overview and operat
 * [Prediction models and sentiment](docs/ML.md) — features, labels, purged validation, calibration, registry, sentiment, events, limitations
 * [Dashboard and notifications](docs/DASHBOARD.md) — pages, controls, e-mail setup, routing
 * [Setup and operations](docs/SETUP.md)
+* [Runbook](docs/RUNBOOK.md) — index; emergency, drift, MFA loss, key rotation, credential compromise
 * [Runbooks](docs/RUNBOOKS.md) — production deployment, upgrades, backups and restore, incidents
+* [Development status](docs/DEVELOPMENT_STATUS.md) — readiness assessment and test evidence
+* [Gap analysis](docs/DEVELOPMENT_GAP_ANALYSIS.md) — audit at the start of the second cycle
+* [Risk policy](docs/RISK_POLICY.md) — limits, regime, exits, halts, emergency procedure
+* [Paper-trading validation](docs/PAPER_TRADING_VALIDATION.md) — criteria, result categories, procedure
+* [Security review](docs/SECURITY_REVIEW.md) — controls, findings, secret inventory
+* [AWS deployment](docs/DEPLOYMENT_AWS.md) — design and templates (not deployed)
+* [SaaS readiness](docs/SAAS_READINESS.md) — tenancy status, operational and regulatory requirements
 
 ## Repository layout
 
@@ -62,12 +88,17 @@ backend/
   database/    SQLAlchemy models, repositories, Alembic migrations
   data/        providers (Alpaca, Polygon, Finnhub, Alpha Vantage, SEC EDGAR, CSV), validation,
                data quality, ingestion, read service
-  strategies/  indicators, point-in-time context, signal model, 7 strategies, signal service
+  strategies/  indicators, point-in-time context, signal model, 8 strategies, exit policy,
+               signal service
   backtesting/ engine, cost model, metrics, benchmarks, walk-forward, provenance, service
   risk/        pure risk engine, sealed approvals, kill switch, halts, risk service
   ai/          features, labels, purged walk-forward training, calibration, model registry,
                predictions, lexicon sentiment, event detection
-  execution/   order gateway (the only caller of a broker); brokerages/: broker interface
+  regime/      market regime engine
+  scanner/     eligibility screen and ranking scanner
+  tenancy/     organizations, memberships, encrypted broker connections, RLS
+  execution/   order gateway (the only caller of a broker); trading loop, emergency procedure,
+               reports, paper validation; brokerages/: broker interface
   notifications/ event routing, de-duplication, e-mail channel
   api/         FastAPI app and routers
   cli.py       `trading` operator CLI

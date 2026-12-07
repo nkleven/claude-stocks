@@ -1,0 +1,94 @@
+{
+  "family": "ats-<ENV>-migrate",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "cpu": "512",
+  "memory": "1024",
+  "runtimePlatform": {
+    "cpuArchitecture": "X86_64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "executionRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/ats-<ENV>-ecs-execution",
+  "taskRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/ats-<ENV>-migrate-task",
+  "volumes": [
+    {
+      "name": "tmp"
+    }
+  ],
+  "containerDefinitions": [
+    {
+      "name": "migrate",
+      "image": "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/ats-backend:<IMAGE_TAG>",
+      "essential": true,
+      "command": [
+        "migrate"
+      ],
+      "readonlyRootFilesystem": true,
+      "user": "app",
+      "linuxParameters": {
+        "capabilities": {
+          "drop": [
+            "ALL"
+          ]
+        },
+        "initProcessEnabled": true
+      },
+      "mountPoints": [
+        {
+          "sourceVolume": "tmp",
+          "containerPath": "/tmp"
+        }
+      ],
+      "environment": [
+        {
+          "name": "ENVIRONMENT",
+          "value": "<ENV>"
+        },
+        {
+          "name": "LOG_JSON",
+          "value": "true"
+        },
+        {
+          "name": "TRADING_MODE",
+          "value": "paper"
+        },
+        {
+          "name": "LIVE_TRADING_ENABLED",
+          "value": "false"
+        },
+        {
+          "name": "REQUIRE_ADMIN_MFA",
+          "value": "true"
+        },
+        {
+          "name": "BROKER",
+          "value": "alpaca"
+        },
+        {
+          "name": "APP_DATABASE_ROLE",
+          "value": "trading_app"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "DATABASE_URL",
+          "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:ats/<ENV>/owner_database_url"
+        },
+        {
+          "name": "APP_DATABASE_PASSWORD",
+          "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:ats/<ENV>/app_database_password"
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ats/<ENV>",
+          "awslogs-region": "<REGION>",
+          "awslogs-stream-prefix": "migrate"
+        }
+      }
+    }
+  ]
+}

@@ -16,6 +16,11 @@ Targets (h = horizon in bars):
   Rows with a flat trailing return are dropped.
 * ``momentum`` (regression): the move from open[t+1] to close[t+h] divided by
   the trailing 20-bar volatility x sqrt(h): a risk-adjusted forward return.
+* ``forward_return`` (regression): the log return from open[t+1] to close[t+h]
+  (the expected-return model of the 2/5/10-session suite).
+* ``adverse_move`` (classification): 1 if any low in bars t+1..t+h is at or
+  below open[t+1] - ADVERSE_ATR_MULT x ATR(14) measured at t, i.e. the trade
+  would have been hit by a typical swing stop at some point in the window.
 """
 
 from __future__ import annotations
@@ -27,6 +32,8 @@ import numpy as np
 import pandas as pd
 
 TREND_LOOKBACK = 20
+ADVERSE_ATR_PERIOD = 14
+ADVERSE_ATR_MULT = 1.5
 
 
 class Target(StrEnum):
@@ -34,6 +41,8 @@ class Target(StrEnum):
     VOLATILITY = "volatility"
     TREND = "trend"
     MOMENTUM = "momentum"
+    FORWARD_RETURN = "forward_return"
+    ADVERSE_MOVE = "adverse_move"
 
 
 @dataclass(frozen=True)
@@ -66,6 +75,18 @@ TARGETS: dict[Target, TargetInfo] = {
         "next-h-session return over trailing volatility x sqrt(h)",
         "expected risk-adjusted return over the next h sessions (return / (20-session "
         "volatility x sqrt(h)))",
+    ),
+    Target.FORWARD_RETURN: TargetInfo(
+        "regression",
+        "log return from the next open to the close h sessions ahead",
+        "expected log return over the next h sessions, entering at the next open",
+    ),
+    Target.ADVERSE_MOVE: TargetInfo(
+        "classification",
+        f"a low within h sessions at or below the next open minus {ADVERSE_ATR_MULT:g} x "
+        f"ATR({ADVERSE_ATR_PERIOD})",
+        f"probability of a significant adverse move (at least {ADVERSE_ATR_MULT:g} ATR "
+        "below the entry) within the next h sessions",
     ),
 }
 
@@ -124,6 +145,26 @@ def make_labels(bars: pd.DataFrame, target: Target, horizon: int) -> pd.DataFram
             scale = vol[rows] * np.sqrt(horizon)
             ok = np.isfinite(scale) & (scale > 0)
             y[rows[ok]] = move[ok] / scale[ok]
+        elif target is Target.FORWARD_RETURN:
+            y[rows] = move
+        elif target is Target.ADVERSE_MOVE:
+            lows = bars["low"].to_numpy(dtype=float)
+            h = bars["high"].to_numpy(dtype=float)
+            prev = np.concatenate(([np.nan], c[:-1]))
+            tr = np.nanmax(np.vstack([h - lows, np.abs(h - prev), np.abs(lows - prev)]), axis=0)
+            tr[0] = h[0] - lows[0]
+            atr = (
+                pd.Series(tr)
+                .rolling(ADVERSE_ATR_PERIOD, min_periods=ADVERSE_ATR_PERIOD)
+                .mean()
+                .to_numpy()
+            )
+            # windows[k] covers lows[k+1 .. k+horizon]: the bars after row k.
+            windows = np.lib.stride_tricks.sliding_window_view(lows[1:], horizon)
+            worst = windows[rows].min(axis=1)
+            threshold = entry - ADVERSE_ATR_MULT * atr[rows]
+            ok = np.isfinite(threshold)
+            y[rows[ok]] = (worst[ok] <= threshold[ok]).astype(float)
         else:  # pragma: no cover - exhaustive
             raise ValueError(target)
 

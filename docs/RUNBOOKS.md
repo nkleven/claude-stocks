@@ -1,5 +1,7 @@
 # Runbooks
 
+Index and trading/security/model procedures: [RUNBOOK.md](RUNBOOK.md).
+
 Operating procedures for the production deployment
 (`docker/docker-compose.yml` + `docker/docker-compose.prod.yml`). Commands below
 assume this alias, run from the repository root:
@@ -28,6 +30,9 @@ Turning it off requires an administrator, a reason and typing `RESUME TRADING`
 2. `cp .env.example .env` and set at least: `POSTGRES_PASSWORD`, `JWT_SECRET` and
    `MODEL_SIGNING_KEY` (32+ random characters each, e.g.
    `python -c "import secrets; print(secrets.token_urlsafe(48))"`),
+   `CREDENTIAL_ENCRYPTION_KEYS` (a Fernet key, see `.env.example`),
+   `APP_DATABASE_PASSWORD` (URL-safe, e.g. `secrets.token_hex(24)`; the api and
+   worker connect with it as the least-privilege role `trading_app`),
    `ENVIRONMENT=production`, `ATS_DOMAIN`, `METRICS_TOKEN`, `BROKER` and its
    paper keys, `SMTP_*` and `NOTIFY_EMAIL_TO`. Keep `.env` mode `0600`.
 3. Secrets read from files (`docker/secrets/`, git-ignored; readable by the
@@ -39,7 +44,10 @@ Turning it off requires an administrator, a reason and typing `RESUME TRADING`
 4. `cp docker/monitoring/alertmanager.example.yml docker/monitoring/alertmanager.yml`
    and fill in addresses and the mail server.
 5. `ats up -d --build`, then create the first administrator:
-   `ats run --rm api create-user admin --role admin`.
+   `ats run --rm api create-user admin --role admin`. Production requires an
+   MFA session for administrator actions (`REQUIRE_ADMIN_MFA=true`): sign in,
+   enrol (`POST /api/v1/auth/mfa/setup`, then `/auth/mfa/enable` with a code)
+   and sign in again with the code.
 6. Check: `https://<ATS_DOMAIN>` (sign in), `ats exec api trading config-check`,
    `ats exec api trading notify test`, `ats logs backup` (first backup written),
    and that Prometheus shows the target up
@@ -55,7 +63,9 @@ Paper mode is the default. Nothing in this procedure enables live trading; see
 3. Pick a quiet time (outside 09:30–16:00 New York time on trading days); the
    worker finishes an in-flight cycle on SIGTERM (2-minute grace period).
 4. `git pull && ats up -d --build`. The `migrate` service applies migrations
-   before the API and worker start; if it fails, they do not start.
+   (and refreshes the `trading_app` role) before the API and worker start; if
+   it fails, they do not start. Upgrading to the version that introduced the
+   app role: set `APP_DATABASE_PASSWORD` first (RUNBOOK.md §9).
 5. Check `ats ps`, `/ready`, the dashboard, and `ats exec api trading trade status`.
 
 Rollback: stop the stack, check out the previous version, restore the backup

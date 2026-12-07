@@ -426,3 +426,22 @@ def test_gateway_refuses_expired_and_future_approvals():
     with pytest.raises(RiskViolationError, match="future"):
         verify(future, NOW)
     assert broker.requests == []
+
+
+def test_scanner_and_regime_cannot_reach_orders_or_risk_controls():
+    """The scanner ranks and the regime engine labels; neither can place an order,
+    mint an approval or change a risk control. Their outputs reach trading only as
+    inputs (candidates for review; the human-configured regime policy)."""
+    forbidden = (
+        "backend.execution",
+        "backend.brokerages",
+        "backend.risk",
+        "backend.database.repositories.risk",
+        "backend.api",
+        "backend.container",
+    )
+    sources = [m for m in MODULES if in_package(m, "backend.scanner", "backend.regime")]
+    assert {"backend.scanner.service", "backend.regime.service"} <= set(sources)
+    for module in sources:
+        bad = {d for d in closure(module) if in_package(d, *forbidden)}
+        assert not bad, f"{module} can reach {bad}"

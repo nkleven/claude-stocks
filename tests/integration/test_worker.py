@@ -15,7 +15,12 @@ from backend.core.errors import LiveTradingGateError, LiveTradingNotAuthorizedEr
 from backend.core.leader import LeaderLock
 from backend.database.models import AccountSnapshot, Order, Trade, WorkerRun
 from backend.database.repositories.system import AuditRepository
-from backend.execution.reports import DailyReporter
+from backend.execution.reports import (
+    DailyReporter,
+    PeriodReporter,
+    period_bounds,
+    period_summary_text,
+)
 from backend.execution.worker import TradingWorker
 from tests.fixtures.trading import NOW, rows, sig
 
@@ -176,6 +181,66 @@ def test_daily_report_from_stored_records(setup, db, calendar, market, loaded):
     # An empty day reports nulls, not invented numbers.
     empty = reporter.build(date(2024, 7, 11))
     assert empty["account"] is None and empty["trades"]["realized_pnl"] == 0.0
+
+
+def test_period_bounds():
+    assert period_bounds("weekly", date(2024, 7, 10)) == (date(2024, 7, 8), date(2024, 7, 14))
+    assert period_bounds("weekly", date(2024, 12, 31)) == (date(2024, 12, 30), date(2025, 1, 5))
+    assert period_bounds("monthly", date(2024, 2, 10)) == (date(2024, 2, 1), date(2024, 2, 29))
+    assert period_bounds("monthly", date(2024, 12, 5)) == (date(2024, 12, 1), date(2024, 12, 31))
+    with pytest.raises(ValueError):
+        period_bounds("daily", date(2024, 7, 10))
+
+
+def test_weekly_and_monthly_reports_from_stored_records(setup, db, calendar, market, loaded):
+    setup.signals.signals = [sig(calendar, market, "AAA")]
+    setup.env.svc.run_cycle()
+    setup.prices["AAA"] = market["AAA"] * 0.95
+    setup.clock.advance(timedelta(minutes=5))
+    setup.env.svc.reconcile("test")
+    trade = rows(db, Trade)[0]
+    periods = PeriodReporter(DailyReporter(db, loaded, setup.clock, calendar, "paper"))
+    week = periods.build("weekly", date(2024, 7, 10))
+    assert (week["start_date"], week["end_date"]) == ("2024-07-08", "2024-07-14")
+    assert week["sessions"] == 5
+    assert week["trades"]["closed"] == 1 and week["trades"]["opened"] == 1
+    assert week["trades"]["realized_pnl"] == pytest.approx(trade.realized_pnl)
+    assert week["trades"]["win_rate"] == 0.0
+    # Undefined ratios are null, never invented.
+    assert week["trades"]["profit_factor"] is None and week["trades"]["average_win"] is None
+    assert week["account"]["change"] < 0 and week["account"]["max_drawdown_in_period_pct"] > 0
+    assert week["risk_decisions"]["approved"] == 1
+    month = periods.build("monthly", date(2024, 7, 1))
+    assert month["start_date"] == "2024-07-01" and month["trades"]["closed"] == 1
+    text = period_summary_text(week)
+    assert "Week 2024-07-08 to 2024-07-14" in text and "investment advice" in text
+    empty = periods.build("weekly", date(2024, 7, 17))
+    assert empty["account"] is None and empty["trades"]["closed"] == 0
+    assert empty["trades"]["expectancy"] is None
+
+
+def test_worker_sends_period_summaries_after_the_last_session(setup, calendar):
+    class Recorder:
+        def __init__(self):
+            self.events = []
+
+        def emit(self, kind, title, body, **kw):
+            self.events.append((title, kw.get("dedup_key")))
+
+    rec = Recorder()
+    w = setup.worker(events=rec)
+    wednesday = date(2024, 7, 10)
+    w._report(wednesday, calendar.session(wednesday).close)
+    assert [t for t, _ in rec.events] == ["Daily summary 2024-07-10 (paper)"]
+    # Friday 2024-05-31 ends both a week and a month.
+    friday = date(2024, 5, 31)
+    w._report(friday, calendar.session(friday).close)
+    keys = [k for _, k in rec.events[1:]]
+    assert keys == [
+        "daily-summary:paper:2024-05-31",
+        "weekly-summary:paper:2024-05-27",
+        "monthly-summary:paper:2024-05-01",
+    ]
 
 
 # -- live gate -----------------------------------------------------------------------------
@@ -349,3 +414,42 @@ def test_orders_are_not_marked_with_signals_from_other_modes(setup, db, calendar
     setup.signals.signals = [sig(calendar, market, "AAA", action=SignalAction.BUY)]
     setup.env.svc.run_cycle()
     assert {o.mode for o in rows(db, Order)} == {"paper"}
+
+
+def test_market_analysis_runs_once_after_ingestion(setup, db):
+    calls = []
+
+    class Regime:
+        def record(self, actor):
+            calls.append(("regime", actor))
+            return {"regime": "unknown"}
+
+    class Scanner:
+        def run(self, triggered_by):
+            calls.append(("scanner", triggered_by))
+            return {"id": 7, "candidate_count": 0}
+
+    w = setup.worker(regime=Regime(), scanner=Scanner())
+    setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))  # 17:05 ET
+    jobs = [j["job"] for j in w.tick()]
+    assert jobs[-2:] == ["ingestion", "market_analysis"]
+    assert calls == [("regime", "worker"), ("scanner", "worker")]
+    w.tick()
+    assert len(calls) == 2  # once per session
+    run = next(r for r in rows(db, WorkerRun) if r.kind == "market_analysis")
+    assert run.status == "succeeded" and run.summary["scanner_run_id"] == 7
+
+
+def test_market_analysis_waits_for_ingestion(setup, db):
+    calls = []
+
+    class Scanner:
+        def run(self, triggered_by):
+            calls.append(triggered_by)
+            return {"id": 1, "candidate_count": 0}
+
+    setup.ingestion.status = IngestionStatus.FAILED
+    w = setup.worker(scanner=Scanner())
+    setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))
+    jobs = [j["job"] for j in w.tick()]
+    assert "market_analysis" not in jobs and calls == []

@@ -279,6 +279,19 @@ class Reconciler:
                     )
                 if self.journal.apply(s, row, bo, now):
                     result.orders_updated += 1
+                    if row.status == OrderStatus.PARTIALLY_FILLED.value:
+                        result.events.append(
+                            (
+                                EventKind.PARTIAL_FILL,
+                                f"Partial fill: {row.filled_qty}/{row.qty} {row.symbol}",
+                                f"{row.side} {row.symbol} ({row.leg}) filled {row.filled_qty} of "
+                                f"{row.qty} so far ({self.mode}).",
+                                {
+                                    "order_id": row.id,
+                                    "dedup_key": f"partial:{row.id}:{row.filled_qty}",
+                                },
+                            )
+                        )
                 continue
             if row.status in (OrderStatus.PENDING_SUBMIT.value, OrderStatus.UNKNOWN.value):
                 if now - row.created_at >= grace:

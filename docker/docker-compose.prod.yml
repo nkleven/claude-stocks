@@ -4,7 +4,8 @@
 # Adds: TLS (Caddy) as the only published service, hardened containers, resource
 # limits, Prometheus + Alertmanager, and scheduled (optionally encrypted) backups.
 # Before the first start: set ATS_DOMAIN, METRICS_TOKEN, ENVIRONMENT=production
-# (and JWT_SECRET, MODEL_SIGNING_KEY, POSTGRES_PASSWORD) in .env, create
+# (and JWT_SECRET, MODEL_SIGNING_KEY, CREDENTIAL_ENCRYPTION_KEYS, POSTGRES_PASSWORD,
+# APP_DATABASE_PASSWORD) in .env, create
 # docker/secrets/metrics_token (same value as METRICS_TOKEN),
 # docker/secrets/backup_passphrase and docker/monitoring/alertmanager.yml
 # (from alertmanager.example.yml). See docs/RUNBOOKS.md#deployment.
@@ -36,7 +37,10 @@ services:
     <<: *hardened
     ports: !reset []           # reachable only through the dashboard
     environment:
+      # Least-privilege role (created by the migrate service); not the schema owner.
+      DATABASE_URL: postgresql+psycopg://${APP_DATABASE_ROLE:-trading_app}:${APP_DATABASE_PASSWORD:?set APP_DATABASE_PASSWORD in .env}@postgres:5432/trading
       ENVIRONMENT: production
+      REQUIRE_ADMIN_MFA: "true"
       # The API is not published; its only clients are the dashboard and
       # Prometheus on the internal network, so the forwarded client address
       # (set by Caddy) is trusted.
@@ -46,7 +50,10 @@ services:
   worker:
     <<: *hardened
     environment:
+      # Least-privilege role (created by the migrate service); not the schema owner.
+      DATABASE_URL: postgresql+psycopg://${APP_DATABASE_ROLE:-trading_app}:${APP_DATABASE_PASSWORD:?set APP_DATABASE_PASSWORD in .env}@postgres:5432/trading
       ENVIRONMENT: production
+      REQUIRE_ADMIN_MFA: "true"
     deploy: {resources: {limits: {memory: 4g, cpus: "2"}}}
 
   frontend:

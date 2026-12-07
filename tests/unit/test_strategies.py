@@ -514,3 +514,39 @@ def test_signal_replace_keeps_validation():
     with pytest.raises(ValueError):
         dataclasses.replace(sig, stop=sig.entry + 1)
     assert date.fromisoformat(sig.to_dict()["as_of"][:10]) == sig.as_of.date()
+
+
+class TestPullback:
+    """Known-answer paths (SYNTHETIC): a steady uptrend, a shallow 4-session dip to
+    the 20-session EMA, then a close above the previous high."""
+
+    @staticmethod
+    def path(dip: float, resume: float) -> pd.DataFrame:
+        closes = [100.0 * 1.004**i for i in range(250)]
+        for _ in range(4):
+            closes.append(closes[-1] * (1 - dip))
+        closes.append(closes[-1] * (1 + resume))
+        return frame_from_closes(closes, CAL)
+
+    def test_buys_the_resumption_after_a_shallow_pullback(self):
+        sig = one(make("pullback"), self.path(0.012, 0.02))
+        assert sig.action is SignalAction.BUY, sig.reason
+        assert "pullback" in sig.reason and "above the previous high" in sig.reason
+        assert 1.0 <= sig.indicators["pullback_atr"] <= 4.0
+        assert sig.stop == pytest.approx(sig.entry - 2.0 * sig.indicators["atr"])
+        assert sig.risk_reward == pytest.approx(2.0)
+
+    def test_no_resumption_no_entry(self):
+        # The last bar keeps falling: still a pullback, not yet a resumption.
+        sig = one(make("pullback"), self.path(0.012, -0.005))
+        assert sig.action is SignalAction.HOLD and "previous high" in sig.reason
+
+    def test_deep_drop_is_not_a_pullback(self):
+        sig = one(make("pullback"), self.path(0.05, 0.02))
+        assert sig.action is not SignalAction.BUY
+
+    def test_parameters_are_checked(self):
+        with pytest.raises(ValueError):
+            make("pullback", min_pullback_atr=3, max_pullback_atr=2)
+        with pytest.raises(ValueError):
+            make("pullback", rsi_min=60, rsi_max=50)
