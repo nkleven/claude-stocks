@@ -18,10 +18,10 @@ from datetime import UTC, datetime
 import pytest
 from sqlalchemy import MetaData
 
+from backend.core import config as config_module
 from backend.core.cache import MemoryCache
 from backend.core.calendar import TradingCalendar
 from backend.core.clock import FixedClock
-from backend.core import config as config_module
 from backend.core.config import DEFAULT_TRADING_CONFIG, Settings, load_trading_config
 from backend.database.base import Base
 from backend.database.session import Database, run_migrations
