@@ -940,6 +940,10 @@ NotificationKindName = Literal[
     "reconciliation",
     "job_failure",
     "live_gate",
+    "order_rejected",
+    "partial_fill",
+    "market_data_failure",
+    "model_drift",
 ]
 
 

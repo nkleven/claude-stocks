@@ -31,7 +31,10 @@ from backend.api.schemas import (
 )
 from backend.container import AppContainer
 from backend.core.errors import DuplicateOrderError, RiskControlStateError
+from backend.core.logging import get_logger
 from backend.risk.service import HoldingInput, PendingInput, PortfolioInput, ProposalInput
+
+log = get_logger(__name__)
 
 router = APIRouter(prefix="/api/v1/risk", tags=["risk"])
 
@@ -52,9 +55,17 @@ def activate_kill_switch(
 ):
     """Block every order, exits included, until an administrator turns it off."""
     try:
-        return container.risk.activate_kill_switch(user.username, body.reason)
+        out = container.risk.activate_kill_switch(user.username, body.reason)
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+    if container.trader is not None:
+        # Cancel resting entries now rather than at the next cycle. A failure here
+        # does not undo the kill switch: the worker retries on every reconciliation.
+        try:
+            container.trader.apply_controls(triggered_by=user.username)
+        except Exception:
+            log.exception("emergency procedure after the kill switch failed")
+    return out
 
 
 @router.post("/kill-switch/deactivate", response_model=RiskStatusOut)

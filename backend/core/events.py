@@ -22,6 +22,10 @@ class EventKind(StrEnum):
     RECONCILIATION = "reconciliation"  # discrepancies between journal and broker
     JOB_FAILURE = "job_failure"  # a worker job failed
     LIVE_GATE = "live_gate"  # live trading authorized or revoked
+    ORDER_REJECTED = "order_rejected"  # the broker refused an approved order
+    PARTIAL_FILL = "partial_fill"  # an order is partly filled
+    MARKET_DATA_FAILURE = "market_data_failure"  # stale/missing data blocked a decision
+    MODEL_DRIFT = "model_drift"  # a production model's inputs or calibration drifted
     TEST = "test"
 
 
@@ -48,6 +52,10 @@ DEFAULT_SEVERITY: dict[EventKind, Severity] = {
     EventKind.RECONCILIATION: Severity.WARNING,
     EventKind.JOB_FAILURE: Severity.WARNING,
     EventKind.LIVE_GATE: Severity.CRITICAL,
+    EventKind.ORDER_REJECTED: Severity.WARNING,
+    EventKind.PARTIAL_FILL: Severity.INFO,
+    EventKind.MARKET_DATA_FAILURE: Severity.WARNING,
+    EventKind.MODEL_DRIFT: Severity.WARNING,
     EventKind.TEST: Severity.INFO,
 }
 
