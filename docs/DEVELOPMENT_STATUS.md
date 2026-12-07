@@ -11,15 +11,16 @@ that depends on an outside system this environment cannot reach is called
 | Use | Ready? | Why |
 |---|---|---|
 | Local development, research, backtesting on your own data | **Yes** | Tested end to end on synthetic data |
-| Paper trading on an Alpaca paper account (one operator) | **Ready to start the validation program, not validated** | All code paths tested against a simulated broker and mocked HTTP. The Alpaca API was never reached from here, and no paper trade has ever been placed |
+| Paper trading on an Alpaca paper account (one operator) | **Ready to start the validation program, not validated** | Code paths tested against a simulated broker and mocked HTTP. On 2026-12-07 the adapter read and reconciled the real Alpaca paper account and ingested real data. No paper order has been placed. The program needs a continuously running host |
 | Live trading | **No** | No paper track record (0 paper trades). Requires the paper-validation program, the live gate, and an explicit administrator authorization. None of these has happened |
 | Production deployment (single host) | **Technically deployable for paper trading** | Hardened compose stack, TLS, least-privilege DB role, backups, monitoring. No external penetration test |
 | AWS deployment | **Design and templates only** | Not deployed; no IaC |
 | SaaS for other customers | **No** | Trading tables are single-account; regulatory status unresolved. See SAAS_READINESS.md |
 
-**Nothing here is evidence of profitability.** No strategy, model or backtest has
-been run on real market data in this environment. Every performance number the
-tests produce comes from synthetic bars.
+**Nothing here is evidence of profitability.** Backtests on real data
+(2021–2026, [BACKTEST_RESULTS.md](BACKTEST_RESULTS.md)) show small edges far
+below buy-and-hold, and **no strategy passes the walk-forward out-of-sample
+rules**. No model has been trained on real data.
 
 ## 2. Test evidence (this environment)
 
@@ -64,7 +65,8 @@ Baseline at the start of this work: 750 passed (SQLite).
 | SaaS (§14) | Foundation only |
 
 ## 5. External dependencies never exercised here
-- Alpaca trading and data APIs (paper or live).
+- Alpaca live trading. The paper account (read and reconcile only) and
+  market data were exercised on 2026-12-07; order placement was not.
 - Polygon, Finnhub, Alpha Vantage, SEC EDGAR.
 - SMTP delivery.
 - Sentry.
@@ -74,9 +76,10 @@ The integration code for each is tested against recorded or mocked responses
 only.
 
 ## 6. Next steps, in order
-1. Configure Alpaca **paper** keys, ingest at least 2 years of history, and run
-   backtests and walk-forward per strategy on real data. Record those as
-   *backtested* results.
+1. Done 2026-12-07: paper keys, about 6.4 years of IEX history, backtests and
+   walk-forward (BACKTEST_RESULTS.md). Next: improve the strategies (a
+   point-in-time universe, SIP data, sector data, drop `pullback`) and re-run
+   walk-forward before relying on any of them.
 2. Start the 90-day paper-validation program (PAPER_TRADING_VALIDATION.md).
    Review it weekly; fix execution bugs before counting further days.
 3. Close security findings S3 (cookie sessions), S4 (API rate limits) and S6

@@ -21,7 +21,7 @@ from backend.core.clock import Clock, ensure_utc
 from backend.core.config import LoadedTradingConfig
 from backend.core.enums import SignalAction, Timeframe
 from backend.core.logging import get_logger, redact
-from backend.core.provenance import json_safe
+from backend.core.provenance import json_document, json_safe
 from backend.data.history import load_daily
 from backend.database.models import (
     EarningsEvent,
@@ -348,7 +348,7 @@ class ScannerService:
                         holding_sessions=cand.holding_sessions,
                         relative_strength=cand.relative_strength,
                         volume_ratio=cand.volume_ratio,
-                        liquidity=json_safe(
+                        liquidity=json_document(
                             {
                                 "avg_dollar_volume": m.get("avg_dollar_volume"),
                                 "avg_volume": m.get("avg_volume"),
@@ -357,13 +357,13 @@ class ScannerService:
                                 "assessment": _liquidity_label(m.get("avg_dollar_volume")),
                             }
                         ),
-                        earnings=json_safe(
+                        earnings=json_document(
                             {"next_report_date": e_date, "sessions_until": to_earnings}
                         ),
-                        indicators=json_safe(
+                        indicators=json_document(
                             {**indicator_snaps.get(cand.symbol, {}), "components": cand.components}
                         ),
-                        forecast=json_safe(cand.forecast or {}),
+                        forecast=json_document(cand.forecast or {}),
                         flags=list(result.flags),
                         reason=_reason(cand, regime_action),
                     )
@@ -435,7 +435,7 @@ class ScannerService:
                         bar_ts=bar_ts,
                         value=float(value),
                         calibrated=target in ("direction", "adverse_move"),
-                        features=json_safe(fc.get("features") or {}),
+                        features=json_document(fc.get("features") or {}),
                         label_due=due,
                         created_at=self.clock.now(),
                     )
