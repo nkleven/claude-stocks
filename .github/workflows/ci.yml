@@ -32,11 +32,17 @@ jobs:
           python-version: "3.13"
           cache: pip
       - run: pip install -e ".[dev]"
-      - name: PostgreSQL 16 client tools (match the server for backup/restore tests)
+      - name: PostgreSQL 16 client tools for the backup/restore tests
+        # The runner's own client may be newer than the server, and a newer
+        # pg_dump writes settings PostgreSQL 16 rejects. Run the tools from the
+        # server's image, as the production backup container does.
         run: |
-          sudo apt-get update -q && sudo apt-get install -y -q postgresql-client-16
-          echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
-          /usr/lib/postgresql/16/bin/pg_dump --version
+          for tool in pg_dump pg_restore psql; do
+            printf '#!/bin/sh\nexec docker run --rm -i --network host -e PGUSER -e PGPASSWORD -e PGHOST -e PGPORT -e PGDATABASE --user "$(id -u):$(id -g)" -v /tmp:/tmp postgres:16 %s "$@"\n' "$tool" \
+              | sudo tee "/usr/local/bin/$tool" > /dev/null
+            sudo chmod 0755 "/usr/local/bin/$tool"
+          done
+          pg_dump --version
       - name: Lint
         run: ruff check .
       - name: Tests (SQLite)

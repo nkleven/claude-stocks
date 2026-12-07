@@ -34,7 +34,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 pg_dump --format=custom --no-owner --no-privileges --file="$work/database.dump"
-revision="$(psql -Atqc 'select version_num from alembic_version' 2>/dev/null || echo unknown)"
+revision="$(psql -Atqc 'select version_num from alembic_version' < /dev/null 2>/dev/null || echo unknown)"
 
 if [[ -n "${MODEL_ARTIFACT_DIR:-}" && -d "${MODEL_ARTIFACT_DIR}" ]]; then
   tar -C "$MODEL_ARTIFACT_DIR" -czf "$work/model_artifacts.tar.gz" .

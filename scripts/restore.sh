@@ -53,7 +53,7 @@ grep -v '^sha256 ' "$work/x/MANIFEST" >&2
 # A dump from a newer pg_dump can contain settings an older server rejects
 # (e.g. pg_dump 17+ writes `SET transaction_timeout`, unknown to PostgreSQL 16).
 dump_major="$(sed -n 's/^pg_dump=.* \([0-9][0-9]*\)\..*/\1/p' "$work/x/MANIFEST" | head -1)"
-server_major="$(psql -Atqc 'show server_version_num' | cut -c1-2)" || die "cannot connect to ${PGHOST}/${PGDATABASE}"
+server_major="$(psql -Atqc 'show server_version_num' < /dev/null | cut -c1-2)" || die "cannot connect to ${PGHOST}/${PGDATABASE}"
 if [[ -n "$dump_major" && -n "$server_major" && "$dump_major" -gt "$server_major" ]]; then
   die "the archive was made by pg_dump ${dump_major}, newer than the target server (${server_major}); restore into PostgreSQL ${dump_major} or newer, or back up with pg_dump ${server_major}"
 fi
@@ -66,7 +66,7 @@ fi
 pg_restore --clean --if-exists --no-owner --no-privileges --single-transaction \
   --exit-on-error --dbname="$PGDATABASE" "$work/x/database.dump"
 echo "restore: database '${PGDATABASE}' restored; alembic revision now:" \
-  "$(psql -Atqc 'select version_num from alembic_version')" >&2
+  "$(psql -Atqc 'select version_num from alembic_version' < /dev/null)" >&2
 
 if [[ -n "${RESTORE_FILES_DIR:-}" ]]; then
   mkdir -p "$RESTORE_FILES_DIR"
