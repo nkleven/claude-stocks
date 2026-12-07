@@ -27,7 +27,7 @@ T = "/api/v1/trading"
 CONFIRM = {"confirm": True}
 
 
-def build(db, calendar, cache, *, broker_factory=None):
+def build(db, calendar, cache, *, broker_factory=None, regime=False):
     clock = FixedClock(NOW)
     closes = {}
     for i, symbol in enumerate(("AAA", "BBB")):
@@ -50,9 +50,17 @@ def build(db, calendar, cache, *, broker_factory=None):
         environment="test",
         broker="simulated" if broker is not None else "none",
     )
+    trading = load_trading_config(DEFAULT_TRADING_CONFIG)
+    if not regime:
+        # These tests exercise execution, not the regime policy: no index data is
+        # stored, which (correctly) makes the regime unknown and blocks entries.
+        cfg = trading.config.model_copy(
+            update={"regime": trading.config.regime.model_copy(update={"enabled": False})}
+        )
+        trading = trading.model_copy(update={"config": cfg})
     c = AppContainer.build(
         settings,
-        trading=load_trading_config(DEFAULT_TRADING_CONFIG),
+        trading=trading,
         clock=clock,
         db=db,
         cache=cache,
@@ -92,6 +100,22 @@ def test_without_a_broker_reads_work_and_actions_conflict(client):
     assert client.post(f"{T}/cycle", json=CONFIRM, headers=trader).status_code == 409
     assert client.get(f"{T}/orders", headers=viewer).json() == []
     assert client.get(f"{T}/status").status_code == 401
+
+
+def test_unknown_regime_blocks_entries_through_a_full_cycle(db, calendar, cache):
+    """No index data is stored, so the regime is unknown: the risk engine refuses
+    the entry with the market_regime check and nothing is sent to the broker."""
+    c, *_ = build(db, calendar, cache, regime=True)
+    with TestClient(create_app(c)) as client:
+        trader, viewer = token(client, "trader"), token(client, "viewer")
+        cycle = client.post(f"{T}/cycle", json=CONFIRM, headers=trader).json()
+        assert cycle["submitted"] == 0 and cycle["rejected"] == 1
+        assert cycle["regime"]["regime"] == "unknown"
+        assert cycle["regime"]["allow_new_entries"] is False
+        assert "market_regime" in cycle["proposals"][0]["reason"] or any(
+            "regime" in str(v) for v in cycle["proposals"][0].values()
+        )
+        assert client.get(f"{T}/orders", headers=viewer).json() == []
 
 
 def test_a_cycle_through_the_api(sim):

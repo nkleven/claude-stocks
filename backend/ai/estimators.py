@@ -7,6 +7,10 @@ Classification (probability of the positive class):
 * ``logistic``: standardized features, L2-regularized logistic regression.
 * ``gbm``: shallow histogram gradient-boosted trees (scikit-learn's
   ``HistGradientBoostingClassifier``), with conservative defaults.
+* ``xgboost``: XGBoost gradient-boosted trees (the primary model family from
+  Phase 8 onwards), shallow and strongly regularized, single-threaded so the
+  same data and seed give the same model. Per-row explanations are exact
+  tree SHAP contributions.
 
 Regression:
 
@@ -15,6 +19,10 @@ Regression:
   which is a much harder baseline to beat.
 * ``ridge``: standardized features, ridge regression.
 * ``gbm``: ``HistGradientBoostingRegressor``.
+* ``xgboost``: ``XGBRegressor`` (squared error).
+
+Future PyTorch models plug in the same way: an ``Estimator`` subclass with
+``fit``/``predict`` and a parameter model registered in ``ALGORITHMS``.
 
 Parameters are validated (unknown keys and out-of-range values are rejected).
 Every algorithm is deterministic for a given seed.
@@ -59,9 +67,30 @@ class GBMParams(_Params):
     l2_regularization: float = Field(default=1.0, ge=0, le=100)
 
 
+class XGBParams(_Params):
+    max_depth: int = Field(default=3, ge=1, le=8)
+    learning_rate: float = Field(default=0.05, gt=0, le=1)
+    n_estimators: int = Field(default=200, ge=10, le=2000)
+    min_child_weight: float = Field(default=50.0, ge=1, le=100_000)
+    subsample: float = Field(default=0.8, gt=0, le=1)
+    colsample_bytree: float = Field(default=0.8, gt=0, le=1)
+    reg_lambda: float = Field(default=5.0, ge=0, le=1000)
+    reg_alpha: float = Field(default=0.0, ge=0, le=1000)
+
+
 ALGORITHMS: dict[str, dict[str, type[_Params]]] = {
-    "classification": {"baseline": NoParams, "logistic": LogisticParams, "gbm": GBMParams},
-    "regression": {"baseline": NoParams, "ridge": RidgeParams, "gbm": GBMParams},
+    "classification": {
+        "baseline": NoParams,
+        "logistic": LogisticParams,
+        "gbm": GBMParams,
+        "xgboost": XGBParams,
+    },
+    "regression": {
+        "baseline": NoParams,
+        "ridge": RidgeParams,
+        "gbm": GBMParams,
+        "xgboost": XGBParams,
+    },
 }
 
 
@@ -218,6 +247,64 @@ class GBMRegressor(Estimator):
         return self.model.predict(X.to_numpy(dtype=float))
 
 
+class _XGB(Estimator):
+    algorithm = "xgboost"
+
+    @staticmethod
+    def _common(seed: int, params: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **params,
+            "tree_method": "hist",
+            "n_jobs": 1,  # deterministic and does not oversubscribe the CPU
+            "random_state": seed,
+            "verbosity": 0,
+        }
+
+    def _matrix(self, X: pd.DataFrame) -> np.ndarray:
+        return X.to_numpy(dtype=float)
+
+    def contributions(self, X):
+        import xgboost as xgb
+
+        row = xgb.DMatrix(self._matrix(X.iloc[[-1]]), feature_names=list(X.columns))
+        contrib = self.model.get_booster().predict(row, pred_contribs=True)[0]
+        # The last column is the bias term.
+        return {name: float(v) for name, v in zip(X.columns, contrib[:-1], strict=True)}
+
+
+class XGBClassifierModel(_XGB):
+    def __init__(self, seed: int, **params):
+        from xgboost import XGBClassifier
+
+        self.model = XGBClassifier(
+            objective="binary:logistic", eval_metric="logloss", **self._common(seed, params)
+        )
+
+    def fit(self, X, y):
+        y = np.asarray(y).astype(int)
+        if len(np.unique(y)) < 2:
+            raise ValueError("the training data has only one class")
+        self.model.fit(self._matrix(X), y)
+        return self
+
+    def predict(self, X):
+        return self.model.predict_proba(self._matrix(X))[:, 1]
+
+
+class XGBRegressorModel(_XGB):
+    def __init__(self, seed: int, **params):
+        from xgboost import XGBRegressor
+
+        self.model = XGBRegressor(objective="reg:squarederror", **self._common(seed, params))
+
+    def fit(self, X, y):
+        self.model.fit(self._matrix(X), np.asarray(y, dtype=float))
+        return self
+
+    def predict(self, X):
+        return self.model.predict(self._matrix(X)).astype(float)
+
+
 def build_estimator(
     kind: str, algorithm: str, params: dict[str, Any], seed: int, target: str
 ) -> Estimator:
@@ -227,9 +314,13 @@ def build_estimator(
             return ConstantClassifier()
         if algorithm == "logistic":
             return LogisticModel(seed=seed, **params)
+        if algorithm == "xgboost":
+            return XGBClassifierModel(seed, **params)
         return GBMClassifier(seed, **params)
     if algorithm == "baseline":
         return PersistenceVolatility() if target == "volatility" else MeanRegressor()
     if algorithm == "ridge":
         return RidgeModel(seed=seed, **params)
+    if algorithm == "xgboost":
+        return XGBRegressorModel(seed, **params)
     return GBMRegressor(seed, **params)

@@ -36,7 +36,7 @@ from __future__ import annotations
 import hashlib
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
 from typing import Any
@@ -122,6 +122,7 @@ class CycleResult:
     errors: list[str] = field(default_factory=list)
     reconciliations: list[int] = field(default_factory=list)
     skipped_reason: str | None = None
+    regime: dict[str, Any] | None = None
 
     def count(self, outcome: str) -> int:
         return sum(1 for p in self.proposals if p["outcome"] == outcome)
@@ -144,6 +145,7 @@ class CycleResult:
                 "proposals": self.proposals,
                 "reconciliations": self.reconciliations,
                 "errors": self.errors,
+                "regime": self.regime,
             }
         )
 
@@ -164,6 +166,7 @@ class TradingService:
         live_gate: LiveGate,
         sleep: Callable[[float], None] = time.sleep,
         events: EventSink | None = None,
+        regime: Any = None,
     ):
         self.db = db
         self.trading = trading
@@ -179,6 +182,8 @@ class TradingService:
         self.mode = risk.account_mode
         self.sleep = sleep
         self.events = events
+        # RegimeService (or None: no regime policy). Duck-typed: current_action().
+        self.regime = regime
         self.journal = OrderJournal(db, clock, self.mode, broker.name)
         self.gateway = OrderGateway(
             broker, clock, self.journal, self.config.execution.entry_time_in_force
@@ -317,6 +322,16 @@ class TradingService:
         prices, price_info = self._prices(sorted(symbols))
         market, market_info = self.risk.market_state(symbols, self.clock.now(), prices)
         market_info = {**market_info, "quotes": price_info}
+        if self.regime is not None:
+            action = self.regime.current_action(result.as_of)
+            market = replace(
+                market,
+                regime=action["regime"],
+                regime_allows_entries=bool(action["allow_new_entries"]),
+                regime_exposure_multiplier=float(action["exposure_multiplier"]),
+            )
+            market_info = {**market_info, "regime": action}
+            result.regime = action
 
         for sig in exits:
             outcome = self._exit(
@@ -473,6 +488,7 @@ class TradingService:
             side=approval.side.value,
             intent=approval.intent.value,
             price=decision.get("market_price"),
+            stop=approval.stop if approval.intent is OrderIntent.OPEN else None,
             broker_order_id=ack.broker_order_id,
             status=ack.status,
         )
@@ -641,6 +657,7 @@ class TradingService:
             int(outcome["qty"]),
             float(outcome.get("price") or 0.0) or 1.0,
             outcome["key"],
+            stop=outcome.get("stop"),
         )
         return PortfolioState(
             as_of=state.as_of,
@@ -667,18 +684,41 @@ class TradingService:
         daily_ref, peak = self.risk.loss_references(now)
         sod = daily_ref if daily_ref is not None else account.equity
         peak = max(peak or account.equity, account.equity)
-        holdings = {
-            p.symbol: Holding(
-                p.symbol, int(p.qty), p.avg_entry_price, p.market_price or p.avg_entry_price
-            )
-            for p in positions
-            if int(p.qty) != 0
-        }
         day = self.calendar.local_date(now)
         day_start = ensure_utc(datetime.combine(day, dtime(0, 0), tzinfo=NY))
         with self.db.session() as s:
+            # The protective stop of each open trade (positions not opened by this
+            # system have none and count as fully at risk in the engine).
+            stops = {
+                t.symbol: t.stop_price
+                for t in TradeRepository(s).open(self.mode)
+                if t.stop_price is not None
+            }
+            holdings = {
+                p.symbol: Holding(
+                    p.symbol,
+                    int(p.qty),
+                    p.avg_entry_price,
+                    p.market_price or p.avg_entry_price,
+                    stop=stops.get(p.symbol),
+                )
+                for p in positions
+                if int(p.qty) != 0
+            }
             repo = OrderRepository(s)
             open_rows = repo.open(self.mode, legs=(OrderLeg.ENTRY.value, OrderLeg.EXIT.value))
+            entry_ids = [r.id for r in open_rows if r.intent == OrderIntent.OPEN.value]
+            leg_stops = (
+                dict(
+                    s.execute(
+                        select(Order.parent_id, Order.stop_price).where(
+                            Order.parent_id.in_(entry_ids), Order.stop_price.is_not(None)
+                        )
+                    ).all()
+                )
+                if entry_ids
+                else {}
+            )
             decision_ids = [r.decision_id for r in open_rows if r.decision_id]
             prices = (
                 dict(
@@ -711,6 +751,7 @@ class TradingService:
                         remaining,
                         float(price),
                         r.client_order_id,
+                        stop=leg_stops.get(r.id) or r.stop_price,
                     )
                 )
             today = repo.created_between(self.mode, day_start, now + timedelta(seconds=1))

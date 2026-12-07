@@ -67,6 +67,14 @@ class Holding:
     qty: int  # signed: positive long, negative short
     avg_price: float
     market_price: float
+    stop: float | None = None  # the active protective stop, if known
+
+    @property
+    def open_risk(self) -> float | None:
+        """Loss if the stop filled at its price; None when no stop is known."""
+        if self.stop is None or not math.isfinite(self.stop) or self.qty == 0:
+            return None
+        return max(0.0, (self.market_price - self.stop) * self.qty)
 
     @property
     def market_value(self) -> float:
@@ -83,6 +91,7 @@ class PendingOrder:
     qty: int
     price: float
     idempotency_key: str
+    stop: float | None = None
 
     @property
     def value(self) -> float:
@@ -146,6 +155,13 @@ class MarketState:
     window_end: datetime | None
     symbols: Mapping[str, SymbolMarket] = field(default_factory=dict)
     return_dates: tuple[date, ...] = ()
+    # Sector of each symbol, where known (unknown sectors are grouped together).
+    sectors: Mapping[str, str] = field(default_factory=dict)
+    # Market regime and the human-configured policy for it. The policy can only
+    # block entries or shrink the gross-exposure limit; None means not evaluated.
+    regime: str | None = None
+    regime_allows_entries: bool = True
+    regime_exposure_multiplier: float = 1.0
 
     def symbol(self, symbol: str) -> SymbolMarket:
         return self.symbols.get(symbol) or SymbolMarket()

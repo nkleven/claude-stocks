@@ -59,11 +59,14 @@ CHECK_ORDER = (
     # opening orders
     "stop_loss",
     "short_selling",
+    "market_regime",
     "liquidity",
     "open_positions",
     "risk_per_trade",
+    "portfolio_risk",
     "position_size",
     "gross_exposure",
+    "sector_exposure",
     "correlated_exposure",
     "participation",
     "buying_power",
@@ -145,6 +148,7 @@ class RiskEngine:
             checks += [
                 stop_check,
                 self._short_selling(p),
+                self._market_regime(market),
                 self._liquidity(sm),
                 self._open_positions(p, portfolio),
             ]
@@ -480,6 +484,24 @@ class RiskEngine:
             limit,
         )
 
+    def _market_regime(self, m: MarketState) -> CheckResult:
+        observed = {
+            "regime": m.regime,
+            "allows_entries": m.regime_allows_entries,
+            "exposure_multiplier": m.regime_exposure_multiplier,
+        }
+        if m.regime_allows_entries:
+            label = m.regime or "not evaluated"
+            return CheckResult(
+                "market_regime", True, f"regime {label} allows new entries", observed
+            )
+        return CheckResult(
+            "market_regime",
+            False,
+            f"regime {m.regime or 'unknown'}: the configured policy allows no new entries",
+            observed,
+        )
+
     def _liquidity(self, sm: SymbolMarket) -> CheckResult:
         minimum = self.config.min_avg_dollar_volume
         observed = {
@@ -557,6 +579,41 @@ class RiskEngine:
                 {"max_risk_per_trade_pct": c.max_risk_per_trade_pct},
             )
 
+        if p.stop is not None:
+            committed, unknown = 0.0, []
+            for sym, h in sorted(pf.holdings.items()):
+                if h.qty == 0:
+                    continue
+                risk = h.open_risk
+                if risk is None:
+                    # No known stop: count the whole position at risk (conservative).
+                    unknown.append(sym)
+                    risk = h.market_value
+                committed += risk
+            for o in pf.pending:
+                if o.intent is not OrderIntent.OPEN:
+                    continue
+                if o.stop is not None and math.isfinite(o.stop):
+                    committed += max(0.0, (o.price - o.stop) * o.qty)
+                else:
+                    unknown.append(o.symbol)
+                    committed += o.value
+            budget = equity * c.max_portfolio_risk_pct
+            per_share = abs(price - p.stop)
+            room = budget - committed
+            cap(
+                "portfolio_risk",
+                floor_qty(room / per_share),
+                f"open risk ${committed:,.2f} of ${budget:,.2f} portfolio budget",
+                {
+                    "open_risk": committed,
+                    "risk_per_share": per_share,
+                    "equity": equity,
+                    "positions_without_known_stop": unknown,
+                },
+                {"max_portfolio_risk_pct": c.max_portfolio_risk_pct},
+            )
+
         cap(
             "position_size",
             floor_qty(equity * c.max_position_pct / price),
@@ -567,13 +624,42 @@ class RiskEngine:
 
         gross = pf.gross_exposure
         pending_open = sum(o.value for o in pf.pending if o.intent is OrderIntent.OPEN)
-        room = equity * c.max_gross_exposure_pct - gross - pending_open
+        multiplier = m.regime_exposure_multiplier
+        if not (math.isfinite(multiplier) and 0 <= multiplier <= 1):
+            multiplier = 0.0  # an invalid multiplier never loosens anything
+        limit_pct = c.max_gross_exposure_pct * multiplier
+        room = equity * limit_pct - gross - pending_open
         cap(
             "gross_exposure",
             floor_qty(room / price),
             f"gross exposure room ${max(room, 0.0):,.2f}",
-            {"gross_exposure": gross, "pending_entries": pending_open, "equity": equity},
-            {"max_gross_exposure_pct": c.max_gross_exposure_pct},
+            {
+                "gross_exposure": gross,
+                "pending_entries": pending_open,
+                "equity": equity,
+                "regime": m.regime,
+                "regime_exposure_multiplier": multiplier,
+            },
+            {"max_gross_exposure_pct": c.max_gross_exposure_pct, "effective_pct": limit_pct},
+        )
+
+        sector = m.sectors.get(p.symbol) or "unknown"
+        in_sector = sum(
+            h.market_value
+            for s, h in pf.holdings.items()
+            if h.qty != 0 and (m.sectors.get(s) or "unknown") == sector
+        ) + sum(
+            o.value
+            for o in pf.pending
+            if o.intent is OrderIntent.OPEN and (m.sectors.get(o.symbol) or "unknown") == sector
+        )
+        room = equity * c.max_sector_exposure_pct - in_sector
+        cap(
+            "sector_exposure",
+            floor_qty(room / price),
+            f"sector {sector} exposure room ${max(room, 0.0):,.2f}",
+            {"sector": sector, "sector_value": in_sector, "equity": equity},
+            {"max_sector_exposure_pct": c.max_sector_exposure_pct},
         )
 
         members, cluster_value = self._cluster(p.symbol, pf, sm, m)

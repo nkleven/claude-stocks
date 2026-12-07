@@ -500,9 +500,22 @@ class RiskConfig(_Strict):
     approval_ttl_seconds: int = Field(default=60, ge=5, le=900)
     require_stop_loss: bool = True
     allow_short: bool = False
+    # Sum over open positions and pending entries of (entry - stop) x shares,
+    # as a fraction of equity: the loss if every stop filled at its price.
+    max_portfolio_risk_pct: float = Field(default=0.02, gt=0, le=0.10)
+    # Market value in one sector (unknown sectors count together as one).
+    max_sector_exposure_pct: float = Field(default=0.40, gt=0, le=1.0)
+    # On a daily-loss/drawdown halt or kill switch: cancel resting entry orders.
+    cancel_pending_entries_on_halt: bool = True
+    # What happens to open positions on a critical breach. hold_with_stops keeps
+    # every position with its protective stop at the broker; flatten_when_safe
+    # closes positions only when market data is fresh and the market is open.
+    emergency_position_policy: Literal["hold_with_stops", "flatten_when_safe"] = "hold_with_stops"
 
     @model_validator(mode="after")
     def _consistency(self) -> Self:
+        if self.max_portfolio_risk_pct < self.max_risk_per_trade_pct:
+            raise ValueError("max_portfolio_risk_pct cannot be below max_risk_per_trade_pct")
         if self.max_risk_per_trade_pct > self.max_daily_loss_pct:
             raise ValueError("max_risk_per_trade_pct cannot exceed max_daily_loss_pct")
         if self.max_position_pct > self.max_gross_exposure_pct:
@@ -692,15 +705,49 @@ class SecEdgarConfig(_Strict):
     max_document_bytes: int = Field(default=2_000_000, ge=10_000, le=20_000_000)
 
 
+class HorizonSuiteConfig(_Strict):
+    """The 2/5/10-session forecast suite: one model family per (target, horizon).
+
+    A forecast for a horizon is reported only from models in production; a
+    missing model is reported as missing, never filled in."""
+
+    horizons: list[int] = Field(default_factory=lambda: [2, 5, 10], min_length=1, max_length=5)
+    targets: list[Literal["direction", "forward_return", "volatility", "adverse_move"]] = Field(
+        default_factory=lambda: ["direction", "forward_return", "volatility", "adverse_move"],
+        min_length=1,
+    )
+    algorithm: Literal["xgboost", "gbm"] = "xgboost"
+
+    @field_validator("horizons")
+    @classmethod
+    def _suite_horizons(cls, values: list[int]) -> list[int]:
+        if sorted(set(values)) != values:
+            raise ValueError("horizons must be distinct and increasing")
+        if any(not 2 <= h <= 20 for h in values):
+            raise ValueError("suite horizons must be between 2 and 20 sessions")
+        return values
+
+
 class AIConfig(_Strict):
     """Prediction models and text analysis. Model outputs are inputs to strategies
     (features and filters) only; every order still passes the risk engine, and no
     model is used for anything until an administrator promotes it."""
 
     feature_set: Literal["tech-v1", "tech-sent-v1"] = "tech-v1"
-    default_horizons: dict[Literal["direction", "volatility", "trend", "momentum"], int] = Field(
-        default_factory=lambda: {"direction": 5, "volatility": 10, "trend": 10, "momentum": 20}
+    default_horizons: dict[
+        Literal["direction", "volatility", "trend", "momentum", "forward_return", "adverse_move"],
+        int,
+    ] = Field(
+        default_factory=lambda: {
+            "direction": 5,
+            "volatility": 10,
+            "trend": 10,
+            "momentum": 20,
+            "forward_return": 5,
+            "adverse_move": 5,
+        }
     )
+    horizon_suite: HorizonSuiteConfig = Field(default_factory=lambda: HorizonSuiteConfig())
     max_training_symbols: int = Field(default=500, ge=1, le=5000)
     seed: int = Field(default=7, ge=0, le=2**31 - 1)
     walk_forward: AIWalkForwardConfig = Field(default_factory=AIWalkForwardConfig)
@@ -720,6 +767,154 @@ class AIConfig(_Strict):
             if not low <= h <= 126:
                 raise ValueError(f"horizon for {target} must be between {low} and 126 sessions")
         return values
+
+
+class RegimeRule(_Strict):
+    allow_new_entries: bool = True
+    exposure_multiplier: float = Field(default=1.0, ge=0, le=1.0)  # only ever reduces
+    exit_positions: bool = False
+
+
+def _default_regime_rules() -> dict[str, RegimeRule]:
+    return {
+        "strong_bullish": RegimeRule(),
+        "moderate_bullish": RegimeRule(),
+        "neutral": RegimeRule(exposure_multiplier=0.75),
+        "moderate_bearish": RegimeRule(exposure_multiplier=0.5),
+        "strong_bearish": RegimeRule(
+            allow_new_entries=False, exposure_multiplier=0.0, exit_positions=True
+        ),
+        "unknown": RegimeRule(allow_new_entries=False, exposure_multiplier=0.0),
+    }
+
+
+REGIME_NAMES = (
+    "strong_bullish",
+    "moderate_bullish",
+    "neutral",
+    "moderate_bearish",
+    "strong_bearish",
+    "unknown",
+)
+
+
+class RegimePolicyConfig(_Strict):
+    """Human-set policy per market regime. It can only reduce exposure or block
+    entries; it never raises a risk limit."""
+
+    enabled: bool = True
+    primary_index: str = "SPY"
+    weights: dict[Literal["trend", "momentum", "breadth", "volatility", "sectors"], float] = Field(
+        default_factory=lambda: {
+            "trend": 0.30,
+            "momentum": 0.20,
+            "breadth": 0.20,
+            "volatility": 0.20,
+            "sectors": 0.10,
+        }
+    )
+    rules: dict[str, RegimeRule] = Field(default_factory=_default_regime_rules)
+
+    @field_validator("rules")
+    @classmethod
+    def _all_regimes(cls, values: dict[str, RegimeRule]) -> dict[str, RegimeRule]:
+        unknown = set(values) - set(REGIME_NAMES)
+        missing = set(REGIME_NAMES) - set(values)
+        if unknown or missing:
+            raise ValueError(
+                f"regime rules must name exactly {', '.join(REGIME_NAMES)} "
+                f"(missing: {sorted(missing)}, unknown: {sorted(unknown)})"
+            )
+        if values["unknown"].allow_new_entries:
+            raise ValueError("new entries cannot be allowed when the regime is unknown")
+        return values
+
+    @field_validator("weights")
+    @classmethod
+    def _weights(cls, values: dict[str, float]) -> dict[str, float]:
+        if any(not 0 <= w <= 1 for w in values.values()) or sum(values.values()) <= 0:
+            raise ValueError("regime weights must be in [0, 1] and not all zero")
+        return values
+
+
+class ScannerConfig(_Strict):
+    """Eligibility screen and opportunity ranking (Phase 9). Screening only:
+    every order still passes the risk engine."""
+
+    top_n: int = Field(default=20, ge=1, le=100)
+    min_price: float = Field(default=5.0, ge=1.0)
+    max_price: float | None = Field(default=None, gt=0)
+    min_avg_dollar_volume: float = Field(default=10_000_000, ge=0)
+    liquidity_lookback_sessions: int = Field(default=20, ge=5, le=252)
+    min_history_sessions: int = Field(default=252, ge=50, le=2520)
+    max_missing_session_pct: float = Field(default=0.02, ge=0, le=0.5)
+    max_spread_pct: float = Field(default=0.005, gt=0, le=0.05)
+    # Without a live quote the spread is unknown: exclude, or allow and flag.
+    unknown_spread: Literal["exclude", "allow_flagged"] = "allow_flagged"
+    min_market_cap: float | None = Field(default=300_000_000, ge=0)
+    unknown_market_cap: Literal["exclude", "allow_flagged"] = "allow_flagged"
+    min_annual_volatility: float = Field(default=0.10, ge=0, le=5)
+    max_annual_volatility: float = Field(default=1.20, gt=0, le=10)
+    # Bar-to-bar moves larger than this without a recorded corporate action are
+    # treated as unadjusted data and the symbol is excluded.
+    max_unexplained_gap_pct: float = Field(default=0.45, gt=0, le=5)
+    exclude_earnings_within_sessions: int = Field(default=2, ge=0, le=20)
+    allowed_exchanges: list[str] = Field(
+        default_factory=lambda: [
+            "NYSE",
+            "NASDAQ",
+            "AMEX",
+            "ARCA",
+            "BATS",
+            "NYSEARCA",
+            "XNYS",
+            "XNAS",
+            "XASE",
+            "ARCX",
+        ]
+    )
+    # Instrument types: CS (common stock). ETFs and ADRs are not eligible by default.
+    allowed_instrument_types: list[str] = Field(default_factory=lambda: ["CS"])
+    # Instruments with unknown type/exchange (e.g. CSV imports): exclude or allow and flag.
+    unknown_listing: Literal["exclude", "allow_flagged"] = "allow_flagged"
+    max_universe: int = Field(default=3000, ge=1, le=20000)
+
+    @model_validator(mode="after")
+    def _ranges(self) -> Self:
+        if self.max_price is not None and self.max_price <= self.min_price:
+            raise ValueError("max_price must exceed min_price")
+        if self.max_annual_volatility <= self.min_annual_volatility:
+            raise ValueError("max_annual_volatility must exceed min_annual_volatility")
+        return self
+
+
+class ExitPolicyConfig(_Strict):
+    """Position exits shared by backtests and the trading loop (Phase 9)."""
+
+    # Trailing stop: highest close since entry minus this many ATRs; 0 disables.
+    trailing_stop_atr: float = Field(default=3.0, ge=0, le=10)
+    # The trail starts only once the position has gained this many R (initial risk).
+    trailing_activation_r: float = Field(default=1.0, ge=0, le=10)
+    min_holding_sessions: int = Field(default=2, ge=1, le=10)
+    max_holding_sessions: int = Field(default=10, ge=2, le=60)
+    # At the maximum holding period, keep holding if the trend is intact (close
+    # above the trend average and above the entry), up to the hard cap.
+    extend_if_trend_intact: bool = True
+    hard_max_holding_sessions: int = Field(default=20, ge=2, le=120)
+    # Exit when a completed close is below this simple moving average; 0 disables.
+    trend_invalidation_sma: int = Field(default=20, ge=0, le=200)
+    regime_exit: bool = True
+    # Before a scheduled earnings release: exit, or hold (stop stays at the broker).
+    earnings_policy: Literal["exit_before", "hold"] = "exit_before"
+    earnings_buffer_sessions: int = Field(default=1, ge=0, le=10)
+
+    @model_validator(mode="after")
+    def _holding(self) -> Self:
+        if not self.min_holding_sessions <= self.max_holding_sessions:
+            raise ValueError("min_holding_sessions cannot exceed max_holding_sessions")
+        if self.hard_max_holding_sessions < self.max_holding_sessions:
+            raise ValueError("hard_max_holding_sessions cannot be below max_holding_sessions")
+        return self
 
 
 NotificationKindName = Literal[
@@ -764,6 +959,9 @@ class TradingConfig(_Strict):
     strategies: dict[str, StrategyEntry] = Field(default_factory=dict)
     backtest: BacktestConfig = Field(default_factory=BacktestConfig)
     ai: AIConfig = Field(default_factory=AIConfig)
+    regime: RegimePolicyConfig = Field(default_factory=RegimePolicyConfig)
+    scanner: ScannerConfig = Field(default_factory=ScannerConfig)
+    exits: ExitPolicyConfig = Field(default_factory=ExitPolicyConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
 
 

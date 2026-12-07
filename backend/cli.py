@@ -1457,6 +1457,74 @@ def notify_test() -> None:
         raise typer.Exit(1)
 
 
+# -- Phase 8: regime, forecast suite ------------------------------------------------------
+
+regime_app = typer.Typer(
+    help="Market regime (descriptive; policy in config).", no_args_is_help=True
+)
+app.add_typer(regime_app, name="regime")
+
+
+@regime_app.command("show")
+def regime_show(
+    as_of: Annotated[str | None, typer.Option(help="ISO time with offset; default now")] = None,
+) -> None:
+    """Compute the regime from stored bars (stores nothing)."""
+    with _container() as c:
+        result, info = c.regime.compute(_parse_dt(as_of))
+    _echo({**result.to_dict(), **info})
+
+
+@regime_app.command("record")
+def regime_record() -> None:
+    """Compute and store the regime for the last completed session."""
+    with _container() as c:
+        _echo(c.regime.record(actor="cli"))
+
+
+@regime_app.command("history")
+def regime_history(limit: int = 30) -> None:
+    with _container() as c:
+        _echo(c.regime.history(limit=limit))
+
+
+@ai_app.command("train-suite")
+def ai_train_suite(
+    start: Start,
+    end: End,
+    symbols: SymbolsOpt = None,
+    algorithm: Annotated[str | None, typer.Option(help="xgboost | gbm")] = None,
+) -> None:
+    """Train every (target, horizon) family of ai.horizon_suite as *candidates*.
+
+    Each family still needs validation, administrator approval and promotion."""
+    with _container() as c:
+        plans = _ai_call(
+            c.ai.plan_suite,
+            start=_date(start, "start"),
+            end=_date(end, "end"),
+            symbols=_symbols(c, symbols, universe_only=True) if symbols else None,
+            algorithm=algorithm,
+        )
+        out = []
+        for plan in plans:
+            typer.secho(f"training: {json.dumps(plan.describe())}", err=True)
+            result = _ai_call(c.ai.train, plan, "cli")
+            _warn_synthetic(result.model)
+            out.append(result.summary())
+    _echo(out)
+
+
+@ai_app.command("forecast")
+def ai_forecast(
+    symbol: str,
+    as_of: Annotated[str | None, typer.Option(help="ISO time with offset; default now")] = None,
+) -> None:
+    """Multi-horizon forecast from production models (missing models reported)."""
+    with _container() as c:
+        _echo(_ai_call(c.ai.forecast, symbol, _parse_dt(as_of)))
+
+
 @app.command("serve")
 def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
     """Run the API server."""

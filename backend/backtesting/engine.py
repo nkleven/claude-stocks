@@ -521,7 +521,8 @@ class _Simulation:
         self, d: date, equity: float, sod: float, pending: list[PendingOrder], orders: int
     ) -> PortfolioState:
         holdings = {
-            s: Holding(s, p.qty, p.entry_price, p.last_close) for s, p in self.positions.items()
+            s: Holding(s, p.qty, p.entry_price, p.last_close, stop=p.stop)
+            for s, p in self.positions.items()
         }
         return PortfolioState(
             as_of=self.bt.decision_time(d),
@@ -687,6 +688,7 @@ class _Simulation:
                     qty,
                     float(result.market_price),
                     proposal.idempotency_key,
+                    stop=float(sig.stop),
                 )
             )
         self.pending = exits + entries

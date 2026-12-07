@@ -163,6 +163,14 @@ def backtester(
     halts: HaltPolicy | None = None,
 ) -> Backtester:
     risk = risk or RiskConfig(min_avg_dollar_volume=0)
+    # The aggregate checks added in Phase 10 are tested separately; these tests
+    # isolate the limits they name unless they set the new limits explicitly.
+    wide = {
+        k: v
+        for k, v in {"max_portfolio_risk_pct": 0.10, "max_sector_exposure_pct": 1.0}.items()
+        if k not in risk.model_fields_set
+    }
+    risk = risk.model_copy(update=wide)
     return Backtester(
         history=history(frames, benchmark),
         calendar=CAL,

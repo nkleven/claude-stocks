@@ -218,6 +218,19 @@ def predict(
     return _call(container.ai.predict, symbol, name=name, model_id=model_id, as_of=_aware(as_of))
 
 
+@router.get("/forecast/{symbol}")
+def forecast(
+    symbol: str,
+    as_of: datetime | None = None,
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+):
+    """Multi-horizon (2/5/10-session) forecast from the production models of the
+    suite. Quantities without a production model are reported missing; a
+    probability is shown only when it is calibrated."""
+    return _call(container.ai.forecast, symbol, as_of=_aware(as_of))
+
+
 # -- sentiment, events, filings -----------------------------------------------------------------
 
 

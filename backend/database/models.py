@@ -1021,3 +1021,129 @@ class Notification(Base):
     reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
     sent_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+# -- Phase 8-9: market regime, opportunity scanner, prediction tracking ----------------
+
+REGIME_VALUES = (
+    "'strong_bullish', 'moderate_bullish', 'neutral', 'moderate_bearish', "
+    "'strong_bearish', 'unknown'"
+)
+
+
+class MarketRegimeRecord(Base):
+    """The market regime computed after each completed session (history kept)."""
+
+    __tablename__ = "market_regimes"
+    __table_args__ = (
+        CheckConstraint(f"regime IN ({REGIME_VALUES})", name="valid_regime"),
+        UniqueConstraint("session_date"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    session_date: Mapped[date] = mapped_column(Date, index=True)
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime())
+    regime: Mapped[str] = mapped_column(String(24))
+    score: Mapped[float | None] = mapped_column(Float)
+    components: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    reasons: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    policy: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    synthetic_data: Mapped[bool] = mapped_column(Boolean, default=False)
+    config_sha256: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class ScannerRun(Base):
+    __tablename__ = "scanner_runs"
+    __table_args__ = (
+        CheckConstraint("status IN ('running', 'succeeded', 'failed')", name="valid_status"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    session_date: Mapped[date] = mapped_column(Date, index=True)
+    status: Mapped[str] = mapped_column(String(16))
+    triggered_by: Mapped[str] = mapped_column(String(64))
+    universe_size: Mapped[int] = mapped_column(Integer, default=0)
+    eligible_count: Mapped[int] = mapped_column(Integer, default=0)
+    candidate_count: Mapped[int] = mapped_column(Integer, default=0)
+    exclusions: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    regime: Mapped[str | None] = mapped_column(String(24))
+    synthetic_data: Mapped[bool] = mapped_column(Boolean, default=False)
+    config_sha256: Mapped[str] = mapped_column(String(64))
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class ScannerCandidate(Base):
+    """One ranked opportunity. Every number is computed from stored data at the
+    run's ``as_of``; quantities that could not be computed are NULL, never estimated."""
+
+    __tablename__ = "scanner_candidates"
+    __table_args__ = (
+        UniqueConstraint("run_id", "rank"),
+        UniqueConstraint("run_id", "symbol"),
+        CheckConstraint("rank >= 1", name="positive_rank"),
+        CheckConstraint("stop < entry AND entry < target", name="long_levels"),
+        CheckConstraint(
+            "probability_up IS NULL OR (probability_up >= 0 AND probability_up <= 1)",
+            name="probability_range",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("scanner_runs.id", ondelete="CASCADE"), index=True
+    )
+    rank: Mapped[int] = mapped_column(Integer)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str | None] = mapped_column(String(256))
+    price: Mapped[float] = mapped_column(Price)
+    bar_ts: Mapped[datetime] = mapped_column(UTCDateTime())
+    strategy: Mapped[str] = mapped_column(String(64))
+    score: Mapped[float] = mapped_column(Float)
+    horizon: Mapped[int | None] = mapped_column(Integer)
+    expected_return: Mapped[float | None] = mapped_column(Float)
+    probability_up: Mapped[float | None] = mapped_column(Float)  # calibrated only
+    entry: Mapped[float] = mapped_column(Price)
+    stop: Mapped[float] = mapped_column(Price)
+    target: Mapped[float] = mapped_column(Price)
+    risk_reward: Mapped[float] = mapped_column(Float)
+    holding_sessions: Mapped[int] = mapped_column(Integer)
+    relative_strength: Mapped[float | None] = mapped_column(Float)
+    volume_ratio: Mapped[float | None] = mapped_column(Float)
+    liquidity: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    earnings: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    indicators: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    forecast: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    flags: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    reason: Mapped[str] = mapped_column(Text)
+
+
+class PredictionLog(Base):
+    """Every production-model prediction used by the scanner, kept so it can be
+    compared with what actually happened (continuous evaluation)."""
+
+    __tablename__ = "prediction_logs"
+    __table_args__ = (
+        UniqueConstraint("model_id", "symbol", "bar_ts"),
+        Index("ix_prediction_logs_pending", "evaluated_at", "label_due"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    model_id: Mapped[int] = mapped_column(ForeignKey("ml_models.id", ondelete="CASCADE"))
+    model_name: Mapped[str] = mapped_column(String(64), index=True)
+    target: Mapped[str] = mapped_column(String(16))
+    kind: Mapped[str] = mapped_column(String(16))
+    horizon: Mapped[int] = mapped_column(Integer)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    bar_ts: Mapped[datetime] = mapped_column(UTCDateTime())  # the decision bar
+    value: Mapped[float] = mapped_column(Float)
+    calibrated: Mapped[bool] = mapped_column(Boolean, default=False)
+    features: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    label_due: Mapped[date] = mapped_column(Date)  # session whose close completes the label
+    actual: Mapped[float | None] = mapped_column(Float)
+    evaluated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())

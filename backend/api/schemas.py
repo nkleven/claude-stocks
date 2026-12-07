@@ -1139,6 +1139,7 @@ class CycleOut(BaseModel):
     proposals: list[dict[str, Any]]
     reconciliations: list[int]
     errors: list[str]
+    regime: dict[str, Any] | None = None
 
 
 class BrokerAccountOut(BaseModel):
