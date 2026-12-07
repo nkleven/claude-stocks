@@ -104,7 +104,7 @@ backend/
   cli.py          operator CLI (`trading ...`)
 config/           trading.yaml: universe, providers, risk limits, schedule (no secrets)
 docker/           Dockerfile, docker-compose.yml (+ .prod.yml), entrypoint
-deploy/aws/ecs/   ECS Fargate task definition templates (not deployed)
+deploy/azure/containerapps/  Azure Container Apps app and job templates (not deployed)
 config/environments/  staging and production settings templates (no secrets)
 docs/             this document, roadmap, risks, setup, data providers
 frontend/         (Phase 7) Next.js + TypeScript dashboard
@@ -434,7 +434,10 @@ Details: [EXECUTION.md](EXECUTION.md).
   automatic halts); a pre-trade discrepancy blocks new entries in that symbol.
 * Worker (`execution/worker.py`) with a Redis leader lock runs cycles,
   reconciliations, ingestion and the daily report; jobs are recorded in
-  `worker_runs` and not repeated for a completed slot.
+  `worker_runs` and not repeated for a completed slot. With
+  `WORKER_HEALTH_PORT` set, `execution/worker_health.py` serves a liveness
+  endpoint (`GET /health`, 503 when the loop stalls) for HTTP-probing
+  platforms such as Azure Container Apps.
 * Live gate (`execution/live_gate.py`): settings gate, separate live keys, and
   an admin authorization bound to the trading-config hash, granted only with
   the paper track-record minimums. Nothing changes the mode automatically.
@@ -556,7 +559,7 @@ re-promoting the previous version.
   Optional TOTP MFA, required for administrator actions in staging and
   production; tokens are revocable per user.
 * Database: migrations run as the schema owner; the API and worker connect as a
-  role without SUPERUSER or BYPASSRLS (production compose and AWS design).
+  role without SUPERUSER or BYPASSRLS (production compose and Azure plan).
 * Authorization: `viewer` (read), `trader` (run ingestion/backtests, dry-run
   risk evaluations, turn the kill switch on, manage paper trading), `admin`
   (users, turning the kill switch off, resetting halts, live authorization,

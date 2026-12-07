@@ -1,0 +1,107 @@
+# Azure Container Apps template (az containerapp create --yaml). Placeholders:
+# <ENV> (staging|production), <SUBSCRIPTION_ID>, <RESOURCE_GROUP>, <LOCATION>,
+# <ACR_NAME>, <KEY_VAULT_NAME>, <IMAGE_TAG>. See docs/DEPLOYMENT_AZURE.md.
+# Secrets are Key Vault references read by the app's managed identity; no value
+# is stored in this file. Live trading is never enabled by a deploy.
+#
+# The trading worker: exactly ONE replica, no ingress. The Redis leader lock also
+# guards against overlap while a new revision replaces the old one. SIGTERM stops
+# it between passes; the grace period lets an in-flight cycle finish. The liveness
+# probe (WORKER_HEALTH_PORT) restarts it if its schedule loop stalls.
+name: ats-<ENV>-worker
+type: Microsoft.App/containerApps
+location: <LOCATION>
+identity:
+  type: UserAssigned
+  userAssignedIdentities:
+    /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-worker: {}
+properties:
+  environmentId: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.App/managedEnvironments/ats-<ENV>
+  workloadProfileName: Consumption
+  configuration:
+    activeRevisionsMode: Single
+    registries:
+    - server: <ACR_NAME>.azurecr.io
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-worker
+    secrets:
+    - name: app-database-url
+      keyVaultUrl: https://<KEY_VAULT_NAME>.vault.azure.net/secrets/app-database-url
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-worker
+    - name: redis-url
+      keyVaultUrl: https://<KEY_VAULT_NAME>.vault.azure.net/secrets/redis-url
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-worker
+    - name: jwt-secret
+      keyVaultUrl: https://<KEY_VAULT_NAME>.vault.azure.net/secrets/jwt-secret
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-worker
+    - name: model-signing-key
+      keyVaultUrl: https://<KEY_VAULT_NAME>.vault.azure.net/secrets/model-signing-key
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-worker
+    - name: credential-encryption-keys
+      keyVaultUrl: https://<KEY_VAULT_NAME>.vault.azure.net/secrets/credential-encryption-keys
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-worker
+    - name: alpaca-paper-api-key-id
+      keyVaultUrl: https://<KEY_VAULT_NAME>.vault.azure.net/secrets/alpaca-paper-api-key-id
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-worker
+    - name: alpaca-paper-api-secret-key
+      keyVaultUrl: https://<KEY_VAULT_NAME>.vault.azure.net/secrets/alpaca-paper-api-secret-key
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-worker
+    - name: smtp-password
+      keyVaultUrl: https://<KEY_VAULT_NAME>.vault.azure.net/secrets/smtp-password
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-worker
+  template:
+    terminationGracePeriodSeconds: 120
+    containers:
+    - name: worker
+      image: <ACR_NAME>.azurecr.io/ats-backend:<IMAGE_TAG>
+      resources:
+        cpu: 2.0
+        memory: 4Gi
+      env:
+      - name: ENVIRONMENT
+        value: <ENV>
+      - name: LOG_JSON
+        value: 'true'
+      - name: TRADING_MODE
+        value: paper
+      - name: LIVE_TRADING_ENABLED
+        value: 'false'
+      - name: REQUIRE_ADMIN_MFA
+        value: 'true'
+      - name: BROKER
+        value: alpaca
+      - name: APP_DATABASE_ROLE
+        value: trading_app
+      - name: WORKER_HEALTH_PORT
+        value: '8081'
+      - name: WORKER_HEALTH_MAX_STALL_SECONDS
+        value: '3600'
+      - name: DATABASE_URL
+        secretRef: app-database-url
+      - name: REDIS_URL
+        secretRef: redis-url
+      - name: JWT_SECRET
+        secretRef: jwt-secret
+      - name: MODEL_SIGNING_KEY
+        secretRef: model-signing-key
+      - name: CREDENTIAL_ENCRYPTION_KEYS
+        secretRef: credential-encryption-keys
+      - name: ALPACA_PAPER_API_KEY_ID
+        secretRef: alpaca-paper-api-key-id
+      - name: ALPACA_PAPER_API_SECRET_KEY
+        secretRef: alpaca-paper-api-secret-key
+      - name: SMTP_PASSWORD
+        secretRef: smtp-password
+      probes:
+      - type: Liveness
+        httpGet:
+          path: /health
+          port: 8081
+        periodSeconds: 60
+        timeoutSeconds: 5
+        failureThreshold: 3
+        initialDelaySeconds: 30
+      args:
+      - worker
+    scale:
+      minReplicas: 1
+      maxReplicas: 1

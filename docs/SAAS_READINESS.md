@@ -44,8 +44,8 @@ by the trading loop.
    effective `RiskConfig` (`validate_overrides`). Use per-org leader and cycle
    locks and a per-org worker scheduler (queue partitioned by org). Keep the
    risk engine itself unchanged: it is pure.
-3. **Database role separation.** The production compose overlay and the AWS
-   design already run the app as `trading_app` (no superuser, no BYPASSRLS;
+3. **Database role separation.** The production compose overlay and the Azure
+   plan already run the app as `trading_app` (no superuser, no BYPASSRLS;
    SECURITY_REVIEW S1). Still to do: set `scope()` on every session through a
    session factory, not ad hoc, and add a test that fails when a query runs
    without a tenant context.

@@ -540,3 +540,28 @@ def test_scanner_failure_is_not_downgraded_by_monitoring_failure(setup, db):
     record = next(r for r in rows(db, WorkerRun) if r.kind == "market_analysis")
     assert record.summary["scanner_status"] == "failed"
     assert "monitor unavailable" in record.summary["monitoring_error"]
+
+
+def test_the_run_loop_marks_progress_for_the_health_endpoint(setup):
+    import threading
+
+    from backend.execution.worker_health import WorkerHeartbeat
+
+    t = [0.0]
+    hb = WorkerHeartbeat(max_stall_seconds=60, monotonic=lambda: t[0])
+    stop = threading.Event()
+    w = setup.worker(poll_seconds=0.01, heartbeat=hb)
+    passes = []
+    real_tick = w.tick
+
+    def tick():
+        passes.append(1)
+        if len(passes) == 2:
+            stop.set()
+        return real_tick()
+
+    w.tick = tick
+    w.run(stop)
+    healthy, body = hb.status()
+    assert body["passes"] == 2
+    assert not healthy  # a stopped worker is not live

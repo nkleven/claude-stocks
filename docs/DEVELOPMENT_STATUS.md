@@ -14,7 +14,7 @@ that depends on an outside system this environment cannot reach is called
 | Paper trading on an Alpaca paper account (one operator) | **Ready to start the validation program, not validated** | Code paths tested against a simulated broker and mocked HTTP. On 2026-12-07 the adapter read and reconciled the real Alpaca paper account and ingested real data. No paper order has been placed. The program needs a continuously running host |
 | Live trading | **No** | No paper track record (0 paper trades). Requires the paper-validation program, the live gate, and an explicit administrator authorization. None of these has happened |
 | Production deployment (single host) | **Technically deployable for paper trading** | Hardened compose stack, TLS, least-privilege DB role, backups, monitoring. No external penetration test |
-| AWS deployment | **Design and templates only** | Not deployed; no IaC |
+| Azure deployment | **Plan and templates only** | Not deployed; no Bicep |
 | SaaS for other customers | **No** | Trading tables are single-account; regulatory status unresolved. See SAAS_READINESS.md |
 
 **Nothing here is evidence of profitability.** Backtests on real data
@@ -43,7 +43,7 @@ Baseline at the start of this work: 750 passed (SQLite).
 | 10 Risk | Spec limits; aggregate open risk; sector and correlation caps; idempotent emergency procedure (cancel entries, then hold or flatten only when safe); notifications for rejected orders, partial fills, market-data failures and drift | Trailing stop enforced on daily closes, not at the broker |
 | 11 Paper validation and learning | Validation evaluator with separate result categories (backtested / simulated / paper / live); prediction logging and outcome resolution; calibration and PSI drift monitor; manual retraining, versioning and rollback | 0 paper trades. Retraining is manual by design (no unattended promotion) |
 | 12 Security | TOTP MFA (required for admins in staging and production); token revocation; encrypted credential vault; least-privilege DB role; secret scan; SECURITY_REVIEW.md | Open: JWT in browser storage, API-wide rate limiting, MFA recovery codes, dependency scanning, penetration test |
-| 13 Cloud | Staging environment (hardened, paper-only in code); environment templates and ECS task definitions validated by tests; DEPLOYMENT_AWS.md | Not deployed; no IaC; no RDS CA bundle |
+| 13 Cloud | Staging environment (hardened, paper-only in code); environment templates and Azure Container Apps templates validated by tests; worker liveness endpoint; DEPLOYMENT_AZURE.md | Not deployed; no Bicep; `verify-full` TLS to PostgreSQL not verified |
 | 14 SaaS foundation | Organizations, memberships, per-org encrypted broker connections (paper and live separate), tighten-only risk overrides, usage events, RLS | Trading engine not tenant-aware; no billing (not requested) |
 | 15 Assessment | This document; RUNBOOK.md; weekly and monthly reports (API, CLI, worker e-mail) | Dashboard has no scanner, regime, monitoring, audit or report pages |
 
@@ -70,7 +70,7 @@ Baseline at the start of this work: 750 passed (SQLite).
 - Polygon, Finnhub, Alpha Vantage, SEC EDGAR.
 - SMTP delivery.
 - Sentry.
-- AWS.
+- Azure.
 
 The integration code for each is tested against recorded or mocked responses
 only.

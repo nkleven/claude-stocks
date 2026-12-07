@@ -14,7 +14,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 PATTERNS = {
-    "aws_access_key": re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    "azure_storage_account_key": re.compile(r"AccountKey=[A-Za-z0-9+/]{86}=="),
+    "azure_sas_signature": re.compile(r"[?&]sig=[A-Za-z0-9%+/]{40,}"),
+    "azure_redis_access_key": re.compile(r"rediss?://:[A-Za-z0-9+/=]{40,}@"),
     "private_key": re.compile(r"-----BEGIN (RSA |EC |OPENSSH |)PRIVATE KEY-----"),
     "alpaca_key_id": re.compile(r"\b(PK|AK)[A-Z0-9]{18}\b"),
     "slack_token": re.compile(r"\bxox[abprs]-[0-9A-Za-z-]{10,}"),

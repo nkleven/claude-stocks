@@ -35,7 +35,7 @@ specification, not the table above). Honest status in
 | 10 | Spec risk limits, portfolio and sector risk, emergency procedure | implemented and tested |
 | 11 | Paper-validation program, prediction monitoring and drift | implemented and tested; **0 paper trades so far** |
 | 12 | MFA, token revocation, credential vault, least-privilege DB role | implemented and tested; open findings in [SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md) |
-| 13 | AWS deployment design, staging/production templates | design and validated templates; **not deployed** |
+| 13 | Azure deployment plan (Container Apps), staging/production templates | plan and validated templates; **not deployed** |
 | 14 | Organizations, broker connections, per-org risk, RLS | foundation only; see [SAAS_READINESS.md](docs/SAAS_READINESS.md) |
 | 15 | Readiness assessment, runbook, weekly/monthly reports | done |
 
@@ -76,7 +76,7 @@ Local development, configuration, the live-trading gate, API overview and operat
 * [Risk policy](docs/RISK_POLICY.md) — limits, regime, exits, halts, emergency procedure
 * [Paper-trading validation](docs/PAPER_TRADING_VALIDATION.md) — criteria, result categories, procedure
 * [Security review](docs/SECURITY_REVIEW.md) — controls, findings, secret inventory
-* [AWS deployment](docs/DEPLOYMENT_AWS.md) — design and templates (not deployed)
+* [Azure deployment](docs/DEPLOYMENT_AZURE.md) — plan and Container Apps templates (not deployed)
 * [SaaS readiness](docs/SAAS_READINESS.md) — tenancy status, operational and regulatory requirements
 
 ## Repository layout
