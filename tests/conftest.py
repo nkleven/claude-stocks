@@ -3,6 +3,11 @@
 Database: ``TEST_DATABASE_URL`` (e.g. PostgreSQL) if set, else a temporary SQLite file.
 Migrations run once per session through Alembic (so the migration itself is tested);
 every test starts with empty tables.
+
+Settings: every test starts from a clean environment. Variables that ``Settings``
+reads (provider/broker keys, SMTP, trading mode, ...) are removed and the ``.env``
+file is ignored, so a developer's shell or a cloud environment cannot leak into
+results. Tests that need a value set it themselves with ``monkeypatch.setenv``.
 """
 
 from __future__ import annotations
@@ -16,9 +21,40 @@ from sqlalchemy import MetaData
 from backend.core.cache import MemoryCache
 from backend.core.calendar import TradingCalendar
 from backend.core.clock import FixedClock
-from backend.core.config import DEFAULT_TRADING_CONFIG, load_trading_config
+from backend.core import config as config_module
+from backend.core.config import DEFAULT_TRADING_CONFIG, Settings, load_trading_config
 from backend.database.base import Base
 from backend.database.session import Database, run_migrations
+
+
+def _settings_env_names() -> set[str]:
+    """Lower-cased environment variable names ``Settings`` reads (derived from the model)."""
+    prefix = (Settings.model_config.get("env_prefix") or "").lower()
+    names: set[str] = set()
+    for name, field in Settings.model_fields.items():
+        names.add(prefix + name.lower())
+        for alias in (field.alias, field.validation_alias):
+            if isinstance(alias, str):
+                names.add(alias.lower())
+    return names
+
+
+_SETTINGS_ENV_NAMES = _settings_env_names()
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_settings(monkeypatch):
+    # Settings match env names case-insensitively, so compare lower-cased.
+    for key in list(os.environ):
+        if key.lower() in _SETTINGS_ENV_NAMES:
+            monkeypatch.delenv(key, raising=False)
+    # Never read the repository's (or cwd's) .env file.
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    config_module.get_settings.cache_clear()
+    config_module.get_trading_config.cache_clear()
+    yield
+    config_module.get_settings.cache_clear()
+    config_module.get_trading_config.cache_clear()
 
 
 @pytest.fixture(scope="session")
