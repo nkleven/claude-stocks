@@ -39,20 +39,31 @@ def data_fingerprint(frames: Mapping[str, pd.DataFrame]) -> str:
 
 
 def json_safe(value: Any) -> Any:
-    """Plain JSON values: NaN/inf become None, numpy scalars Python ones, enums
-    their value and dates/datetimes ISO strings (JSON columns reject the rest)."""
+    """Recursively replace NaN/inf with None and numpy scalars with Python ones."""
     if isinstance(value, Mapping):
         return {str(k): json_safe(v) for k, v in value.items()}
     if isinstance(value, list | tuple):
         return [json_safe(v) for v in value]
     if isinstance(value, np.ndarray):
         return [json_safe(v) for v in value.tolist()]
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, datetime | date):
-        return value.isoformat()
     if isinstance(value, np.generic):
         value = value.item()
     if isinstance(value, float) and not math.isfinite(value):
         return None
+    return value
+
+
+def json_document(value: Any) -> Any:
+    """Like :func:`json_safe`, and also turns datetimes and dates into ISO strings
+    and enums into their values: for storing in a JSON column, which rejects them.
+    ``json_safe`` keeps datetimes because API responses and callers use them."""
+    value = json_safe(value)
+    if isinstance(value, Mapping):
+        return {k: json_document(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [json_document(v) for v in value]
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, datetime | date):
+        return value.isoformat()
     return value
