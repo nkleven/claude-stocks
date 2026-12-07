@@ -25,6 +25,10 @@ independent risk limit has been changed. No brokerage order was submitted.
 - Python syntax compilation of the modified scanner, configuration and models
   passed after that correction. Syntax checking does not prove behavior.
 - Ruff checks and formatting of the parent-owned scanner changes passed.
+- Independent dashboard contribution: **10 scanner tests passed**, **35 total
+  frontend tests passed**, TypeScript checking and production build passed.
+  The page displays an explicit work-in-progress/backend-integration warning;
+  mocked frontend contracts do not prove the actual API integration works.
 
 ## Remaining acceptance work
 

@@ -9,6 +9,7 @@ import { Badge } from "./ui";
 
 const NAV = [
   ["/", "Overview"],
+  ["/scanner", "Daily scanner"],
   ["/ai", "AI analysis"],
   ["/activity", "Trading activity"],
   ["/strategies", "Strategies"],
