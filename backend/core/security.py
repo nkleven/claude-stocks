@@ -59,6 +59,8 @@ class TokenClaims:
     issued_at: datetime
     expires_at: datetime
     token_id: str
+    version: int = 0  # the user's token_version when issued
+    mfa: bool = False  # the session passed a second factor
 
 
 def create_access_token(
@@ -68,6 +70,9 @@ def create_access_token(
     expires_minutes: int,
     algorithm: str = "HS256",
     clock: Clock | None = None,
+    *,
+    version: int = 0,
+    mfa: bool = False,
 ) -> tuple[str, TokenClaims]:
     now = (clock or SystemClock()).now()
     claims = TokenClaims(
@@ -76,6 +81,8 @@ def create_access_token(
         issued_at=now,
         expires_at=now + timedelta(minutes=expires_minutes),
         token_id=uuid.uuid4().hex,
+        version=version,
+        mfa=mfa,
     )
     payload = {
         "sub": subject,
@@ -84,6 +91,8 @@ def create_access_token(
         "exp": int(claims.expires_at.timestamp()),
         "jti": claims.token_id,
         "iss": TOKEN_ISSUER,
+        "ver": version,
+        "amr": ["pwd", "otp"] if mfa else ["pwd"],
     }
     return jwt.encode(payload, secret, algorithm=algorithm), claims
 
@@ -114,4 +123,6 @@ def decode_access_token(
         issued_at=datetime.fromtimestamp(int(payload["iat"]), tz=UTC),
         expires_at=datetime.fromtimestamp(int(payload["exp"]), tz=UTC),
         token_id=str(payload["jti"]),
+        version=int(payload.get("ver", 0)),
+        mfa="otp" in (payload.get("amr") or []),
     )

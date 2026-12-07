@@ -126,6 +126,35 @@ def init_db() -> None:
     typer.echo("database migrated to head")
 
 
+@app.command("grant-app-role")
+def grant_app_role() -> None:
+    """Create or update the least-privilege PostgreSQL role the API and worker use.
+
+    Run as the schema owner after `init-db`. Needs APP_DATABASE_PASSWORD; the role
+    name is APP_DATABASE_ROLE (default trading_app). The role can read and write
+    rows but not change the schema, and row-level security applies to it.
+    """
+    from backend.database.roles import RoleSetupError, ensure_app_role
+    from backend.database.session import Database
+
+    settings = get_settings()
+    if settings.app_database_password is None:
+        typer.secho("APP_DATABASE_PASSWORD is not set", fg=typer.colors.RED, err=True)
+        raise typer.Exit(2)
+    db = Database(settings.database_url)
+    try:
+        result = ensure_app_role(
+            db.engine, settings.app_database_role, settings.app_database_password.get_secret_value()
+        )
+    except RoleSetupError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(2) from None
+    finally:
+        db.dispose()
+    action = "created" if result["created"] else "updated"
+    typer.echo(f"application role {result['role']} {action} (no superuser, no BYPASSRLS)")
+
+
 @app.command("create-user")
 def create_user(
     username: str,
@@ -1195,9 +1224,9 @@ def worker_run(
     with _container() as c:
         trader = _trader_or_exit(c)
         if isinstance(c.cache, MemoryCache):
-            if c.settings.environment is Environment.PRODUCTION:
+            if c.settings.environment in (Environment.STAGING, Environment.PRODUCTION):
                 typer.secho(
-                    "REDIS_URL is required for the worker in production (leader lock)",
+                    "REDIS_URL is required for the worker in staging and production (leader lock)",
                     fg=typer.colors.RED,
                     err=True,
                 )

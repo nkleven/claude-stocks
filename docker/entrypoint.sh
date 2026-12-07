@@ -1,7 +1,7 @@
 #!/bin/sh
 # Container entrypoint.
 #   api      run the API server (migrations are applied by the separate `migrate` service)
-#   migrate  apply database migrations and exit
+#   migrate  apply database migrations (and the app role, if configured) and exit
 #   worker   run the trading schedule (needs BROKER and REDIS_URL; see docs/SETUP.md)
 #   *        any other `trading` CLI command, e.g. `ingest bars --symbols AAPL`
 set -eu
@@ -11,7 +11,12 @@ case "${1:-api}" in
       --proxy-headers --forwarded-allow-ips="${FORWARDED_ALLOW_IPS:-127.0.0.1}" --no-server-header
     ;;
   migrate)
-    exec trading init-db
+    trading init-db
+    # With APP_DATABASE_PASSWORD set, also create/refresh the least-privilege role
+    # that the API and worker connect as (row-level security applies to it).
+    if [ -n "${APP_DATABASE_PASSWORD:-}" ]; then
+      exec trading grant-app-role
+    fi
     ;;
   worker)
     exec trading worker run

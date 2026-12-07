@@ -22,6 +22,7 @@ from backend.core.config import LoadedTradingConfig, Settings, load_trading_conf
 from backend.core.enums import TradingMode
 from backend.core.jobs import JobManager
 from backend.core.logging import configure_logging, get_logger, register_secrets
+from backend.core.vault import Vault
 from backend.data.ingestion import IngestionService
 from backend.data.providers.registry import ProviderRegistry, build_registry
 from backend.data.providers.sec_edgar import SecEdgarClient
@@ -42,6 +43,7 @@ from backend.scanner.service import ScannerService
 from backend.strategies.base import Strategy
 from backend.strategies.registry import build_strategies
 from backend.strategies.service import SignalService
+from backend.tenancy.service import OrganizationService
 
 log = get_logger(__name__)
 
@@ -93,6 +95,8 @@ class AppContainer:
     scanner: ScannerService
     validation: PaperValidation
     monitor: PredictionMonitor
+    vault: Vault
+    orgs: OrganizationService
     broker: Any = None  # the broker adapter, or None with BROKER=none
     trader: TradingService | None = None
 
@@ -152,6 +156,13 @@ class AppContainer:
             db, trading, clock, calendar, strategies, ai=ai, regime=regime, market_data=market_data
         )
         validation = PaperValidation(db, trading, clock)
+        vault = Vault.from_settings(settings)
+        orgs = OrganizationService(db, trading, clock, vault)
+        if not vault.persistent:
+            log.warning(
+                "CREDENTIAL_ENCRYPTION_KEYS is not set: secrets stored by this process "
+                "(MFA seeds, broker credentials) cannot be read after it exits"
+            )
         monitor = PredictionMonitor(db, trading, clock, calendar, events=notifications)
         reports = DailyReporter(db, trading, clock, calendar, account_mode)
         records = TradingRecords(db, account_mode)
@@ -200,6 +211,8 @@ class AppContainer:
             scanner,
             validation,
             monitor,
+            vault,
+            orgs,
             broker,
             trader,
         )

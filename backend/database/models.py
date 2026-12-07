@@ -17,6 +17,7 @@ from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
@@ -28,6 +29,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -230,6 +232,14 @@ class User(Base):
     failed_login_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime())
     last_login_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    # TOTP MFA: the seed is stored encrypted by the credential vault, never in
+    # clear; the last accepted time step blocks code reuse.
+    mfa_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    mfa_secret_enc: Mapped[str | None] = mapped_column(Text)
+    mfa_last_step: Mapped[int | None] = mapped_column(BigInteger)
+    # Incremented to revoke every token issued before (logout everywhere, password
+    # change, MFA reset).
+    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class AuditEvent(Base):
@@ -1151,3 +1161,113 @@ class PredictionLog(Base):
     actual: Mapped[float | None] = mapped_column(Float)
     evaluated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+# -- Phase 14: organizations (tenants) ---------------------------------------------------
+#
+# Tenant-owned rows carry ``org_id``. On PostgreSQL they are protected by
+# row-level security policies (migration 0011): a session sees only the rows of
+# the organization in ``app.org_id`` unless it is a platform-administrator
+# session (``app.platform_admin = on``). The services also filter by org_id
+# explicitly (defense in depth); SQLite has no RLS and relies on that filter.
+
+
+class Organization(Base):
+    __tablename__ = "organizations"
+    __table_args__ = (
+        CheckConstraint("status IN ('active', 'suspended')", name="valid_status"),
+        CheckConstraint(
+            "subscription_status IN ('none', 'trialing', 'active', 'past_due', 'canceled')",
+            name="valid_subscription_status",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    slug: Mapped[str] = mapped_column(String(64), unique=True)
+    name: Mapped[str] = mapped_column(String(128))
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    # Subscription placeholders for a future billing integration (no billing here).
+    plan: Mapped[str] = mapped_column(String(32), default="none")
+    subscription_status: Mapped[str] = mapped_column(String(16), default="none")
+    billing_customer_ref: Mapped[str | None] = mapped_column(String(64))
+    created_by: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class Membership(Base):
+    __tablename__ = "memberships"
+    __table_args__ = (
+        UniqueConstraint("org_id", "user_id"),
+        CheckConstraint("role IN ('owner', 'admin', 'trader', 'viewer')", name="valid_role"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    org_id: Mapped[int] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    role: Mapped[str] = mapped_column(String(16))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class BrokerConnection(Base):
+    """An organization's own brokerage credentials, encrypted by the credential
+    vault with a purpose bound to (org, broker, environment). Paper and live are
+    separate rows; a live connection is unusable until live trading is
+    authorized through the live gate. Plaintext never leaves the backend."""
+
+    __tablename__ = "broker_connections"
+    __table_args__ = (
+        UniqueConstraint("org_id", "broker", "environment"),
+        CheckConstraint("environment IN ('paper', 'live')", name="valid_environment"),
+        CheckConstraint("status IN ('active', 'revoked')", name="valid_status"),
+        CheckConstraint(
+            "status <> 'revoked' OR (key_id_enc IS NULL AND secret_enc IS NULL)",
+            name="revoked_has_no_secret",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    org_id: Mapped[int] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE"), index=True
+    )
+    broker: Mapped[str] = mapped_column(String(16))
+    environment: Mapped[str] = mapped_column(String(8))
+    key_id_enc: Mapped[str | None] = mapped_column(Text)
+    secret_enc: Mapped[str | None] = mapped_column(Text)
+    key_fingerprint: Mapped[str | None] = mapped_column(String(16))
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    created_by: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class OrgRiskSettings(Base):
+    """Per-organization risk overrides. Each may only *tighten* the platform limit
+    of the same name (validated on write and again on read)."""
+
+    __tablename__ = "org_risk_settings"
+
+    org_id: Mapped[int] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE"), primary_key=True
+    )
+    overrides: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    updated_by: Mapped[str] = mapped_column(String(64))
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class UsageEvent(Base):
+    """Metered usage per organization (scanner runs, backtests, forecasts ...),
+    for future plans and quotas. Nothing here bills anyone."""
+
+    __tablename__ = "usage_events"
+    __table_args__ = (CheckConstraint("quantity >= 0", name="non_negative_quantity"),)
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    org_id: Mapped[int] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE"), index=True
+    )
+    kind: Mapped[str] = mapped_column(String(32))
+    quantity: Mapped[int] = mapped_column(Integer, default=1)
+    actor: Mapped[str] = mapped_column(String(64))
+    ts: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)

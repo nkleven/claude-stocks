@@ -1,0 +1,155 @@
+# Runbook
+
+The operating manual's entry point. Infrastructure procedures for the Docker
+deployment (deploy, upgrade, backups, broker, database, Redis, credential leak)
+are in [RUNBOOKS.md](RUNBOOKS.md). The AWS design is in
+[DEPLOYMENT_AWS.md](DEPLOYMENT_AWS.md). This file adds the trading, security and
+model procedures.
+
+`ats exec api trading …` runs the CLI inside the deployment (alias in
+RUNBOOKS.md). On AWS: `aws ecs execute-command … --command "trading …"`.
+
+**First rule: if in doubt, turn the kill switch on.**
+`trading risk kill-switch on --reason "…"`. It blocks every order. Broker-side
+stops keep protecting positions.
+
+| Situation | Section |
+|---|---|
+| Deploy, upgrade, roll back | RUNBOOKS.md: Deployment / Upgrade |
+| Backup, restore | RUNBOOKS.md: Backups and restore |
+| Kill switch, halts | RUNBOOKS.md: Kill switch and halts; §1 below |
+| Emergency notification received | §1 |
+| Order rejected / partial fill | §2 |
+| Market data failure | §3 |
+| Model drift | §4 |
+| Paper-validation review | §5 |
+| Lost MFA device | §6 |
+| Key rotation or compromise | §7 |
+| Organization broker credential compromise | §8 |
+| Database role setup | §9 |
+| Live trading | RUNBOOKS.md: Live trading; §10 |
+
+## 1. Emergency procedure fired (`emergency_shutdown` notification)
+
+What already happened automatically (RISK_POLICY §6):
+1. Entries were blocked.
+2. Unfilled entry orders were cancelled.
+3. Positions were handled by `emergency_position_policy`.
+
+Your steps:
+1. Read the notification. It lists the cancelled orders, entries that could not
+   be cancelled, **unprotected positions**, closes, and held positions. The same
+   data is in the audit event `risk.emergency_procedure`.
+2. **Uncancellable entries**: look them up at the broker (dashboard or
+   `trading trade orders`). Cancel them at the broker by hand if they are still
+   open. Then `trading trade reconcile`.
+3. **Unprotected positions** have no working stop at the broker. Place a stop
+   at the broker by hand, or close the position by hand while the market is
+   open. Record what you did in the halt-reset reason later.
+4. Find the cause: daily-loss or drawdown halt (`trading risk status`),
+   operator kill switch, or reconciliation discrepancy
+   (`trading trade reconciliations`).
+5. Clearing: an administrator with an MFA session runs `trading risk reset-halt`
+   or turns the kill switch off. This needs a reason and confirmation. Do it
+   only after the cause is understood. Nothing clears automatically.
+
+## 2. Order rejected or partial fill
+- `order_rejected`: the broker refused an order the risk engine approved.
+  Typical causes are buying power, an asset that is not tradable or shortable,
+  or a market closed for that order type. The order is journaled as rejected;
+  nothing retries it. Check `trading trade orders` and the broker message. A
+  rejected **exit** leaves the position on its broker stop. Re-run the cycle
+  after fixing the cause, or close the position by hand.
+- `partial_fill`: informational. The journal tracks the filled quantity.
+  Check at the broker that the stop leg covers the filled shares. Entries are GTC
+  (`execution.entry_time_in_force`), and nothing cancels an aging partial entry
+  automatically except the emergency procedure. If the remainder should not
+  fill any more, cancel it at the broker, then run `trading trade reconcile`.
+
+## 3. Market data failure (`market_data_failure`)
+No entry or exit decision is made for a symbol with missing or stale bars. No
+prediction is produced (the forecast returns *unavailable*, not a guess).
+Positions keep their broker stops.
+1. `trading coverage`, `trading gaps <symbol>` and the ingestion logs (`worker` job `ingestion`).
+2. Check the provider status and keys. Re-run ingestion for the symbols.
+3. If data stays unavailable while you hold positions, decide by hand. The
+   system will not flatten on missing data.
+
+## 4. Model drift (`model_drift`)
+The monitor (`trading ai monitor`, also run daily by the worker) compares live
+predictions with resolved outcomes. Drift means one of these:
+- the live primary metric is below the validation baseline by more than the
+  tolerance;
+- the calibration error is above `ai.validation.max_calibration_error`;
+- a feature's PSI is ≥ `ai.monitoring.psi_alert`.
+
+1. Read the report: `GET /api/v1/ai/monitoring` or `trading ai monitor`. Check
+   the number of observations; under `min_observations` there is no verdict.
+2. If performance or calibration drifted: `trading ai rollback <family>`
+   restores the previous approved model (admin, MFA). `trading ai retire <id>`
+   removes the model. Strategies keep working without models, because the AI
+   component of the scanner score is skipped.
+3. Retrain (`trading ai train-suite`), validate, then approve and promote.
+   Approval and promotion are always manual and admin-only.
+4. Feature drift alone means the market changed. Watch it; it is not
+   automatically a reason to roll back.
+
+Models never change risk limits. Nothing here touches `risk:`.
+
+## 5. Paper-validation review (weekly)
+`trading live validation --write reports/paper_validation.md`. Verdicts are
+`insufficient_data`, `failing` or `criteria_met`; see
+PAPER_TRADING_VALIDATION.md. On `failing`, investigate the failed criterion
+before counting further days. On `criteria_met`, archive the report with
+`config_sha256`. Live trading still needs the separate procedure (§10).
+
+## 6. Lost MFA device
+1. The user asks an administrator, who verifies the user's identity outside the
+   system.
+2. The administrator (with their own MFA session) calls
+   `POST /api/v1/users/{username}/mfa/reset`. This disables MFA, clears the
+   seed, revokes all the user's tokens, and is audited.
+3. The user signs in with the password and enrols again.
+
+If the **only** administrator lost their device: from the host, run
+`trading create-user <new-admin> --role admin` and enrol MFA for the new
+account. Then reset the old account and deactivate the temporary one. CLI access
+means host access, so this is audited by the host, not by the app.
+
+## 7. Key rotation and compromise
+
+| Key | Routine rotation | On compromise |
+|---|---|---|
+| `JWT_SECRET` | Replace and restart; everyone signs in again | Same, immediately; review `audit_events` logins |
+| `CREDENTIAL_ENCRYPTION_KEYS` | Prepend a new Fernet key (comma-separated, newest first) and restart. Re-encrypt with `Vault.rotate` (no CLI yet: run it from a maintenance shell). Then remove the old key | Treat every stored broker key and MFA seed as exposed. Rotate those keys at the broker (§8) and reset everyone's MFA (§6) |
+| `MODEL_SIGNING_KEY` | Retrain, or keep the old key until the models are replaced | Rotate. Old artifacts are refused, not loaded. Retrain |
+| Platform broker keys | Rotate at the broker, update the secret, restart | Kill switch on first; check the broker's activity log |
+| Database passwords | `ALTER ROLE`, then update the secret. For the app role: set `APP_DATABASE_PASSWORD` and rerun `migrate` | Same; review `pg_stat_activity` and the logs |
+
+## 8. Organization broker credential compromise
+1. An organization owner or admin calls `DELETE /api/v1/orgs/{id}/broker-connections/{cid}`.
+   This clears the secret, sets the connection to *revoked*, and is audited.
+2. Revoke the key at the broker.
+3. Enter the new key with `PUT /api/v1/orgs/{id}/broker-connections`. The
+   response shows only the fingerprint.
+
+## 9. Database role setup (existing deployments)
+1. Upgrading from a version without the app role: add a URL-safe
+   `APP_DATABASE_PASSWORD` to `.env` (for example
+   `python -c "import secrets; print(secrets.token_hex(24))"`).
+2. Run `ats up -d`. The `migrate` service runs `trading grant-app-role`, and api
+   and worker reconnect as `trading_app`.
+3. Verify: `ats exec postgres psql -U trading -c "\du trading_app"` should show
+   no Superuser and no Bypass RLS.
+
+## 10. Live trading
+Never automatic and never part of a deploy or incident fix. Requirements:
+- paper validation reviewed (§5);
+- the live gate's minimums;
+- environment changes by the operator (`TRADING_MODE=live`,
+  `LIVE_TRADING_ENABLED=true`, the confirmation phrase, separate live keys);
+- an administrator with MFA runs `trading live authorize` for the exact
+  configuration hash.
+
+Any configuration change voids the authorization. To stop: kill switch on,
+`trading live revoke`, then restart in paper mode.

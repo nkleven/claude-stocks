@@ -71,7 +71,13 @@ def migrated_db(db_url):
     # Start from an empty schema (previous runs may have left tables behind).
     meta = MetaData()
     meta.reflect(db.engine)
-    meta.drop_all(db.engine)
+    if db.engine.dialect.name == "postgresql":
+        # Row-level-security policies reference other tables, so drop with CASCADE.
+        with db.engine.begin() as conn:
+            for table in meta.sorted_tables:
+                conn.exec_driver_sql(f'DROP TABLE IF EXISTS "{table.name}" CASCADE')
+    else:
+        meta.drop_all(db.engine)
     run_migrations(db_url)
     yield db
     db.dispose()

@@ -89,6 +89,9 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+psycopg://trading:trading@localhost:5432/trading"
     database_echo: bool = False
+    # Least-privilege login role for the API and worker (see `trading grant-app-role`).
+    app_database_role: str = "trading_app"
+    app_database_password: SecretStr | None = None
     redis_url: str | None = "redis://localhost:6379/0"
     trading_config_path: Path = DEFAULT_TRADING_CONFIG
 
@@ -159,6 +162,17 @@ class Settings(BaseSettings):
     # ephemeral key is used, so models trained then cannot be loaded after a restart.
     model_signing_key: SecretStr | None = None
 
+    # Encrypts stored secrets (MFA seeds, per-organization broker credentials) with
+    # Fernet (AES-128-CBC + HMAC-SHA256). Comma-separated urlsafe-base64 32-byte
+    # keys; the first encrypts, all decrypt (rotation). Required in production;
+    # in development an ephemeral key is used (stored secrets do not survive a
+    # restart). Generate: python -c "from cryptography.fernet import Fernet;
+    # print(Fernet.generate_key().decode())"
+    credential_encryption_keys: SecretStr | None = None
+    # Administrator actions (halt reset, kill-switch release, model promotion,
+    # live authorization, user administration) need a session that passed MFA.
+    require_admin_mfa: bool = False
+
     http_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
     http_max_retries: int = Field(default=4, ge=0, le=10)
 
@@ -192,6 +206,7 @@ class Settings(BaseSettings):
         "redis_url",
         "sec_edgar_user_agent",
         "model_signing_key",
+        "credential_encryption_keys",
         "smtp_host",
         "smtp_username",
         "smtp_password",
@@ -299,14 +314,21 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _check_production(self) -> Self:
-        if self.environment is Environment.PRODUCTION:
+        if self.environment is Environment.STAGING and self.trading_mode is not TradingMode.PAPER:
+            raise ValueError("staging is paper-only: TRADING_MODE must be paper")
+        if self.environment in (Environment.STAGING, Environment.PRODUCTION):
+            name = self.environment.value
             if self.jwt_secret is None or len(self.jwt_secret.get_secret_value()) < 32:
-                raise ValueError("JWT_SECRET of at least 32 characters is required in production")
+                raise ValueError(f"JWT_SECRET of at least 32 characters is required in {name}")
             key = self.model_signing_key
             if key is None or len(key.get_secret_value()) < 32:
                 raise ValueError(
-                    "MODEL_SIGNING_KEY of at least 32 characters is required in production"
+                    f"MODEL_SIGNING_KEY of at least 32 characters is required in {name}"
                 )
+            if self.credential_encryption_keys is None:
+                raise ValueError(f"CREDENTIAL_ENCRYPTION_KEYS is required in {name}")
+            if not self.require_admin_mfa:
+                raise ValueError(f"REQUIRE_ADMIN_MFA must be true in {name}")
         return self
 
     @field_validator("sec_edgar_user_agent")
