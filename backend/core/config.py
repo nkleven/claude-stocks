@@ -95,6 +95,12 @@ class Settings(BaseSettings):
     redis_url: str | None = "redis://localhost:6379/0"
     trading_config_path: Path = DEFAULT_TRADING_CONFIG
 
+    # Worker liveness endpoint (GET /health) for platforms that probe over HTTP,
+    # e.g. Azure Container Apps. Off unless a port is set. The worker is reported
+    # unhealthy when its schedule loop makes no progress for the stall limit.
+    worker_health_port: int | None = Field(default=None, ge=1, le=65535)
+    worker_health_max_stall_seconds: int = Field(default=3600, ge=60, le=86_400)
+
     # Auth
     jwt_secret: SecretStr | None = None
     jwt_algorithm: Literal["HS256", "HS384", "HS512"] = "HS256"

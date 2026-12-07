@@ -71,6 +71,7 @@ class TradingWorker:
         regime: Any = None,
         scanner: Any = None,
         monitor: Any = None,
+        heartbeat: Any = None,
     ):
         self.db = db
         self.config = trading_config.config
@@ -86,6 +87,7 @@ class TradingWorker:
         self.regime = regime
         self.scanner = scanner
         self.monitor = monitor
+        self.heartbeat = heartbeat  # WorkerHeartbeat: progress marks for the health endpoint
         self._started = False
 
     # -- schedule helpers ---------------------------------------------------------------
@@ -363,6 +365,8 @@ class TradingWorker:
         self.leader.start_heartbeat()
         try:
             while not stop.is_set():
+                self._beat()
+                failed = False
                 try:
                     for job in self.tick():
                         if job.get("job") != "none":
@@ -378,8 +382,16 @@ class TradingWorker:
                                 },
                             )
                 except Exception:
+                    failed = True
                     log.exception("worker pass failed")
+                self._beat(finished_pass=True, failed=failed)
                 stop.wait(self.poll_seconds)
         finally:
+            if self.heartbeat is not None:
+                self.heartbeat.stopped()
             self.leader.release()
             log.info("worker stopped")
+
+    def _beat(self, finished_pass: bool = False, failed: bool = False) -> None:
+        if self.heartbeat is not None:
+            self.heartbeat.beat(finished_pass=finished_pass, failed=failed)

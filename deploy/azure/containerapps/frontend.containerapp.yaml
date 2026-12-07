@@ -1,0 +1,57 @@
+# Azure Container Apps template (az containerapp create --yaml). Placeholders:
+# <ENV> (staging|production), <SUBSCRIPTION_ID>, <RESOURCE_GROUP>, <LOCATION>,
+# <ACR_NAME>, <KEY_VAULT_NAME>, <IMAGE_TAG>. See docs/DEPLOYMENT_AZURE.md.
+# Secrets are Key Vault references read by the app's managed identity; no value
+# is stored in this file. Live trading is never enabled by a deploy.
+#
+# The dashboard (Next.js), the only public endpoint (HTTPS ingress). Build its image
+# with --build-arg BACKEND_URL=http://ats-<ENV>-api (the API's internal ingress).
+name: ats-<ENV>-frontend
+type: Microsoft.App/containerApps
+location: <LOCATION>
+identity:
+  type: UserAssigned
+  userAssignedIdentities:
+    /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-frontend: {}
+properties:
+  environmentId: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.App/managedEnvironments/ats-<ENV>
+  workloadProfileName: Consumption
+  configuration:
+    activeRevisionsMode: Single
+    registries:
+    - server: <ACR_NAME>.azurecr.io
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-frontend
+    ingress:
+      external: true
+      targetPort: 3000
+      transport: http
+      allowInsecure: false
+  template:
+    terminationGracePeriodSeconds: 30
+    containers:
+    - name: frontend
+      image: <ACR_NAME>.azurecr.io/ats-frontend:<IMAGE_TAG>
+      resources:
+        cpu: 0.5
+        memory: 1Gi
+      env:
+      - name: NODE_ENV
+        value: production
+      probes:
+      - type: Liveness
+        httpGet:
+          path: /login
+          port: 3000
+        periodSeconds: 30
+        timeoutSeconds: 5
+        failureThreshold: 3
+      - type: Readiness
+        httpGet:
+          path: /login
+          port: 3000
+        periodSeconds: 15
+        timeoutSeconds: 5
+        failureThreshold: 3
+    scale:
+      minReplicas: 2
+      maxReplicas: 4

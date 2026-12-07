@@ -31,7 +31,7 @@ applies to every row.
 | 5 | AI prediction and sentiment | done | **Partial vs new spec** | Generic target × horizon registry with calibration, purged walk-forward, approval/rollback. scikit-learn HistGBM, not XGBoost. No expected-return or adverse-move targets, no multi-horizon combined forecast, model outputs **not consumed** by strategies or ranking. |
 | 6 | Paper trading and brokerage | done | **Complete for its scope (mocked broker)** | Alpaca adapter, simulated broker, idempotent client order IDs, reconciliation, leader lock, live gate. Alpaca paper API never reached from this environment. |
 | 7 | Dashboard and notifications | done | **Partial vs new spec** | 6 pages (overview, AI, activity, strategies, risk, config). No scanner, stock-analysis, regime, monitoring or audit pages. E-mail only. |
-| 8 | Optimization, security, monitoring, deployment | done | **Partial** | Throttling, metrics, backups, CSP, prod compose. No MFA, no token revocation, no tenant model, no AWS deployment material. |
+| 8 | Optimization, security, monitoring, deployment | done | **Partial** | Throttling, metrics, backups, CSP, prod compose. No MFA, no token revocation, no tenant model, no cloud deployment material. |
 
 ## 3. Classification
 
@@ -72,7 +72,7 @@ applies to every row.
 - Prediction outcome tracking, calibration drift, feature drift (PSI).
 - Organizations/tenants, per-tenant broker connections, encrypted broker
   credentials, PostgreSQL RLS.
-- AWS deployment design, staging/production environment configurations.
+- Azure deployment plan, staging/production environment configurations.
 - Documents: DEVELOPMENT_STATUS, RISK_POLICY, RUNBOOK (exists as RUNBOOKS),
   PAPER_TRADING_VALIDATION, SAAS_READINESS, SECURITY_REVIEW.
 
@@ -121,7 +121,7 @@ applies to every row.
 Alpaca (data + broker), Polygon, Finnhub, Alpha Vantage, SEC EDGAR user agent,
 SMTP server, Sentry DSN, Docker Hub pulls (rate-limited here), a
 historical-constituents/delisted-securities data source, an earnings-calendar
-source with confirmed dates, a market-cap source, AWS account.
+source with confirmed dates, a market-cap source, Azure subscription.
 
 ## 8. Implementation sequence (based on the code, not the plan)
 
@@ -134,7 +134,7 @@ Work reuses existing modules; nothing working is rewritten.
 | 3 | 10 | Spec risk limits; `portfolio_risk` and `sector_concentration` checks; halt → cancel pending entries; emergency position policy | risk engine, trading service |
 | 4 | 11 | Paper-validation evaluator and report, separated result categories | live gate, journal |
 | 5 | 12 | TOTP MFA; encrypted credential vault; security review | auth |
-| 6 | 13 | AWS reference design and environment configs | docker |
+| 6 | 13 | Azure deployment plan and environment configs | docker |
 | 7 | 14 | Organizations, memberships, broker connections, RLS policies | database |
 | 8 | 15 | Readiness assessment | all |
 

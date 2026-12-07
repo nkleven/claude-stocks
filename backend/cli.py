@@ -1267,7 +1267,22 @@ def worker_run(
         stop = threading.Event()
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: stop.set())
-        worker.run(stop)
+        health = None
+        if c.settings.worker_health_port:
+            from backend.execution.worker_health import WorkerHealthServer, WorkerHeartbeat
+
+            worker.heartbeat = WorkerHeartbeat(c.settings.worker_health_max_stall_seconds)
+            health = WorkerHealthServer(
+                worker.heartbeat,
+                c.settings.worker_health_port,
+                leader=lambda: worker.leader.held,
+            )
+            health.start()
+        try:
+            worker.run(stop)
+        finally:
+            if health is not None:
+                health.stop()
 
 
 @trade_app.command("status")

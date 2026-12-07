@@ -2,12 +2,12 @@
 
 The operating manual's entry point. Infrastructure procedures for the Docker
 deployment (deploy, upgrade, backups, broker, database, Redis, credential leak)
-are in [RUNBOOKS.md](RUNBOOKS.md). The AWS design is in
-[DEPLOYMENT_AWS.md](DEPLOYMENT_AWS.md). This file adds the trading, security and
+are in [RUNBOOKS.md](RUNBOOKS.md). The Azure plan is in
+[DEPLOYMENT_AZURE.md](DEPLOYMENT_AZURE.md). This file adds the trading, security and
 model procedures.
 
 `ats exec api trading …` runs the CLI inside the deployment (alias in
-RUNBOOKS.md). On AWS: `aws ecs execute-command … --command "trading …"`.
+RUNBOOKS.md). On Azure: `az containerapp exec -n ats-<env>-worker --command "trading …"`.
 
 **First rule: if in doubt, turn the kill switch on.**
 `trading risk kill-switch on --reason "…"`. It blocks every order. Broker-side

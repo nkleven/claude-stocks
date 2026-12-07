@@ -1,0 +1,64 @@
+# Azure Container Apps template (az containerapp job create --yaml). Placeholders:
+# <ENV> (staging|production), <SUBSCRIPTION_ID>, <RESOURCE_GROUP>, <LOCATION>,
+# <ACR_NAME>, <KEY_VAULT_NAME>, <IMAGE_TAG>. See docs/DEPLOYMENT_AZURE.md.
+# Secrets are Key Vault references read by the app's managed identity; no value
+# is stored in this file. Live trading is never enabled by a deploy.
+#
+# One-off migration job, started before every deploy (az containerapp job start).
+# Connects as the schema owner; creates/refreshes the least-privilege app role.
+# The deploy stops if this execution fails.
+name: ats-<ENV>-migrate
+type: Microsoft.App/jobs
+location: <LOCATION>
+identity:
+  type: UserAssigned
+  userAssignedIdentities:
+    /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-migrate: {}
+properties:
+  environmentId: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.App/managedEnvironments/ats-<ENV>
+  workloadProfileName: Consumption
+  configuration:
+    triggerType: Manual
+    replicaTimeout: 1800
+    replicaRetryLimit: 0
+    registries:
+    - server: <ACR_NAME>.azurecr.io
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-migrate
+    secrets:
+    - name: owner-database-url
+      keyVaultUrl: https://<KEY_VAULT_NAME>.vault.azure.net/secrets/owner-database-url
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-migrate
+    - name: app-database-password
+      keyVaultUrl: https://<KEY_VAULT_NAME>.vault.azure.net/secrets/app-database-password
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-migrate
+    manualTriggerConfig:
+      parallelism: 1
+      replicaCompletionCount: 1
+  template:
+    containers:
+    - name: migrate
+      image: <ACR_NAME>.azurecr.io/ats-backend:<IMAGE_TAG>
+      args:
+      - migrate
+      resources:
+        cpu: 0.5
+        memory: 1Gi
+      env:
+      - name: ENVIRONMENT
+        value: <ENV>
+      - name: LOG_JSON
+        value: 'true'
+      - name: TRADING_MODE
+        value: paper
+      - name: LIVE_TRADING_ENABLED
+        value: 'false'
+      - name: REQUIRE_ADMIN_MFA
+        value: 'true'
+      - name: BROKER
+        value: alpaca
+      - name: APP_DATABASE_ROLE
+        value: trading_app
+      - name: DATABASE_URL
+        secretRef: owner-database-url
+      - name: APP_DATABASE_PASSWORD
+        secretRef: app-database-password

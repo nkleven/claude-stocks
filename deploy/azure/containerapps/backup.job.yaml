@@ -1,0 +1,70 @@
+# Azure Container Apps template (az containerapp job create --yaml). Placeholders:
+# <ENV> (staging|production), <SUBSCRIPTION_ID>, <RESOURCE_GROUP>, <LOCATION>,
+# <ACR_NAME>, <KEY_VAULT_NAME>, <IMAGE_TAG>. See docs/DEPLOYMENT_AZURE.md.
+# Secrets are Key Vault references read by the app's managed identity; no value
+# is stored in this file. Live trading is never enabled by a deploy.
+#
+# Daily encrypted logical backup (scripts/backup.sh) to the Azure Files share
+# registered on the environment as "backups". Connects as the schema owner, as
+# pg_dump must see every row. The passphrase is mounted from Key Vault as a file.
+name: ats-<ENV>-backup
+type: Microsoft.App/jobs
+location: <LOCATION>
+identity:
+  type: UserAssigned
+  userAssignedIdentities:
+    /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-backup: {}
+properties:
+  environmentId: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.App/managedEnvironments/ats-<ENV>
+  workloadProfileName: Consumption
+  configuration:
+    triggerType: Schedule
+    replicaTimeout: 3600
+    replicaRetryLimit: 1
+    registries:
+    - server: <ACR_NAME>.azurecr.io
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-backup
+    secrets:
+    - name: owner-database-url
+      keyVaultUrl: https://<KEY_VAULT_NAME>.vault.azure.net/secrets/owner-database-url
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-backup
+    - name: backup-passphrase
+      keyVaultUrl: https://<KEY_VAULT_NAME>.vault.azure.net/secrets/backup-passphrase
+      identity: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/ats-<ENV>-backup
+    scheduleTriggerConfig:
+      cronExpression: 17 7 * * *
+      parallelism: 1
+      replicaCompletionCount: 1
+  template:
+    containers:
+    - name: backup
+      image: <ACR_NAME>.azurecr.io/ats-backup:<IMAGE_TAG>
+      args:
+      - backup.sh
+      - /backups
+      resources:
+        cpu: 0.5
+        memory: 1Gi
+      env:
+      - name: BACKUP_KEEP_DAYS
+        value: '14'
+      - name: BACKUP_PASSPHRASE_FILE
+        value: /run/secrets/backup-passphrase
+      - name: GNUPGHOME
+        value: /tmp/gnupg
+      - name: DATABASE_URL
+        secretRef: owner-database-url
+      volumeMounts:
+      - volumeName: backups
+        mountPath: /backups
+      - volumeName: secrets
+        mountPath: /run/secrets
+    volumes:
+    - name: backups
+      storageType: AzureFile
+      storageName: backups
+    - name: secrets
+      storageType: Secret
+      secrets:
+      - secretRef: backup-passphrase
+        path: backup-passphrase
