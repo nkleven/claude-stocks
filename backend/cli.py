@@ -1222,6 +1222,8 @@ def worker_run(
             leader=LeaderLock(c.cache),
             poll_seconds=poll_seconds,
             events=c.notifications,
+            regime=c.regime,
+            scanner=c.scanner,
         )
         if once:
             try:
@@ -1545,3 +1547,30 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+# -- Phase 9: scanner -----------------------------------------------------------------------
+
+scanner_app = typer.Typer(help="Ranked swing-trade candidates.", no_args_is_help=True)
+app.add_typer(scanner_app, name="scanner")
+
+
+@scanner_app.command("run")
+def scanner_run(
+    as_of: Annotated[str | None, typer.Option(help="ISO time with offset; default now")] = None,
+) -> None:
+    """Screen the universe, rank setups and store the run."""
+    with _container() as c:
+        _echo(c.scanner.run(_parse_dt(as_of), triggered_by="cli"))
+
+
+@scanner_app.command("show")
+def scanner_show(
+    run_id: Annotated[int | None, typer.Option(help="default: the latest run")] = None,
+) -> None:
+    with _container() as c:
+        out = c.scanner.get(run_id) if run_id else c.scanner.latest()
+    if out is None:
+        typer.echo("no scanner run found", err=True)
+        raise typer.Exit(1)
+    _echo(out)

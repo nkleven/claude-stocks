@@ -36,6 +36,7 @@ from backend.notifications.channels import EmailChannel
 from backend.notifications.service import NotificationService
 from backend.regime.service import RegimeService
 from backend.risk.service import RiskService
+from backend.scanner.service import ScannerService
 from backend.strategies.base import Strategy
 from backend.strategies.registry import build_strategies
 from backend.strategies.service import SignalService
@@ -87,6 +88,7 @@ class AppContainer:
     records: TradingRecords
     notifications: NotificationService
     regime: RegimeService
+    scanner: ScannerService
     broker: Any = None  # the broker adapter, or None with BROKER=none
     trader: TradingService | None = None
 
@@ -142,6 +144,9 @@ class AppContainer:
         text = TextAnalysisService(db, trading, clock, edgar)
         live_gate = LiveGate(db, settings, trading, clock, calendar, events=notifications)
         regime = RegimeService(db, trading, clock, calendar)
+        scanner = ScannerService(
+            db, trading, clock, calendar, strategies, ai=ai, regime=regime, market_data=market_data
+        )
         reports = DailyReporter(db, trading, clock, calendar, account_mode)
         records = TradingRecords(db, account_mode)
         if broker is None:
@@ -186,6 +191,7 @@ class AppContainer:
             records,
             notifications,
             regime,
+            scanner,
             broker,
             trader,
         )

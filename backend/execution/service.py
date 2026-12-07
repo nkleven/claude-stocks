@@ -68,8 +68,16 @@ from backend.core.errors import (
 )
 from backend.core.events import EventKind, EventSink, safe_emit
 from backend.core.logging import get_logger, redact
+from backend.data.history import load_daily
 from backend.data.service import MarketDataService
-from backend.database.models import Instrument, Order, RiskDecisionRecord, SignalRecord, Trade
+from backend.database.models import (
+    EarningsEvent,
+    Instrument,
+    Order,
+    RiskDecisionRecord,
+    SignalRecord,
+    Trade,
+)
 from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.trading import (
     OrderRepository,
@@ -84,6 +92,7 @@ from backend.execution.reconcile import Reconciler, ReconcileResult
 from backend.risk.models import Holding, OrderProposal, PendingOrder, PortfolioState, PriceSnapshot
 from backend.risk.service import RiskService, json_safe
 from backend.strategies.base import Signal
+from backend.strategies.exits import OpenPosition, evaluate_exit
 from backend.strategies.service import SignalService
 
 log = get_logger(__name__)
@@ -148,6 +157,24 @@ class CycleResult:
                 "regime": self.regime,
             }
         )
+
+
+@dataclass(frozen=True)
+class PolicyExit:
+    """An exit required by the position exit policy (``exits:``), decided on the
+    completed daily candle. It goes through the same path as a strategy SELL:
+    risk engine, protective-leg release, gateway. Duck-types the fields of
+    ``Signal`` that path reads."""
+
+    symbol: str
+    strategy: str  # the strategy that opened the trade
+    params_hash: str  # of the exit policy configuration
+    bar_ts: datetime  # the completed candle the decision used
+    entry: float  # that candle's close (reference price)
+    reason: str
+    exit_reason: str  # regime_exit | earnings_exit | trend_invalidation | time_exit | trailing_stop
+    action: SignalAction = SignalAction.SELL
+    confidence: float = 1.0
 
 
 class TradingService:
@@ -304,7 +331,13 @@ class TradingService:
         result.signals = len(run.signals)
         actionable = [s for s in run.signals if s.is_actionable]
         result.actionable = len(actionable)
-        if not actionable:
+        regime_action = None
+        if self.regime is not None:
+            regime_action = self.regime.current_action(result.as_of)
+            result.regime = regime_action
+        strategy_exits = {s.symbol for s in actionable if s.action is SignalAction.SELL}
+        policy_exits = self._policy_exits(result, regime_action, skip=strategy_exits)
+        if not actionable and not policy_exits:
             result.status = RunStatus.SUCCEEDED
             self._post_reconcile(result, triggered_by)
             return
@@ -313,30 +346,31 @@ class TradingService:
         with self.db.session() as s:
             open_trades = {t.symbol: t for t in TradeRepository(s).open(self.mode)}
             s.expunge_all()
-        exits = [sig for sig in actionable if sig.action is SignalAction.SELL]
+        exits: list[Any] = [sig for sig in actionable if sig.action is SignalAction.SELL]
+        exits += policy_exits
         entries = sorted(
             (sig for sig in actionable if sig.action is SignalAction.BUY),
             key=lambda sg: (-sg.confidence, sg.symbol, sg.strategy),
         )
-        symbols = {sig.symbol for sig in actionable} | set(state.holdings)
+        symbols = {sig.symbol for sig in (*actionable, *policy_exits)} | set(state.holdings)
         prices, price_info = self._prices(sorted(symbols))
         market, market_info = self.risk.market_state(symbols, self.clock.now(), prices)
         market_info = {**market_info, "quotes": price_info}
-        if self.regime is not None:
-            action = self.regime.current_action(result.as_of)
+        if regime_action is not None:
             market = replace(
                 market,
-                regime=action["regime"],
-                regime_allows_entries=bool(action["allow_new_entries"]),
-                regime_exposure_multiplier=float(action["exposure_multiplier"]),
+                regime=regime_action["regime"],
+                regime_allows_entries=bool(regime_action["allow_new_entries"]),
+                regime_exposure_multiplier=float(regime_action["exposure_multiplier"]),
             )
-            market_info = {**market_info, "regime": action}
-            result.regime = action
+            market_info = {**market_info, "regime": regime_action}
 
         for sig in exits:
             outcome = self._exit(
                 sig, ids, open_trades, state, market, market_info, result, can_submit
             )
+            if isinstance(sig, PolicyExit):
+                outcome["exit_policy"] = sig.exit_reason
             result.proposals.append(outcome)
             state = self._with_pending(state, outcome)
         pdt_blocked = (
@@ -383,6 +417,111 @@ class TradingService:
         failed = result.count("failed")
         result.status = RunStatus.PARTIAL if failed or result.errors else RunStatus.SUCCEEDED
         self._post_reconcile(result, triggered_by)
+
+    def _policy_exits(
+        self,
+        result: CycleResult,
+        regime_action: Mapping[str, Any] | None,
+        skip: set[str],
+    ) -> list[PolicyExit]:
+        """Exits the position exit policy requires for this system's open long
+        trades, from completed daily candles; raises (never lowers) stored trailing
+        stops. A position whose daily data is missing or stale gets no decision:
+        nothing is closed on data the system cannot trust (its broker stop stays)."""
+        policy = self.config.exits
+        if not policy.apply_in_trading_loop:
+            return []
+        as_of = result.as_of
+        last_session = self.calendar.last_completed_session(as_of)
+        nxt = self.calendar.next_session(last_session)
+        regime_exit = bool(regime_action and regime_action.get("exit_positions"))
+        params_hash = hashlib.sha256(
+            policy.model_dump_json().encode() + b"|exit_policy"
+        ).hexdigest()
+        out: list[PolicyExit] = []
+        with self.db.session() as s:
+            trades = [
+                t
+                for t in TradeRepository(s).open(self.mode)
+                if t.strategy and t.direction == "long" and t.symbol not in skip
+            ]
+            if not trades:
+                return []
+            symbols = sorted({t.symbol for t in trades})
+            hist = load_daily(s, self.config, symbols, as_of, 300)
+            earnings: dict[str, date] = {}
+            for sym, d in s.execute(
+                select(Instrument.symbol, EarningsEvent.report_date)
+                .join(Instrument, Instrument.id == EarningsEvent.instrument_id)
+                .where(Instrument.symbol.in_(symbols), EarningsEvent.report_date >= nxt)
+                .order_by(EarningsEvent.report_date)
+            ).all():
+                earnings.setdefault(sym, d)
+            for t in trades:
+                frame = hist.frames.get(t.symbol)
+                if frame is None or len(frame) == 0:
+                    result.errors.append(f"{t.symbol}: no daily bars; exit policy not evaluated")
+                    continue
+                sessions = [self.calendar.local_date(ts) for ts in frame.index]
+                if sessions[-1] != last_session:
+                    result.errors.append(
+                        f"{t.symbol}: daily bars end {sessions[-1].isoformat()}, not "
+                        f"{last_session.isoformat()}; exit policy not evaluated"
+                    )
+                    continue
+                entry_session = self.calendar.local_date(t.entry_at)
+                held = frame[[d >= entry_session for d in sessions]]
+                closes = held["close"].astype(float)
+                initial = t.stop_price if t.stop_price is not None else t.entry_price
+                stop = max(initial, t.trailing_stop or initial)
+                e_date = earnings.get(t.symbol)
+                decision = evaluate_exit(
+                    OpenPosition(
+                        symbol=t.symbol,
+                        entry_price=t.entry_price,
+                        initial_stop=initial,
+                        stop=stop,
+                        sessions_held=len(held),
+                        highest_close=float(closes.max()) if len(closes) else t.entry_price,
+                    ),
+                    frame.iloc[-260:],
+                    policy,
+                    regime_exit=regime_exit,
+                    sessions_to_earnings=len(self.calendar.sessions(nxt, e_date)) - 1
+                    if e_date
+                    else None,
+                )
+                last_close = float(frame["close"].iloc[-1])
+                reason, notes = decision.reason if decision.exit else None, decision.notes
+                if reason is None and t.trailing_stop is not None and last_close <= t.trailing_stop:
+                    reason = "trailing_stop"
+                    notes = (*notes, f"close {last_close:.2f} at or below {t.trailing_stop:.2f}")
+                if decision.new_stop is not None and decision.new_stop > stop and reason is None:
+                    row = s.get(Trade, t.id)
+                    row.trailing_stop = decision.new_stop
+                    row.updated_at = self.clock.now()
+                    AuditRepository(s).record(
+                        "system",
+                        "trade.trailing_stop_raised",
+                        self.clock.now(),
+                        entity_type="trade",
+                        entity_id=t.id,
+                        details={"symbol": t.symbol, "from": stop, "to": decision.new_stop},
+                    )
+                if reason is None:
+                    continue
+                out.append(
+                    PolicyExit(
+                        symbol=t.symbol,
+                        strategy=t.strategy,
+                        params_hash=params_hash,
+                        bar_ts=frame.index[-1].to_pydatetime(),
+                        entry=last_close,
+                        reason=f"exit policy ({reason}): " + "; ".join(notes),
+                        exit_reason=reason,
+                    )
+                )
+        return out
 
     def _post_reconcile(self, result: CycleResult, triggered_by: str) -> None:
         rec = self.reconciler.run(triggered_by)

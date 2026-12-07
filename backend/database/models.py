@@ -886,6 +886,9 @@ class Trade(Base):
     entry_price: Mapped[float] = mapped_column(Float)
     entry_at: Mapped[datetime] = mapped_column(UTCDateTime())
     stop_price: Mapped[float | None] = mapped_column(Float)
+    # The exit policy's trailing stop (raised only), checked on completed daily
+    # closes; the broker-side protective stop stays at ``stop_price``.
+    trailing_stop: Mapped[float | None] = mapped_column(Float)
     target_price: Mapped[float | None] = mapped_column(Float)
     exit_qty: Mapped[int] = mapped_column(Integer, default=0)
     exit_price: Mapped[float | None] = mapped_column(Float)
@@ -931,7 +934,8 @@ class WorkerRun(Base):
     __table_args__ = (
         CheckConstraint("mode IN ('paper', 'live')", name="valid_mode"),
         CheckConstraint(
-            "kind IN ('trading_cycle', 'ingestion', 'daily_report')", name="valid_kind"
+            "kind IN ('trading_cycle', 'ingestion', 'daily_report', 'market_analysis')",
+            name="valid_kind",
         ),
         CheckConstraint(
             "status IN ('running', 'succeeded', 'partial', 'failed', 'skipped')",

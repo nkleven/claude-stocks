@@ -17,6 +17,11 @@ Sequence for every session ``d`` of the backtest window:
 3. **Close.** Positions are marked at the close and an equity point recorded.
 4. **Decision.** The strategy's signals for the decision time ``d``'s close
    (computed only from bars available then) become orders for the next open.
+   With an exit policy (``backend/strategies/exits.py``), each open position is
+   also checked on the completed bar for regime, earnings, trend-invalidation
+   and time exits, and its trailing stop is raised (effective next session).
+   With a regime map, the regime's policy for ``d`` is applied by the risk
+   engine (it can only block entries or shrink the gross-exposure limit).
 
 Decisions never fill at the bar that produced them. Positions are long only;
 SELL signals close a held position.
@@ -47,7 +52,7 @@ import pandas as pd
 from backend.backtesting.costs import CostModel, Fill
 from backend.backtesting.signals import Decision, generate, stream_stats
 from backend.core.calendar import TradingCalendar
-from backend.core.config import BacktestConfig
+from backend.core.config import BacktestConfig, ExitPolicyConfig
 from backend.core.enums import OrderIntent, OrderSide, SignalAction
 from backend.risk.engine import RiskEngine
 from backend.risk.models import (
@@ -64,6 +69,7 @@ from backend.risk.models import (
 )
 from backend.strategies.base import Strategy
 from backend.strategies.context import PointInTimeHistory
+from backend.strategies.exits import OpenPosition, evaluate_exit
 
 
 @dataclass(frozen=True)
@@ -103,6 +109,8 @@ class Position:
     last_close: float
     adv: float
     bars_held: int = 0
+    initial_stop: float = 0.0
+    highest_close: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -164,6 +172,7 @@ class _Order:
     confidence: float = 0.0
     reason: str = ""
     adv: float = 0.0
+    exit_reason: str = "signal"
 
 
 @dataclass
@@ -281,6 +290,9 @@ class Backtester:
         risk: RiskEngine,
         initial_capital: float,
         halts: HaltPolicy | None = None,
+        exits: ExitPolicyConfig | None = None,
+        regime: Mapping[date, Mapping[str, Any]] | None = None,
+        earnings: Mapping[str, Sequence[date]] | None = None,
     ):
         if not initial_capital > 0:
             raise ValueError("initial capital must be positive")
@@ -289,6 +301,12 @@ class Backtester:
         self.costs = costs
         self.risk = risk
         self.halts = halts or HaltPolicy()
+        # Optional: exit policy, regime policy per session (keys: regime,
+        # allow_new_entries, exposure_multiplier, exit_positions) and scheduled
+        # earnings dates per symbol (as known in advance).
+        self.exits = exits
+        self.regime = regime
+        self.earnings = {k: sorted(v) for k, v in (earnings or {}).items()}
         self.initial_capital = float(initial_capital)
         self.market = _Market(history, calendar, risk.config.liquidity_lookback_days)
 
@@ -427,7 +445,7 @@ class _Simulation:
             if bar is None:
                 self.stats["exit_cancelled_no_bar"] += 1
                 continue
-            self._close_position(pos, self._market_sell(pos, bar.open), d, "signal")
+            self._close_position(pos, self._market_sell(pos, bar.open), d, order.exit_reason)
         for order in [o for o in orders if o.is_entry]:
             self._enter(order, d)
 
@@ -468,6 +486,8 @@ class _Simulation:
             reason=order.reason,
             last_close=bar.open,
             adv=order.adv,
+            initial_stop=order.stop,
+            highest_close=fill.price,
         )
         self.entered_today.add(order.symbol)
         self.stats["entries"] += 1
@@ -497,6 +517,7 @@ class _Simulation:
             if bar is not None:
                 pos.last_close = bar.close
                 pos.bars_held += 1
+                pos.highest_close = max(pos.highest_close, bar.close)
             exposure += pos.qty * pos.last_close
         if self.cash < -1e-6:
             raise AssertionError("cash went negative: the simulation must never borrow")
@@ -562,6 +583,10 @@ class _Simulation:
                 avg_dollar_volume=self.market.adv_dollar.get(symbol, {}).get(d),
                 returns=self.market.return_series(symbol, dates),
             )
+        regime = self.bt.regime.get(d) if self.bt.regime is not None else None
+        if self.bt.regime is not None and regime is None:
+            # No regime for this session: the unknown-regime policy (no entries).
+            regime = {"regime": "unknown", "allow_new_entries": False, "exposure_multiplier": 0.0}
         return MarketState(
             submit_at=session.open,
             session_open=session.open,
@@ -570,7 +595,55 @@ class _Simulation:
             window_end=session.close,
             symbols=out,
             return_dates=dates,
+            regime=regime["regime"] if regime else None,
+            regime_allows_entries=bool(regime["allow_new_entries"]) if regime else True,
+            regime_exposure_multiplier=float(regime["exposure_multiplier"]) if regime else 1.0,
         )
+
+    def _sessions_to_earnings(self, symbol: str, d: date) -> int | None:
+        """Sessions from the next session until the next scheduled earnings date
+        (0: earnings on the next session), or None if none is known."""
+        cal = self.bt.calendar
+        nxt = cal.next_session(d)
+        for e in self.bt.earnings.get(symbol, ()):
+            if e >= nxt:
+                return len(cal.sessions(nxt, e)) - 1
+        return None
+
+    def _policy_exits(self, d: date) -> dict[str, str]:
+        """Exits required by the exit policy at ``d``'s close; raises trailing stops."""
+        policy = self.bt.exits
+        if policy is None:
+            return {}
+        decided = self.bt.decision_time(d)
+        regime = (self.bt.regime or {}).get(d) or {}
+        out: dict[str, str] = {}
+        for pos in list(self.positions.values()):
+            frame = self.bt.history.frames.get(pos.symbol)
+            if frame is None:
+                continue
+            end = self.bt.history.available_rows(pos.symbol, decided)
+            bars = frame.iloc[max(0, end - 260) : end]
+            decision = evaluate_exit(
+                OpenPosition(
+                    symbol=pos.symbol,
+                    entry_price=pos.entry_price,
+                    initial_stop=pos.initial_stop or pos.stop,
+                    stop=pos.stop,
+                    sessions_held=pos.bars_held,
+                    highest_close=pos.highest_close or pos.entry_price,
+                ),
+                bars,
+                policy,
+                regime_exit=bool(regime.get("exit_positions")),
+                sessions_to_earnings=self._sessions_to_earnings(pos.symbol, d),
+            )
+            if decision.new_stop is not None and decision.new_stop > pos.stop:
+                pos.stop = decision.new_stop
+                self.stats["trailing_stop_raised"] += 1
+            if decision.exit and decision.reason:
+                out[pos.symbol] = decision.reason
+        return out
 
     def _count(self, prefix: str, decision: RiskDecision) -> None:
         if not decision.approved:
@@ -640,6 +713,36 @@ class _Simulation:
                 pending.append(
                     PendingOrder(
                         sig.symbol,
+                        OrderSide.SELL,
+                        OrderIntent.CLOSE,
+                        result.approved_qty,
+                        pos.last_close,
+                        proposal.idempotency_key,
+                    )
+                )
+        signalled = {o.symbol for o in exits}
+        for symbol, why in sorted(self._policy_exits(d).items()):
+            if symbol in signalled:
+                continue
+            pos = self.positions[symbol]
+            proposal = OrderProposal(
+                symbol=symbol,
+                side=OrderSide.SELL,
+                intent=OrderIntent.CLOSE,
+                reference_price=pos.last_close,
+                idempotency_key=f"policy:{decision.as_of.isoformat()}:{symbol}:{why}",
+                decided_at=decision.as_of,
+                strategy="exit_policy",
+            )
+            result = self.risk.evaluate(
+                proposal, self._portfolio(d, equity, sod, pending, len(pending)), market, controls
+            )
+            self._count("exit_", result)
+            if result.approved:
+                exits.append(_Order(symbol, False, decision.as_of, exit_reason=why))
+                pending.append(
+                    PendingOrder(
+                        symbol,
                         OrderSide.SELL,
                         OrderIntent.CLOSE,
                         result.approved_qty,

@@ -40,7 +40,7 @@ def test_list_strategies(client):
     r = client.get("/api/v1/strategies", headers=token(client, "viewer"))
     assert r.status_code == 200
     body = {s["name"]: s for s in r.json()}
-    assert len(body) == 7 and all(s["enabled"] for s in body.values())
+    assert len(body) == 8 and all(s["enabled"] for s in body.values())
     assert body["momentum"]["params"]["lookback"] == 126
     assert len(body["momentum"]["params_hash"]) == 64
 
@@ -60,7 +60,7 @@ def test_generate_list_and_read(client, seeded):
     assert r.status_code == 202, r.text
     job = r.json()
     assert job["status"] == "finished", job
-    assert job["result"]["signals"] == 42 and job["result"]["status"] == "succeeded"
+    assert job["result"]["signals"] == 48 and job["result"]["status"] == "succeeded"
     run_id = job["run_id"]
     assert job["result"]["run_id"] == run_id
 
@@ -91,9 +91,9 @@ def test_generate_list_and_read(client, seeded):
     assert held and all(s["entry"] is None for s in held)
 
     runs = client.get("/api/v1/signals/runs", headers=viewer).json()
-    assert runs[0]["id"] == run_id and runs[0]["signals_inserted"] == 42
+    assert runs[0]["id"] == run_id and runs[0]["signals_inserted"] == 48
     run = client.get(f"/api/v1/signals/runs/{run_id}", headers=viewer).json()
-    assert run["status"] == "succeeded" and len(run["strategies"]) == 7
+    assert run["status"] == "succeeded" and len(run["strategies"]) == 8
     assert client.get("/api/v1/signals/runs/999", headers=viewer).status_code == 404
 
     with seeded.db.session() as s:

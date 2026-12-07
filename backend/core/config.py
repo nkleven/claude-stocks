@@ -634,6 +634,12 @@ class BacktestConfig(_Strict):
     # Processes used to generate signals across dates (1 = in-process).
     signal_workers: int = Field(default=1, ge=1, le=32)
     walk_forward: WalkForwardConfig = Field(default_factory=WalkForwardConfig)
+    # Phase 9: apply the `exits:` policy (trailing, time, trend, regime, earnings).
+    apply_exit_policy: bool = True
+    # Apply the `regime:` policy per session. when_available: only when the
+    # primary index has stored bars for the period (otherwise a warning says the
+    # regime was not applied); always: missing index data means no entries.
+    apply_regime_policy: Literal["always", "when_available", "never"] = "when_available"
 
 
 class StrategyEntry(_Strict):
@@ -907,6 +913,10 @@ class ExitPolicyConfig(_Strict):
     # Before a scheduled earnings release: exit, or hold (stop stays at the broker).
     earnings_policy: Literal["exit_before", "hold"] = "exit_before"
     earnings_buffer_sessions: int = Field(default=1, ge=0, le=10)
+    # Evaluate this policy for open positions in the trading loop (completed daily
+    # candles; exits are risk-checked CLOSE orders). Backtests use
+    # ``backtest.apply_exit_policy``.
+    apply_in_trading_loop: bool = True
 
     @model_validator(mode="after")
     def _holding(self) -> Self:

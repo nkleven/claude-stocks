@@ -17,11 +17,12 @@ import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 import pandas as pd
 from pydantic import ValidationError
+from sqlalchemy import select
 
 from backend.backtesting.benchmarks import buy_and_hold
 from backend.backtesting.costs import CostModel
@@ -39,10 +40,14 @@ from backend.core.config import (
 )
 from backend.core.enums import Timeframe
 from backend.core.logging import get_logger
+from backend.data.history import load_daily
+from backend.database.models import EarningsEvent, Instrument
 from backend.database.repositories.backtests import BacktestRepository
 from backend.database.repositories.market import BarRepository, InstrumentRepository
 from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database
+from backend.regime.engine import RegimeInputs, policy_for
+from backend.regime.engine import evaluate as regime_evaluate
 from backend.risk.engine import RiskEngine
 from backend.strategies.base import Strategy
 from backend.strategies.context import PointInTimeHistory, SizingLimits
@@ -337,7 +342,19 @@ class BacktestService:
             )
         return out
 
-    def _backtester(self, history: PointInTimeHistory, capital: float) -> Backtester:
+    def _backtester(
+        self,
+        history: PointInTimeHistory,
+        capital: float,
+        sessions: Sequence[date] = (),
+        tradable: Sequence[str] = (),
+        info: dict[str, Any] | None = None,
+    ) -> Backtester:
+        info = info if info is not None else {}
+        exits = self.config.exits if self.settings.apply_exit_policy else None
+        regime = self._regime_map(sessions, info) if sessions else None
+        earnings = self._earnings(tradable, sessions) if exits is not None and sessions else None
+        info["exit_policy"] = self.config.exits.model_dump() if exits is not None else None
         return Backtester(
             history=history,
             calendar=self.calendar,
@@ -345,7 +362,87 @@ class BacktestService:
             risk=self.risk,
             initial_capital=capital,
             halts=self.halts,
+            exits=exits,
+            regime=regime,
+            earnings=earnings,
         )
+
+    def _regime_map(
+        self, sessions: Sequence[date], info: dict[str, Any]
+    ) -> dict[date, dict[str, Any]] | None:
+        """The regime policy for each session, from bars available at its close."""
+        mode = self.settings.apply_regime_policy
+        cfg = self.config.regime
+        if mode == "never" or not cfg.enabled:
+            info["regime_policy"] = "not applied (disabled)"
+            return None
+        u = self.config.universe
+        indexes = list(dict.fromkeys([cfg.primary_index, *u.market_indexes]))
+        as_of = self.calendar.session(sessions[-1]).close
+        with self.db.session() as s:
+            hist = load_daily(
+                s,
+                self.config,
+                [*indexes, *u.symbols, *u.sector_etfs],
+                as_of,
+                limit=len(sessions) + 300,
+            )
+        primary = hist.closes(cfg.primary_index)
+        first_ts = self.calendar.daily_bar_timestamp(sessions[0])
+        covered = len(primary) > 0 and (primary.index <= first_ts).sum() >= 200
+        if not covered and mode == "when_available":
+            info["regime_policy"] = (
+                f"not applied: no stored {cfg.primary_index} history covering the period"
+            )
+            return None
+        out: dict[date, dict[str, Any]] = {}
+        series = {k: hist.closes(k) for k in hist.frames}
+        for d in sessions:
+            cut = self.calendar.daily_bar_timestamp(d)
+            result = regime_evaluate(
+                RegimeInputs(
+                    indexes={k: series[k].loc[:cut].iloc[-260:] for k in indexes if k in series},
+                    universe={k: series[k].loc[:cut].iloc[-260:] for k in u.symbols if k in series},
+                    sectors={
+                        k: series[k].loc[:cut].iloc[-260:] for k in u.sector_etfs if k in series
+                    },
+                    primary=cfg.primary_index,
+                ),
+                cfg.weights,
+            )
+            action = policy_for(result.regime, cfg)
+            out[d] = {
+                "regime": result.regime.value,
+                "allow_new_entries": action.allow_new_entries,
+                "exposure_multiplier": action.exposure_multiplier,
+                "exit_positions": action.exit_positions,
+            }
+        counts = Counter(v["regime"] for v in out.values())
+        info["regime_policy"] = {
+            "applied": True,
+            "sessions_by_regime": dict(sorted(counts.items())),
+        }
+        return out
+
+    def _earnings(self, symbols: Sequence[str], sessions: Sequence[date]) -> dict[str, list[date]]:
+        """Stored earnings report dates in the period (treated as scheduled in advance)."""
+        if not symbols:
+            return {}
+        start, end = sessions[0], sessions[-1]
+        out: dict[str, list[date]] = {}
+        with self.db.session() as s:
+            rows = s.execute(
+                select(Instrument.symbol, EarningsEvent.report_date)
+                .join(Instrument, Instrument.id == EarningsEvent.instrument_id)
+                .where(
+                    Instrument.symbol.in_(list(symbols)),
+                    EarningsEvent.report_date >= start,
+                    EarningsEvent.report_date <= end + timedelta(days=30),
+                )
+            ).all()
+        for symbol, d in rows:
+            out.setdefault(symbol, []).append(d)
+        return out
 
     def _benchmarks(
         self, bt: Backtester, tradable: list[str], sessions: list[date], equity
@@ -372,16 +469,51 @@ class BacktestService:
         return out, relative
 
     def _assumptions(self, capital: float, synthetic: bool) -> list[str]:
-        return assumptions(
-            costs=self.costs,
-            risk=self.config.risk,
-            halts=self.halts,
-            adjustment=self.config.data.bar_adjustment,
-            initial_capital=capital,
-            risk_free_rate=self.settings.risk_free_rate,
-            allow_short=self.config.risk.allow_short,
-            synthetic=synthetic,
+        return (
+            assumptions(
+                costs=self.costs,
+                risk=self.config.risk,
+                halts=self.halts,
+                adjustment=self.config.data.bar_adjustment,
+                initial_capital=capital,
+                risk_free_rate=self.settings.risk_free_rate,
+                allow_short=self.config.risk.allow_short,
+                synthetic=synthetic,
+            )
+            + self._phase9_assumptions()
         )
+
+    def _phase9_assumptions(self) -> list[str]:
+        out = []
+        r = self.config.risk
+        out.append(
+            f"Open risk across positions and pending entries is capped at "
+            f"{r.max_portfolio_risk_pct:.2%} of equity, and one sector at "
+            f"{r.max_sector_exposure_pct:.0%} (positions without sector data count together)."
+        )
+        if self.settings.apply_exit_policy:
+            e = self.config.exits
+            out.append(
+                "Exit policy on completed daily bars, executed at the next open: "
+                f"trailing stop {e.trailing_stop_atr:g} ATR below the highest close once the "
+                f"gain reaches {e.trailing_activation_r:g}R; exit on a close below "
+                f"SMA{e.trend_invalidation_sma} after {e.min_holding_sessions} sessions; time "
+                f"exit after {e.max_holding_sessions} sessions"
+                + (
+                    f" unless the trend is intact (cap {e.hard_max_holding_sessions})"
+                    if e.extend_if_trend_intact
+                    else ""
+                )
+                + f"; earnings policy {e.earnings_policy} (stored report dates are treated as "
+                "known in advance, which may overstate how early a date was announced)."
+            )
+        else:
+            out.append("No exit policy: positions exit only by stop, target or SELL signal.")
+        out.append(
+            f"Regime policy: {self.settings.apply_regime_policy} (see data.regime_policy for "
+            "whether it was applied)."
+        )
+        return out
 
     def _settings(self, plan: BacktestPlan) -> dict[str, Any]:
         return {
@@ -501,7 +633,7 @@ class BacktestService:
             history, tradable, info = self.load_history(
                 plan.symbols, plan.sessions, strategy.lookback_bars
             )
-            bt = self._backtester(history, plan.initial_capital)
+            bt = self._backtester(history, plan.initial_capital, plan.sessions, tradable, info)
             result: BacktestResult = bt.run(
                 strategy, tradable, plan.sessions, workers=self.settings.signal_workers
             )
@@ -543,7 +675,7 @@ class BacktestService:
             lookback = max(s.lookback_bars for s in plan.strategies)
             required = max(s.required_bars for s in plan.strategies)
             history, tradable, info = self.load_history(plan.symbols, plan.sessions, lookback)
-            bt = self._backtester(history, plan.initial_capital)
+            bt = self._backtester(history, plan.initial_capital, plan.sessions, tradable, info)
             wf = run_walk_forward(
                 bt,
                 plan.strategies,

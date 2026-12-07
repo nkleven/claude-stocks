@@ -349,3 +349,42 @@ def test_orders_are_not_marked_with_signals_from_other_modes(setup, db, calendar
     setup.signals.signals = [sig(calendar, market, "AAA", action=SignalAction.BUY)]
     setup.env.svc.run_cycle()
     assert {o.mode for o in rows(db, Order)} == {"paper"}
+
+
+def test_market_analysis_runs_once_after_ingestion(setup, db):
+    calls = []
+
+    class Regime:
+        def record(self, actor):
+            calls.append(("regime", actor))
+            return {"regime": "unknown"}
+
+    class Scanner:
+        def run(self, triggered_by):
+            calls.append(("scanner", triggered_by))
+            return {"id": 7, "candidate_count": 0}
+
+    w = setup.worker(regime=Regime(), scanner=Scanner())
+    setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))  # 17:05 ET
+    jobs = [j["job"] for j in w.tick()]
+    assert jobs[-2:] == ["ingestion", "market_analysis"]
+    assert calls == [("regime", "worker"), ("scanner", "worker")]
+    w.tick()
+    assert len(calls) == 2  # once per session
+    run = next(r for r in rows(db, WorkerRun) if r.kind == "market_analysis")
+    assert run.status == "succeeded" and run.summary["scanner_run_id"] == 7
+
+
+def test_market_analysis_waits_for_ingestion(setup, db):
+    calls = []
+
+    class Scanner:
+        def run(self, triggered_by):
+            calls.append(triggered_by)
+            return {"id": 1, "candidate_count": 0}
+
+    setup.ingestion.status = IngestionStatus.FAILED
+    w = setup.worker(scanner=Scanner())
+    setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))
+    jobs = [j["job"] for j in w.tick()]
+    assert "market_analysis" not in jobs and calls == []

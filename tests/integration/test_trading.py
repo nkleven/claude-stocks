@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -431,3 +432,64 @@ def test_portfolio_counts_open_journal_orders_as_pending(world, db, calendar, ma
     assert pending.symbol == "AAA" and pending.price == pytest.approx(market["AAA"])
     assert state.orders_today == 1 and pending.idempotency_key in state.used_keys
     assert state.buying_power == world.broker.get_account().cash  # no margin
+
+
+# -- the position exit policy in the trading loop -------------------------------------------
+
+
+def _open_and_age(world, db, calendar, market, sessions_ago, **trade_updates):
+    """Open AAA through a cycle, then pretend the entry was ``sessions_ago`` sessions back."""
+    world.signals.signals = [sig(calendar, market, "AAA", "s1")]
+    env = world.make()
+    env.svc.run_cycle()
+    world.signals.signals = []
+    d = calendar.local_date(NOW)
+    for _ in range(sessions_ago):
+        d = calendar.previous_session(d)
+    with db.session() as s:
+        trade = s.query(Trade).one()
+        trade.entry_at = calendar.session(d).open + timedelta(minutes=30)
+        for k, v in trade_updates.items():
+            setattr(trade, k, v)
+    world.clock.advance(timedelta(minutes=15))
+    return env
+
+
+def test_time_exit_closes_a_position_past_the_hard_cap(world, db, calendar, market):
+    env = _open_and_age(world, db, calendar, market, 25)
+    result = env.svc.run_cycle()
+    (proposal,) = result.summary()["proposals"]
+    assert proposal["outcome"] == "submitted" and proposal["exit_policy"] == "time_exit"
+    assert proposal["strategy"] == "s1" and proposal["action"] == "sell"
+    (trade,) = rows(db, Trade)
+    assert trade.status == "closed"
+    exit_ = rows(db, Order, leg="exit")[0]
+    assert exit_.intent == "close" and "exit policy (time_exit)" in exit_.details["note"]
+    assert rows(db, RiskDecisionRecord)[-1].approved
+    # Decided once per completed candle: the next cycle does nothing more.
+    world.clock.advance(timedelta(minutes=15))
+    assert env.svc.run_cycle().summary()["proposals"] == []
+
+
+def test_a_close_through_the_trailing_stop_exits(world, db, calendar, market):
+    env = _open_and_age(world, db, calendar, market, 1, trailing_stop=market["AAA"] * 1.5)
+    (proposal,) = env.svc.run_cycle().summary()["proposals"]
+    assert proposal["exit_policy"] == "trailing_stop" and proposal["outcome"] == "submitted"
+
+
+def test_no_exit_decision_on_stale_daily_data(world, db, calendar, market, loaded):
+    env = _open_and_age(world, db, calendar, market, 25)
+    later = NOW + timedelta(days=7)  # stored bars end 2024-07-09: a week stale
+    cycle = SimpleNamespace(as_of=later, errors=[])
+    assert env.svc._policy_exits(cycle, None, set()) == []
+    assert "exit policy not evaluated" in cycle.errors[0]
+    (trade,) = rows(db, Trade)
+    assert trade.status == "open"
+
+
+def test_exit_policy_can_be_turned_off_for_the_loop(world, db, calendar, market, loaded):
+    exits = loaded.config.exits.model_copy(update={"apply_in_trading_loop": False})
+    off = loaded.model_copy(update={"config": loaded.config.model_copy(update={"exits": exits})})
+    env = _open_and_age(world, db, calendar, market, 25)
+    env.svc.config = off.config
+    assert env.svc.run_cycle().summary()["proposals"] == []

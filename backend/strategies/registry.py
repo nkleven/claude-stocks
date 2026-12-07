@@ -14,6 +14,7 @@ from backend.strategies.library import (
     MeanReversionStrategy,
     MomentumStrategy,
     MovingAverageCrossoverStrategy,
+    PullbackStrategy,
     RelativeStrengthStrategy,
     TrendFollowingStrategy,
     VolumeStrategy,
@@ -29,6 +30,7 @@ STRATEGY_CLASSES: dict[str, type[Strategy]] = {
         MeanReversionStrategy,
         RelativeStrengthStrategy,
         VolumeStrategy,
+        PullbackStrategy,
     )
 }
 

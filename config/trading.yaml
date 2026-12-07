@@ -139,6 +139,7 @@ exits:
   regime_exit: true                  # exit when the regime rule says exit_positions
   earnings_policy: exit_before       # exit_before | hold
   earnings_buffer_sessions: 1
+  apply_in_trading_loop: true       # evaluate for open positions in each trading cycle
 
 schedule:
   timezone: America/New_York
@@ -247,6 +248,22 @@ strategies:
       atr_period: 14
       stop_atr: 2.5
       reward_risk: 2.0
+  pullback:
+    enabled: true
+    params:
+      fast: 50
+      slow: 200
+      pullback_ema: 20
+      swing_lookback: 10
+      min_pullback_atr: 1.0
+      max_pullback_atr: 4.0
+      ema_tolerance: 0.01
+      rsi_period: 14
+      rsi_min: 35
+      rsi_max: 60
+      atr_period: 14
+      stop_atr: 2.0
+      reward_risk: 2.0
   volume:
     enabled: true
     params:
@@ -279,6 +296,8 @@ backtest:
   daily_loss_halt_reset: next_session   # next_session | never
   drawdown_halt_reset: never            # never | next_session
   signal_workers: 1                # processes for signal generation (1 = in-process)
+  apply_exit_policy: true          # `exits:` (trailing, time, trend, regime, earnings)
+  apply_regime_policy: when_available   # always | when_available | never
   walk_forward:
     train_sessions: 504            # ~2 years
     test_sessions: 126             # ~6 months

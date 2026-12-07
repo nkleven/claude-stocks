@@ -8,6 +8,8 @@
   reconciliation (fills, trades, account snapshot and automatic halts);
 * after ``schedule.daily_ingestion_time``: daily bars for the universe, once per
   session;
+* once that ingestion has completed: market analysis (record the session's
+  regime, run the scanner), once per session;
 * after ``schedule.daily_report_time``: the daily report, once per session.
 
 Every job is recorded (``worker_runs`` / ``reconciliations``) and a job that
@@ -59,6 +61,8 @@ class TradingWorker:
         leader: LeaderLock,
         poll_seconds: float = 15.0,
         events: EventSink | None = None,
+        regime: Any = None,
+        scanner: Any = None,
     ):
         self.db = db
         self.config = trading_config.config
@@ -71,6 +75,8 @@ class TradingWorker:
         self.mode = trading.mode
         self.poll_seconds = poll_seconds
         self.events = events
+        self.regime = regime
+        self.scanner = scanner
         self._started = False
 
     # -- schedule helpers ---------------------------------------------------------------
@@ -124,6 +130,13 @@ class TradingWorker:
             ingest_at = self._at(d, self.config.schedule.daily_ingestion_time)
             if now >= ingest_at and self._due("ingestion", ingest_at, now):
                 ran.append(self._job("ingestion", lambda: self._ingest(d, ingest_at)))
+            if (
+                (self.regime is not None or self.scanner is not None)
+                and now >= ingest_at
+                and self._ingested(ingest_at)
+                and self._due("market_analysis", ingest_at, now)
+            ):
+                ran.append(self._job("market_analysis", lambda: self._analyse(ingest_at)))
             report_at = self._at(d, self.config.schedule.daily_report_time)
             if now >= report_at and self._due("daily_report", report_at, now):
                 ran.append(self._job("daily_report", lambda: self._report(d, report_at)))
@@ -238,6 +251,36 @@ class TradingWorker:
             return status, result.summary()
 
         return self._record("ingestion", slot, work)
+
+    def _ingested(self, slot: datetime) -> bool:
+        """Daily ingestion for the slot finished (fully or partly): analysis may use it."""
+        with self.db.session() as s:
+            return WorkerRunRepository(s).done(self.mode, "ingestion", slot) is not None
+
+    def _analyse(self, slot: datetime) -> dict[str, Any]:
+        """After ingestion: record the session's regime, then run the scanner.
+
+        Both read completed daily bars only. A regime failure does not stop the
+        scanner (which then records the unknown policy on its run)."""
+
+        def work() -> tuple[str, dict[str, Any]]:
+            summary: dict[str, Any] = {}
+            status = "succeeded"
+            if self.regime is not None:
+                try:
+                    row = self.regime.record(actor="worker")
+                    summary["regime"] = row.get("regime")
+                except Exception as exc:
+                    log.exception("regime recording failed")
+                    status = "partial"
+                    summary["regime_error"] = redact(f"{type(exc).__name__}: {exc}")[:500]
+            if self.scanner is not None:
+                run = self.scanner.run(triggered_by="worker")
+                summary["scanner_run_id"] = run["id"]
+                summary["candidates"] = run["candidate_count"]
+            return status, summary
+
+        return self._record("market_analysis", slot, work)
 
     def _report(self, d: date, slot: datetime) -> dict[str, Any]:
         def work() -> tuple[str, dict[str, Any]]:
