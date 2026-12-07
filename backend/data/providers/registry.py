@@ -83,6 +83,7 @@ def build_registry(
             key_id=settings.alpaca_api_key_id.get_secret_value(),
             secret_key=settings.alpaca_api_secret_key.get_secret_value(),
             base_url=settings.alpaca_data_url,
+            assets_url=settings.alpaca_paper_trading_url,
             feed=settings.alpaca_data_feed,
             latency=latency.get("alpaca", "realtime"),
             rate_per_minute=rates.get("alpaca", 180),

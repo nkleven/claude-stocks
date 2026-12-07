@@ -90,3 +90,12 @@ only.
    paper validation does not guarantee live profitability.
 6. SaaS work (SAAS_READINESS.md §3) only after a legal review of the regulatory
    model.
+
+## Daily scanner milestone: work in progress
+
+The daily US scanner extension is not yet complete. Objective scoring,
+technical snapshots, hypothetical independent risk previews, provider universe
+discovery and audit-model changes are under development. The integrated
+persistence rerun was permission-blocked after a serialization correction.
+The earlier readiness assessment above is a baseline, not evidence that these
+new changes work. See [SCANNER_VALIDATION.md](SCANNER_VALIDATION.md).

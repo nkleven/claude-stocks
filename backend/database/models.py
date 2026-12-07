@@ -1071,7 +1071,16 @@ class MarketRegimeRecord(Base):
 class ScannerRun(Base):
     __tablename__ = "scanner_runs"
     __table_args__ = (
-        CheckConstraint("status IN ('running', 'succeeded', 'failed')", name="valid_status"),
+        CheckConstraint(
+            "status IN ('running', 'succeeded', 'partial', 'failed')", name="valid_status"
+        ),
+        Index(
+            "uq_scanner_running_session",
+            "session_date",
+            unique=True,
+            postgresql_where=text("status = 'running'"),
+            sqlite_where=text("status = 'running'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
@@ -1089,6 +1098,35 @@ class ScannerRun(Base):
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime())
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    claim_key: Mapped[str | None] = mapped_column(String(80), unique=True)
+    audit: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+
+
+class ScannerEvaluation(Base):
+    """Every evaluated security, including rejections and inputs required for replay."""
+
+    __tablename__ = "scanner_evaluations"
+    __table_args__ = (
+        UniqueConstraint("run_id", "symbol"),
+        Index("ix_scanner_evaluations_symbol_run", "symbol", "run_id"),
+    )
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("scanner_runs.id", ondelete="CASCADE"), index=True
+    )
+    symbol: Mapped[str] = mapped_column(String(16))
+    status: Mapped[str] = mapped_column(String(24), index=True)
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSONType)
+
+
+class ScannerSettings(Base):
+    """Versioned scanner-only settings. Independent risk limits are never editable here."""
+
+    __tablename__ = "scanner_settings"
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    config: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    actor: Mapped[str] = mapped_column(String(64))
 
 
 class ScannerCandidate(Base):

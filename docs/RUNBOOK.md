@@ -154,3 +154,14 @@ Never automatic and never part of a deploy or incident fix. Requirements:
 
 Any configuration change voids the authorization. To stop: kill switch on,
 `trading live revoke`, then restart in paper mode.
+
+## Daily scanner branch warning
+
+The daily scanner milestone on this branch is incomplete and must not be
+deployed as a validated full-market scanner. The existing operational commands
+above describe the baseline system, not acceptance of the new changes.
+
+See [DAILY_SCANNER.md](DAILY_SCANNER.md) for the architecture plan and
+[SCANNER_VALIDATION.md](SCANNER_VALIDATION.md) for the exact validation blocker
+and remaining integration work. No scanner path is permitted to enable live
+trading or submit an order.

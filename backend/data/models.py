@@ -182,3 +182,16 @@ class InstrumentInfo:
     is_active: bool = True
     listed_date: date | None = None
     delisted_date: date | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UniverseAsset:
+    """Current reference metadata and read-only account eligibility.
+
+    None means the provider does not establish that fact. In particular,
+    Alpaca's us_equity class does not distinguish common stocks, ETFs or ADRs.
+    """
+
+    instrument: InstrumentInfo
+    tradable: bool | None = None
+    halted: bool | None = None

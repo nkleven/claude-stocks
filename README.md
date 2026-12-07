@@ -109,3 +109,10 @@ frontend/      Next.js + TypeScript dashboard
 docs/          architecture, roadmap, risks, providers, strategies, backtesting, risk engine, ML, setup
 tests/         unit, integration, api
 ```
+
+## Daily scanner development
+
+The next daily US market scanner milestone is **in progress, not complete**.
+See [design and implementation plan](docs/DAILY_SCANNER.md),
+[objective scoring](docs/SCANNER_SCORING.md), and
+[validation evidence and blockers](docs/SCANNER_VALIDATION.md).

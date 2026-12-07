@@ -435,7 +435,8 @@ def test_scanner_and_regime_cannot_reach_orders_or_risk_controls():
     forbidden = (
         "backend.execution",
         "backend.brokerages",
-        "backend.risk",
+        "backend.risk.service",
+        "backend.risk.approval",
         "backend.database.repositories.risk",
         "backend.api",
         "backend.container",
@@ -445,3 +446,4 @@ def test_scanner_and_regime_cannot_reach_orders_or_risk_controls():
     for module in sources:
         bad = {d for d in closure(module) if in_package(d, *forbidden)}
         assert not bad, f"{module} can reach {bad}"
+    assert "backend.risk.engine" in GRAPH["backend.scanner.risk"]

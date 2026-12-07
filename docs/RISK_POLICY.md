@@ -145,3 +145,17 @@ monitor). Severity defaults are in `backend/core/events.py`.
   broker-side trailing order.
 - None of these limits has been exercised against a real brokerage account.
   The broker is simulated in tests. See `PAPER_TRADING_VALIDATION.md`.
+
+## Daily scanner reference-account previews
+
+The daily scanner extension is work in progress. Its risk preview calls the
+pure independent RiskEngine with an explicitly hypothetical empty cash account
+(default reference equity $20,000) and next-session time. It does not read a live
+account, mint an approval, place an order or modify risk limits. Each candidate
+is sized separately; the top-20 list is not an allocatable combined portfolio.
+
+Spread and slippage allowances reduce quantity; actual gaps can exceed modeled
+losses. Stops do not guarantee fill prices. All real account holdings, aggregate
+risk, daily loss, drawdown, controls, current quotes and tradability must pass
+the normal independent execution checks before any separately authorized order.
+See [SCANNER_VALIDATION.md](SCANNER_VALIDATION.md) for incomplete validation.

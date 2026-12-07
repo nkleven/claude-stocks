@@ -600,3 +600,15 @@ re-promoting the previous version.
 | ML library | scikit-learn only (incl. histogram gradient boosting) | one pinned dependency; deterministic; no native GPU stack; artifacts tied to one version |
 | Model artifacts | signed pickles in PostgreSQL | backed up with the registry; HMAC verified before unpickling; no shared file volume |
 | Local sentiment | finance lexicon with negation | transparent and auditable; no model download; replaceable by a transformer behind the same interface |
+
+## Daily scanner extension status
+
+The daily scanner extension reuses the existing strategy, indicator, forecast,
+regime, ingestion and independent risk engines. Proposed reference-account risk
+previews do not mint execution approvals. New `scanner_evaluations` records
+retain full per-symbol input/decision snapshots; append-only `scanner_settings`
+records retain scanner-only configuration revisions.
+
+This integration is **not complete or production-validated**. See
+[DAILY_SCANNER.md](DAILY_SCANNER.md) and
+[SCANNER_VALIDATION.md](SCANNER_VALIDATION.md) before using the branch.

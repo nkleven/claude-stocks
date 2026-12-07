@@ -11,12 +11,20 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 from backend.core.calendar import TradingCalendar
 from backend.core.clock import Clock
 from backend.core.enums import Adjustment, Capability, DataFeedType, StatementType, Timeframe
-from backend.core.errors import CapabilityNotSupportedError, ProviderNotFoundError
-from backend.data.models import Bar, FinancialStatementRecord, InstrumentInfo, NewsItem, Quote
+from backend.core.errors import CapabilityNotSupportedError, ProviderError, ProviderNotFoundError
+from backend.data.models import (
+    Bar,
+    FinancialStatementRecord,
+    InstrumentInfo,
+    NewsItem,
+    Quote,
+    UniverseAsset,
+)
 from backend.data.providers.base import (
     MarketDataProvider,
     from_epoch_ms,
@@ -79,6 +87,58 @@ class PolygonProvider(MarketDataProvider):
             max_retries=max_retries,
         )
         super().__init__(clock=clock, calendar=calendar, latency=latency, http=http)
+        self.base_url = base_url
+
+    def _next_url(self, value: Any, seen: set[str]) -> str | None:
+        if not value:
+            return None
+        if not isinstance(value, str):
+            raise ProviderError(self.name, "invalid pagination URL")
+        url = urljoin(self.base_url, value)
+        target, origin = urlsplit(url), urlsplit(self.base_url)
+        if (
+            (target.scheme, target.netloc) != (origin.scheme, origin.netloc)
+            or target.username
+            or target.password
+        ):
+            raise ProviderError(self.name, "pagination URL outside configured provider")
+        if url in seen:
+            raise ProviderError(self.name, "pagination cycle")
+        seen.add(url)
+        return url
+
+    def list_assets(self) -> list[UniverseAsset]:
+        """Current US common-stock listings; account tradability is unknown."""
+        rows = self._follow(
+            "/v3/reference/tickers",
+            {"market": "stocks", "locale": "us", "type": "CS", "limit": 1000, "sort": "ticker"},
+        )
+        assets: list[UniverseAsset] = []
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("ticker"):
+                raise ProviderError(self.name, "invalid US asset record")
+            if (
+                row.get("market") != "stocks"
+                or row.get("locale") != "us"
+                or row.get("type") != "CS"
+            ):
+                continue
+            if not isinstance(row.get("active"), bool):
+                raise ProviderError(self.name, "unknown US asset activity status")
+            assets.append(
+                UniverseAsset(
+                    instrument=InstrumentInfo(
+                        symbol=row["ticker"],
+                        provider=self.name,
+                        name=row.get("name"),
+                        exchange=row.get("primary_exchange"),
+                        instrument_type="CS",
+                        currency=str(row.get("currency_name") or "usd").upper(),
+                        is_active=row["active"],
+                    )
+                )
+            )
+        return assets
 
     def _follow(self, path: str, params: dict[str, Any] | None) -> list[dict[str, Any]]:
         """Fetch a result list following ``next_url`` pagination."""
@@ -86,14 +146,20 @@ class PolygonProvider(MarketDataProvider):
         results: list[dict[str, Any]] = []
         url: str | None = path
         page_params = params
+        seen = {urljoin(self.base_url, path)}
         for _ in range(_MAX_PAGES):
-            if url is None:
-                break
             data = self.http.get_json(url, page_params)
-            results.extend(data.get("results") or [])
-            url = data.get("next_url")
+            if not isinstance(data, dict) or data.get("status") in {"ERROR", "NOT_AUTHORIZED"}:
+                raise ProviderError(self.name, "invalid paginated response")
+            rows = data.get("results") or []
+            if not isinstance(rows, list):
+                raise ProviderError(self.name, "invalid paginated records")
+            results.extend(rows)
+            url = self._next_url(data.get("next_url"), seen)
+            if url is None:
+                return results
             page_params = None  # next_url already carries the query (without the key)
-        return results
+        raise ProviderError(self.name, "pagination limit exhausted")
 
     def get_bars(
         self,
@@ -121,9 +187,8 @@ class PolygonProvider(MarketDataProvider):
         }
         bars: list[Bar] = []
         url: str | None = path
+        seen = {urljoin(self.base_url, path)}
         for _ in range(_MAX_PAGES):
-            if url is None:
-                break
             data = self.http.get_json(url, params)
             delayed = str(data.get("status", "")).upper() == "DELAYED"
             for r in data.get("results") or []:
@@ -144,9 +209,11 @@ class PolygonProvider(MarketDataProvider):
                         feed_type=DataFeedType.DELAYED if delayed else DataFeedType.HISTORICAL,
                     )
                 )
-            url = data.get("next_url")
+            url = self._next_url(data.get("next_url"), seen)
+            if url is None:
+                return bars
             params = None
-        return bars
+        raise ProviderError(self.name, "pagination limit exhausted")
 
     def get_latest_quote(self, symbol: str) -> Quote:
         assert self.http is not None

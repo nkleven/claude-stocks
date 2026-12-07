@@ -44,6 +44,8 @@ class Listing:
     delisted: bool = False
     market_cap: float | None = None
     sector: str | None = None
+    tradable: bool | None = None
+    halted: bool | None = None
 
 
 @dataclass
@@ -79,6 +81,14 @@ def screen(
     # -- listing ---------------------------------------------------------------------
     if listing.delisted or not listing.is_active:
         reasons.append("inactive_or_delisted")
+    if listing.halted is True:
+        reasons.append("halted")
+    if listing.tradable is False:
+        reasons.append("not_tradable")
+    elif listing.tradable is None:
+        policy(cfg.unknown_tradability, "tradability_unknown")
+    if listing.halted is None:
+        flags.append("halt_status_unknown")
     if listing.instrument_type is None or listing.exchange is None:
         policy(cfg.unknown_listing, "listing_unknown")
     else:
@@ -90,6 +100,27 @@ def screen(
     # -- data ------------------------------------------------------------------------
     if len(bars) == 0:
         reasons.append("no_data")
+        out.eligible = False
+        return out
+    columns = ["open", "high", "low", "close", "volume"]
+    if (
+        not set(columns) <= set(bars.columns)
+        or bars.index.tz is None
+        or not bars.index.is_monotonic_increasing
+        or bars.index.has_duplicates
+    ):
+        reasons.append("invalid_data")
+        out.eligible = False
+        return out
+    values = bars[columns].to_numpy(dtype=float)
+    if (
+        not np.isfinite(values).all()
+        or (values[:, :4] <= 0).any()
+        or (values[:, 4] < 0).any()
+        or (bars["high"] < bars[["open", "close", "low"]].max(axis=1)).any()
+        or (bars["low"] > bars[["open", "close", "high"]].min(axis=1)).any()
+    ):
+        reasons.append("invalid_data")
         out.eligible = False
         return out
     days = [pd.Timestamp(ts).tz_convert("America/New_York").date() for ts in bars.index]
@@ -150,7 +181,7 @@ def screen(
         policy(cfg.unknown_spread, "spread_unknown")
     else:
         m["spread_pct"] = spread_pct
-        if spread_pct > cfg.max_spread_pct:
+        if not math.isfinite(spread_pct) or spread_pct < 0 or spread_pct > cfg.max_spread_pct:
             reasons.append("spread_too_wide")
     m["sessions_to_earnings"] = sessions_to_earnings
     if (

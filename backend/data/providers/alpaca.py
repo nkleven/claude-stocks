@@ -15,7 +15,8 @@ from typing import Any
 from backend.core.calendar import TradingCalendar
 from backend.core.clock import Clock
 from backend.core.enums import Adjustment, Capability, Timeframe
-from backend.data.models import Bar, NewsItem, Quote
+from backend.core.errors import ProviderError
+from backend.data.models import Bar, InstrumentInfo, NewsItem, Quote, UniverseAsset
 from backend.data.providers.base import MarketDataProvider, parse_rfc3339, to_float
 from backend.data.providers.http import ProviderHTTPClient
 
@@ -52,6 +53,8 @@ class AlpacaProvider(MarketDataProvider):
         timeout: float = 30.0,
         max_retries: int = 4,
         http: ProviderHTTPClient | None = None,
+        assets_url: str = "https://paper-api.alpaca.markets",
+        assets_http: ProviderHTTPClient | None = None,
     ):
         http = http or ProviderHTTPClient(
             self.name,
@@ -66,22 +69,78 @@ class AlpacaProvider(MarketDataProvider):
             latency = "delayed"
         super().__init__(clock=clock, calendar=calendar, latency=latency, http=http)
         self.feed = feed
+        self.assets_http = assets_http or ProviderHTTPClient(
+            self.name,
+            assets_url,
+            headers={"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret_key},
+            rate_per_minute=rate_per_minute,
+            timeout=timeout,
+            max_retries=max_retries,
+        )
+
+    def close(self) -> None:
+        super().close()
+        self.assets_http.close()
+
+    def list_assets(self) -> list[UniverseAsset]:
+        """Read paper account asset eligibility with market-data credentials only.
+
+        The assets endpoint is not paginated. us_equity includes ETFs and ADRs;
+        instrument type and halt state remain unknown rather than inferred.
+        """
+        data = self.assets_http.get_json("/v2/assets", {"asset_class": "us_equity"})
+        if not isinstance(data, list):
+            raise ProviderError(self.name, "invalid US assets response")
+        assets: list[UniverseAsset] = []
+        for row in data:
+            if not isinstance(row, dict) or not row.get("symbol"):
+                raise ProviderError(self.name, "invalid US asset record")
+            if row.get("class") != "us_equity":
+                continue
+            status = row.get("status")
+            if status not in {"active", "inactive"}:
+                raise ProviderError(self.name, "unknown US asset activity status")
+            assets.append(
+                UniverseAsset(
+                    instrument=InstrumentInfo(
+                        symbol=row["symbol"],
+                        provider=self.name,
+                        name=row.get("name"),
+                        exchange=row.get("exchange"),
+                        instrument_type=None,
+                        is_active=status == "active",
+                    ),
+                    tradable=row.get("tradable") if isinstance(row.get("tradable"), bool) else None,
+                    halted=None,
+                )
+            )
+        return assets
 
     def _paged(self, path: str, params: dict[str, Any], key: str) -> list[Any]:
         assert self.http is not None
         items: list[Any] = []
         token: str | None = None
+        seen: set[str] = set()
         for _ in range(_MAX_PAGES):
             page_params = dict(params)
             if token:
                 page_params["page_token"] = token
             data = self.http.get_json(path, page_params)
+            if not isinstance(data, dict):
+                raise ProviderError(self.name, "invalid paginated response")
             chunk = data.get(key) or []
+            if not isinstance(chunk, list):
+                raise ProviderError(self.name, "invalid paginated records")
             items.extend(chunk)
             token = data.get("next_page_token")
             if not token:
-                break
-        return items
+                return items
+            if not isinstance(token, str):
+                raise ProviderError(self.name, "invalid pagination token")
+            if token in seen:
+                raise ProviderError(self.name, "pagination cycle")
+            seen.add(token)
+        raise ProviderError(self.name, "pagination limit exhausted")
 
     def get_bars(
         self,
