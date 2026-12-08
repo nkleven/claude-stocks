@@ -9,6 +9,8 @@ export interface Session {
   role: Role;
   username: string;
   expiresAt: string;
+  /** Signed in with a one-time/default password: only /change-password works. */
+  mustChangePassword?: boolean;
 }
 
 export class ApiError extends Error {
@@ -21,6 +23,27 @@ export class ApiError extends Error {
 }
 
 const KEY = "ats.session";
+/** The API's 403 detail while the account must change its password. */
+export const PASSWORD_CHANGE_REQUIRED = "password_change_required";
+
+interface TokenBody {
+  access_token: string;
+  role: Role;
+  expires_at: string;
+  password_change_required?: boolean;
+}
+
+function store(username: string, body: TokenBody): Session {
+  const session: Session = {
+    token: body.access_token,
+    role: body.role,
+    username,
+    expiresAt: body.expires_at,
+    mustChangePassword: Boolean(body.password_change_required),
+  };
+  window.sessionStorage.setItem(KEY, JSON.stringify(session));
+  return session;
+}
 
 export function getSession(): Session | null {
   if (typeof window === "undefined") return null;
@@ -68,14 +91,19 @@ export async function login(username: string, password: string): Promise<Session
   });
   const body = await res.json().catch(() => null);
   if (!res.ok) throw new ApiError(res.status, detail(body, "login failed"));
-  const session: Session = {
-    token: body.access_token,
-    role: body.role,
-    username,
-    expiresAt: body.expires_at,
-  };
-  window.sessionStorage.setItem(KEY, JSON.stringify(session));
-  return session;
+  return store(username, body as TokenBody);
+}
+
+/** Change the signed-in user's password; the API revokes the old token and
+ *  returns a new one, which replaces the stored session. */
+export async function changePassword(currentPassword: string, newPassword: string): Promise<Session> {
+  const session = getSession();
+  if (!session) throw new ApiError(401, "not signed in");
+  const body = await post<TokenBody>("/api/v1/auth/password", {
+    current_password: currentPassword,
+    new_password: newPassword,
+  });
+  return store(session.username, body);
 }
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -90,7 +118,11 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     clearSession();
     window.dispatchEvent(new Event("ats:signed-out"));
   }
-  if (!res.ok) throw new ApiError(res.status, detail(body, `request failed (${res.status})`));
+  const message = detail(body, `request failed (${res.status})`);
+  if (res.status === 403 && message === PASSWORD_CHANGE_REQUIRED) {
+    window.dispatchEvent(new Event("ats:password-change-required"));
+  }
+  if (!res.ok) throw new ApiError(res.status, message);
   return body as T;
 }
 

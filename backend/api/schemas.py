@@ -17,6 +17,15 @@ class TokenResponse(BaseModel):
     expires_at: datetime
     role: Role
     mfa: bool = False
+    # The account signed in with a one-time/default password: every endpoint but
+    # /auth/password, /auth/me and /auth/logout-all answers 403 until it is changed.
+    password_change_required: bool = False
+
+
+class PasswordChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=12, max_length=256)
 
 
 class MfaSetupOut(BaseModel):
@@ -47,6 +56,7 @@ class UserOut(BaseModel):
     created_at: datetime
     last_login_at: datetime | None
     mfa_enabled: bool = False
+    must_change_password: bool = False
 
 
 class UserCreate(BaseModel):

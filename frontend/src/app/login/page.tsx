@@ -15,8 +15,8 @@ export default function LoginPage() {
     setBusy(true);
     setError(undefined);
     try {
-      await login(String(f.get("username")), String(f.get("password")));
-      router.replace("/");
+      const s = await login(String(f.get("username")), String(f.get("password")));
+      router.replace(s.mustChangePassword ? "/change-password" : "/");
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -27,7 +27,7 @@ export default function LoginPage() {
   return (
     <div className="panel" style={{ maxWidth: 360, margin: "10vh auto" }}>
       <h1>ATS dashboard</h1>
-      <p className="muted small">Sign in with an account created by an administrator (<code>ats user create</code>).</p>
+      <p className="muted small">Sign in with an account created by an administrator. On a new install, use the default administrator from <code>docs/SETUP.md</code>; you will be asked to choose a new password.</p>
       <form onSubmit={submit} className="stack">
         <div>
           <label htmlFor="username">Username</label>

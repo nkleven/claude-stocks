@@ -28,10 +28,10 @@ def get_container(request: Request) -> AppContainer:
     return request.app.state.container
 
 
-def get_current_user(
-    token: str = Depends(oauth2_scheme),
-    container: AppContainer = Depends(get_container),
-) -> CurrentUser:
+PASSWORD_CHANGE_REQUIRED = "password_change_required"  # noqa: S105 - error code
+
+
+def _authenticate(token: str, container: AppContainer, *, allow_pending: bool) -> CurrentUser:
     unauthorized = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="invalid or expired credentials",
@@ -50,7 +50,29 @@ def get_current_user(
         user = UserRepository(s).get(claims.subject)
         if user is None or not user.is_active or claims.version != user.token_version:
             raise unauthorized  # revoked: logout everywhere, password change, MFA reset
+        if user.must_change_password and not allow_pending:
+            # Signed in with a one-time/default password: nothing but a password change.
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=PASSWORD_CHANGE_REQUIRED
+            )
         return CurrentUser(user.username, Role(user.role), claims.mfa)
+
+
+def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    container: AppContainer = Depends(get_container),
+) -> CurrentUser:
+    """The signed-in user; refused (403) while they must change their password."""
+    return _authenticate(token, container, allow_pending=False)
+
+
+def get_user_pending_password_change(
+    token: str = Depends(oauth2_scheme),
+    container: AppContainer = Depends(get_container),
+) -> CurrentUser:
+    """Like get_current_user, but also accepts a user who must change their password.
+    Only for /auth/me, /auth/password and /auth/logout-all."""
+    return _authenticate(token, container, allow_pending=True)
 
 
 def require_role(required: Role) -> Callable[..., CurrentUser]:

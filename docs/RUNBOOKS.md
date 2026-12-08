@@ -47,8 +47,10 @@ private access over Tailscale, and updates with `scripts/deploy-nuc.sh`.
    - `alertmanager_smtp_password`: the mail password for Alertmanager.
 4. `cp docker/monitoring/alertmanager.example.yml docker/monitoring/alertmanager.yml`
    and fill in addresses and the mail server.
-5. `ats up -d --build`, then create the first administrator:
-   `ats run --rm api create-user admin --role admin`. Production requires an
+5. `ats up -d --build`, then **at once** sign in at `https://<ATS_DOMAIN>` as the
+   default administrator (`admin` / `ChangeMe-Admin-1!`,
+   [SETUP.md](SETUP.md#first-sign-in-the-default-administrator)) and choose a new
+   password: until then, anyone who reaches the site could. Production requires an
    MFA session for administrator actions (`REQUIRE_ADMIN_MFA=true`): sign in,
    enrol (`POST /api/v1/auth/mfa/setup`, then `/auth/mfa/enable` with a code)
    and sign in again with the code.

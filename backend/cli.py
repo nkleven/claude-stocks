@@ -119,11 +119,26 @@ def _print_result(result) -> None:
 
 @app.command("init-db")
 def init_db() -> None:
-    """Apply database migrations (idempotent)."""
-    from backend.database.session import run_migrations
+    """Apply database migrations (idempotent). On a database with no users, also
+    create the bootstrap administrator (docs/SETUP.md), who must change the default
+    password at first login."""
+    from backend.core.clock import SystemClock
+    from backend.core.security import DEFAULT_ADMIN_USERNAME
+    from backend.database.bootstrap import ensure_default_admin
+    from backend.database.session import Database, run_migrations
 
-    run_migrations(get_settings().database_url)
+    settings = get_settings()
+    run_migrations(settings.database_url)
     typer.echo("database migrated to head")
+    db = Database(settings.database_url)
+    try:
+        if ensure_default_admin(db, SystemClock()):
+            typer.echo(
+                f"created administrator '{DEFAULT_ADMIN_USERNAME}' with the default password "
+                "from docs/SETUP.md; it must be changed at first login"
+            )
+    finally:
+        db.dispose()
 
 
 @app.command("grant-app-role")

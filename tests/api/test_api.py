@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
+from backend.api.schemas import UserOut
 from backend.core.enums import DataFeedType
 from backend.core.errors import ProviderUnavailableError
 from backend.data.models import Quote
@@ -115,7 +116,8 @@ def test_rbac(client):
         json={"username": "newbie", "password": "Str0ng-Passw0rd!", "role": "trader"},
     )
     assert r.status_code == 201 and r.json()["role"] == "trader"
-    assert "password" not in r.text and "hash" not in r.text
+    assert "Str0ng-Passw0rd!" not in r.text and "hash" not in r.text and "argon2" not in r.text
+    assert set(r.json()) <= set(UserOut.model_fields)
 
 
 def test_system_status_shows_paper_mode_and_no_secrets(client):
