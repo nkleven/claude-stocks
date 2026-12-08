@@ -25,6 +25,10 @@ Turning it off requires an administrator, a reason and typing `RESUME TRADING`
 
 ## Deployment
 
+On a home server (an Intel NUC or similar), follow
+[DEPLOYMENT_NUC.md](DEPLOYMENT_NUC.md) instead: it covers the operating system,
+private access over Tailscale, and updates with `scripts/deploy-nuc.sh`.
+
 1. Host: Docker with Compose v2.24 or newer, ports 80 and 443 reachable for the
    certificate, a DNS name pointing at the host.
 2. `cp .env.example .env` and set at least: `POSTGRES_PASSWORD`, `JWT_SECRET` and

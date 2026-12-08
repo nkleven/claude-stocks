@@ -1,0 +1,23 @@
+# Overlay for a home server (e.g. an Intel NUC) reached privately over Tailscale.
+# Use on top of the base and production files:
+#   docker compose --env-file .env -f docker/docker-compose.yml \
+#     -f docker/docker-compose.prod.yml -f docker/docker-compose.nuc.yml --profile trading up -d
+# scripts/deploy-nuc.sh adds this file automatically when NUC_ACCESS=tailscale (the default).
+#
+# Changes from the production overlay:
+#   * Caddy (public TLS on ports 80/443) does not start. Nothing is published to
+#     the router or the LAN, so no port forwarding is needed.
+#   * The dashboard is published on 127.0.0.1:3000 only; `tailscale serve` on the
+#     host puts HTTPS with a valid certificate in front of it, reachable only from
+#     devices on your tailnet. See docs/DEPLOYMENT_NUC.md.
+# Everything else (hardening, least-privilege database role, MFA, backups,
+# monitoring, paper mode) is unchanged.
+services:
+  frontend:
+    ports:
+      - "127.0.0.1:3000:3000"
+
+  caddy:
+    # Opt-in only: start it with --profile public-tls if you later expose the
+    # dashboard to the internet (NUC_ACCESS=public uses the production overlay alone).
+    profiles: ["public-tls"]

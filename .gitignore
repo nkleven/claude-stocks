@@ -40,3 +40,4 @@ dump.rdb
 docker/monitoring/alertmanager.yml
 docker/secrets/
 docker/backups/
+docker/deploy-history.log

@@ -76,6 +76,7 @@ Local development, configuration, the live-trading gate, API overview and operat
 * [Risk policy](docs/RISK_POLICY.md) — limits, regime, exits, halts, emergency procedure
 * [Paper-trading validation](docs/PAPER_TRADING_VALIDATION.md) — criteria, result categories, procedure
 * [Security review](docs/SECURITY_REVIEW.md) — controls, findings, secret inventory
+* [Home server (Intel NUC) deployment](docs/DEPLOYMENT_NUC.md) — start-to-finish setup on one machine, private access over Tailscale, `scripts/deploy-nuc.sh` for updates
 * [Azure deployment](docs/DEPLOYMENT_AZURE.md) — plan and Container Apps templates (not deployed)
 * [SaaS readiness](docs/SAAS_READINESS.md) — tenancy status, operational and regulatory requirements
 
