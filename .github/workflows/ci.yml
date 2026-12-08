@@ -57,14 +57,18 @@ jobs:
         # pg_dump writes settings PostgreSQL 16 rejects. Run the tools from the
         # server's image, as the production backup container does.
         run: |
-          for tool in pg_dump pg_restore psql; do
+          for tool in pg_dump pg_restore psql createdb dropdb; do
             printf '#!/bin/sh\nexec docker run --rm -i --network host -e PGUSER -e PGPASSWORD -e PGHOST -e PGPORT -e PGDATABASE --user "$(id -u):$(id -g)" -v /tmp:/tmp postgres:16 %s "$@"\n' "$tool" \
               | sudo tee "/usr/local/bin/$tool" > /dev/null
             sudo chmod 0755 "/usr/local/bin/$tool"
           done
           pg_dump --version
       - name: Lint
-        run: ruff check .
+        run: |
+          ruff check .
+          ruff format --check .
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck scripts/deploy-nuc.sh scripts/backup-loop.sh scripts/verify-backup.sh
       - name: Tests (SQLite)
         run: pytest -q
       - name: Tests (PostgreSQL + Redis)
@@ -123,10 +127,12 @@ jobs:
         run: >
           ATS_DOMAIN=ats.example.com POSTGRES_PASSWORD=ci APP_DATABASE_PASSWORD=ci-app-password
           docker compose -f docker/docker-compose.yml -f docker/docker-compose.prod.yml
-          --profile trading config -q
+          config -q
       - name: Alert rules and Prometheus config are valid
         run: |
           echo ci-token > /tmp/metrics_token
           docker run --rm -v "$PWD/docker/monitoring:/etc/prometheus" \
             -v /tmp/metrics_token:/run/secrets/metrics_token \
             --entrypoint promtool prom/prometheus:v3.5.0 check config /etc/prometheus/prometheus.yml
+          docker run --rm -v "$PWD/docker/monitoring:/etc/prometheus:ro" \
+            -w /etc/prometheus --entrypoint promtool prom/prometheus:v3.5.0 test rules alerts.test.yml

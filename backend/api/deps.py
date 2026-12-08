@@ -33,7 +33,6 @@ def get_container(request: Request) -> AppContainer:
         return request.app.state.container
     container = request.app.state.paper_runtime.refresh()
     request.app.state.container = container
-    request.app.state.metrics.collector.c = container
     return container
 
 

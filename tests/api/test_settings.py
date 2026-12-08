@@ -54,7 +54,8 @@ def test_api_applies_settings_without_restart_and_preserves_resources_and_keys(c
     assert fresh.vault.decrypt(encrypted, "hot-settings-test") == "test-value"
     assert fresh.ai._key == container.ai._key
     assert fresh.ai.key_persistent == container.ai.key_persistent
-    assert client.app.state.metrics.collector.c is fresh
+    rendered = client.app.state.metrics.render(fresh).decode()
+    assert f'config_sha256="{fresh.trading.sha256[:12]}"' in rendered
     with container.db.session() as s:
         applied = AuditRepository(s).list(action="settings.applied")
         assert len(applied) == 1 and applied[0].actor == "system"

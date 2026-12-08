@@ -214,13 +214,18 @@ while paused; their protective stops stay active.
    For a halt or kill switch, follow [Risk](#10-risk-kill-switch-and-halts).
 2. **What happened today.** Read fills, their strategy/risk explanation and
    operational alerts. Check today's job timeline for failed or missed jobs.
-3. **Daily scanner.** Confirm **Last successful scan** is for the
-   **Last completed session**. Review the top candidates.
-4. **Trading activity → Reconciliations.** The latest run should show status
-   `succeeded` with zero discrepancies.
-5. **Trading activity → Worker runs.** Look for any job with status `failed`
-   and read its error.
-6. **Risk → Recent risk decisions.** See which proposals were rejected and why.
+3. **Reports.** Read the daily digest, including P&L versus SPY, exits, failures
+   and the provisional next watchlist. Weekly/monthly digests summarize the same
+   evidence over their periods. Missing e-mail does not mean nothing happened:
+   reports remain viewable and downloadable here.
+4. **System health, when needed.** Check exact-leader progress, clean account
+   reconciliation, data freshness and job failures. Read an error's explanation
+   and linked runbook rather than repeatedly pressing Start or Resume.
+
+The scanner, Journal and risk decisions provide detail when a trade needs
+investigation; they do not need daily manual approval. Routine host backups
+are automatic on the production stack. Their independent restore checks and
+off-site recovery procedures are in the [host guide](DEPLOYMENT_NUC.md#14-off-site-backups).
 
 ## 5. Autopilot: account at a glance
 

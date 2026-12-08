@@ -111,7 +111,7 @@ The **Autopilot** home page shows paper state and reasoned pause/resume,
 the next job and today's job history, stop-based open risk, current-run
 equity against SPY and plain-language fills and operational alerts.
 Authenticated live updates refresh the dashboard; automatic polling takes
-over if the stream is unavailable. Webhook setup is a subsequent delivery layer.
+over if the stream is unavailable.
 **Positions** shows recorded broker protection and stored daily mini charts.
 The **Journal** explains each trade's scanner/signal/risk/order/exit chain and
 exports a filtered page; archives require explicit selection. **More pages**
@@ -124,6 +124,14 @@ For engineering acceptance without waiting for market sessions, the isolated
 worker against stored history and a simulated account. See
 [replay evidence and limitations](docs/REPLAY.md); it never counts as real paper
 validation.
+
+For a persistent paper host, follow the [NUC deployment guide](docs/DEPLOYMENT_NUC.md).
+The production stack runs encrypted backups at startup and nightly at 07:00 UTC,
+checks each by restoring into an owned scratch database, and exposes backup health.
+Independent Prometheus rules cover exact-leader stalls, repeated job failures and
+broker outages; import the private Grafana dashboard in `docker/monitoring`.
+Host provisioning, off-site recovery and external notification delivery still require
+operator acceptance; local replay is not a real paper-trading track record.
 
 Local development, configuration, the live-trading gate, API overview and operations:
 [docs/SETUP.md](docs/SETUP.md).

@@ -7,12 +7,13 @@ Operating procedures for the production deployment
 assume this alias, run from the repository root:
 
 ```bash
-alias ats='docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.prod.yml --profile trading'
+alias ats='docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.prod.yml'
 # CLI inside the API container:  ats exec api trading <command>
 ```
 
-**First rule in any incident: if in doubt, turn the kill switch on.** It blocks
-every new entry at once; protective stops already at the broker keep working.
+**First rule in any incident: if in doubt, turn the kill switch on in Risk.**
+It blocks every new order, including closes; protective stops already at the
+broker keep working. If the browser is unavailable, the host operator can use:
 
 ```bash
 ats exec api trading risk kill-switch on --reason "what happened"
@@ -37,8 +38,10 @@ private access over Tailscale, and updates with `scripts/deploy-nuc.sh`.
    `CREDENTIAL_ENCRYPTION_KEYS` (a Fernet key, see `.env.example`),
    `APP_DATABASE_PASSWORD` (URL-safe, e.g. `secrets.token_hex(24)`; the api and
    worker connect with it as the least-privilege role `trading_app`),
-   `ENVIRONMENT=production`, `ATS_DOMAIN`, `METRICS_TOKEN`, `BROKER` and its
-   paper keys, `SMTP_*` and `NOTIFY_EMAIL_TO`. Keep `.env` mode `0600`.
+   `ENVIRONMENT=production`, `ATS_DOMAIN`, `METRICS_TOKEN` and
+   `BROKER=simulated` or `none`. Keep `.env` mode `0600`. Connect paper broker,
+   providers and application SMTP/webhook credentials through Setup/Connections,
+   not `.env`; they are encrypted in the vault.
 3. Secrets read from files (`docker/secrets/`, git-ignored; readable by the
    container users, e.g. mode `0444` on a host only you log into):
    - `metrics_token`: the same value as `METRICS_TOKEN`;
@@ -50,12 +53,11 @@ private access over Tailscale, and updates with `scripts/deploy-nuc.sh`.
 5. `ats up -d --build`, then **at once** sign in at `https://<ATS_DOMAIN>` as the
    default administrator (`admin` / `ChangeMe-Admin-1!`,
    [SETUP.md](SETUP.md#first-sign-in-the-default-administrator)) and choose a new
-   password: until then, anyone who reaches the site could. Production requires an
-   MFA session for administrator actions (`REQUIRE_ADMIN_MFA=true`): sign in,
-   enrol (`POST /api/v1/auth/mfa/setup`, then `/auth/mfa/enable` with a code)
-   and sign in again with the code.
-6. Check: `https://<ATS_DOMAIN>` (sign in), `ats exec api trading config-check`,
-   `ats exec api trading notify test`, `ats logs backup` (first backup written),
+   password: until then, anyone who reaches the site could. Complete `/setup`,
+   enroll mandatory production MFA and save recovery codes. Review the paper
+   account, settings and strategies, then Start autopilot.
+6. Check Home/System health and send a notification test in Connections;
+   check `ats logs backup` (encrypted archive restored successfully),
    and that Prometheus shows the target up
    (`ats exec prometheus wget -qO- localhost:9090/api/v1/targets`).
 
@@ -79,12 +81,21 @@ taken in step 2 (migrations are not run backwards automatically), start again.
 
 ## Backups and restore
 
-Backups run in the `backup` service at start and every `BACKUP_INTERVAL_HOURS`
-(default 24) into `BACKUP_HOST_DIR` (default `docker/backups`), encrypted with the
+Backups run in the `backup` service at start and nightly at **07:00 UTC**
+(02:00/03:00 New York across DST) into `BACKUP_HOST_DIR` (default `docker/backups`), encrypted with the
 passphrase, each with a `.sha256` file; archives older than `BACKUP_KEEP_DAYS`
 (default 14) are deleted. Each archive holds the database dump (including
 trained models, which are stored in the database), the simulated broker's
 account file and a manifest of checksums.
+
+Every archive is restore-checked in a uniquely created, owned scratch database
+before the last-verified marker advances. Core tables/migration are queried;
+the database is then dropped and a system audit records the outcome. No app or
+broker runs against that database. Failures are explicit and retry in five
+minutes; container health requires a successful verification within 25 hours.
+Provide capacity for the extra database. Verification does not prove off-site
+delivery, recovered encryption keys, usable artifacts or a cross-store atomic
+SQL/simulated-account snapshot.
 
 Restore with the same PostgreSQL major version or newer than the one that made
 the dump: `restore.sh` refuses an archive made by a newer `pg_dump` than the
@@ -93,14 +104,14 @@ target server (such dumps contain settings the older server rejects).
 **Copy backups off the host** (e.g. a nightly `rsync`/object-storage sync of
 `BACKUP_HOST_DIR`). A backup on the same disk does not survive the disk.
 
-**Test a restore** at least monthly, into a scratch database, not production:
+To repeat the automated isolated check manually:
 
 ```bash
-ats exec postgres createdb -U trading restore_check
-ats exec -e DATABASE_URL=postgresql://trading:$POSTGRES_PASSWORD@postgres:5432/restore_check \
-  backup restore.sh /backups/<archive>.tar.gpg --yes
-ats exec postgres dropdb -U trading restore_check
+ats exec backup verify-backup.sh /backups/<archive>.tar.gpg
 ```
+
+Also test off-host recovery and key custody monthly; never use production as
+the target of a practice restore.
 
 **Restore production** (data loss since the backup is permanent; journal state
 after the backup must be reconciled with the broker):
@@ -115,6 +126,14 @@ after the backup must be reconciled with the broker):
    [Reconciliation discrepancies](#reconciliation-discrepancies)), then
    `ats start worker` and turn the kill switch off.
 
+For simulated accounts, `restore.sh` deliberately does not overwrite the live
+account file. With all application processes stopped, use `RESTORE_FILES_DIR`
+to extract the archived file to a separate directory, then have the host
+operator restore it into the appdata volume with the application's ownership
+and mode `0600`. Keep the old file for rollback. SQL and that file are not
+atomically snapshotted: reconcile and investigate discrepancies before any
+resume. Restoring SQL never rolls back the external Alpaca paper account.
+
 ## Kill switch and halts
 
 * **Kill switch on** (alert `ATSKillSwitchActive`): someone turned it on. The
@@ -122,15 +141,17 @@ after the backup must be reconciled with the broker):
   until the cause is understood.
 * **Automatic halt** (alert `ATSTradingHalted`, e-mail `risk_breach`): the daily
   loss or drawdown limit was reached. New entries are blocked; exits work.
-  Check the account (`trading trade account`), the trades of the day and whether
-  the loss is real (not a bad price or a broker glitch). Only an administrator
-  can reset it (`trading risk reset-halt` or the Risk page), with a reason.
-  Limits are not changed to make a halt go away: a limit change is a config
-  edit, reviewed and restarted, and recorded by its config hash.
+  Check Home/Journal and whether the loss is real, not a bad price or broker glitch.
+  Paper daily-loss halts may clear next session only after clean pre-open/current
+  checks; drawdown still requires an administrator on Risk with a reason.
+  Limits are never raised to make a halt go away. Tighten-only Settings changes
+  are reviewed, versioned and recorded by their applied config hash.
 
 ## Broker unavailable
 
-Alert `ATSReconciliationFailing`, e-mail `broker_failure`.
+Alerts `ATSBrokerOutage` / `ATSReconciliationFailing`, notification `broker_failure`.
+The paper worker pauses entries automatically and recovers only after broker
+health and a clean reconciliation; manual pauses remain intact.
 
 1. Check the broker's status page and `ats logs worker --tail 100`.
 2. Protective stops live at the broker, so open positions stay protected while
@@ -171,25 +192,33 @@ needs to be restored.
 
 ## API or worker down
 
-Alerts `ATSApiDown`, `ATSWorkerStalled`, `ATSHighErrorRate`.
+Alerts `ATSApiDown`, `ATSWorkerStalled`, `ATSRepeatedJobFailures`,
+`ATSMetricsIncomplete`, `ATSHighErrorRate`.
 `ats ps`, `ats logs api|worker --tail 200`. Common causes: a configuration error
 at startup (the message names the setting), the database or Redis (above), the
-memory limit (`docker inspect` shows `OOMKilled`). `ATSWorkerStalled` also fires
-on exchange holidays; silence it in Alertmanager for those days.
+memory limit (`docker inspect` shows `OOMKilled`). `ATSWorkerStalled` requires
+an expected connected/setup-complete worker and missing fresh exact-lease
+progress; it does not guess market hours or require holiday silences.
+Unknown/stale broker circuits are not published as healthy. Missing series
+and scrape-probe errors need investigation, not a zero-value assumption.
+Import `docker/monitoring/autopilot-dashboard.json` into private Grafana for
+state, lease progress, last-cycle duration, current-run order states, freshness,
+job failures, broker suspension and clean reconciliation fraction. These order
+states are gauges, not counters; the latency is not a p95.
 
 ## Notifications failing
 
 Alert `ATSNotificationsFailing`; dashboard Activity → Notifications shows
-`failed` with the SMTP error. `trading notify status` shows whether delivery is
-paused (circuit open, retried after 5 minutes). Fix the mail settings, restart
-the API and worker, and `trading notify test`. Events were still stored and
-logged while mail was down; review them on the dashboard.
+`failed` with the delivery error. Inspect the e-mail/webhook destination and
+routing in Connections/Settings and send a test; no app restart is needed.
+Events remain stored while external delivery is down; read Reports and Activity.
 
 ## Suspected credential leak
 
 1. Kill switch on.
 2. Rotate at the source: broker keys (Alpaca dashboard), data-provider keys,
-   SMTP password. Put the new values in `.env` / `docker/secrets/`.
+   SMTP password. Replace application secrets in Connections (vault); replace
+   infrastructure-only secrets in their host files.
 3. `JWT_SECRET`: rotating it signs every user out. `METRICS_TOKEN`: update
    `docker/secrets/metrics_token` too.
 4. `MODEL_SIGNING_KEY`: rotating it makes stored models unloadable (they are

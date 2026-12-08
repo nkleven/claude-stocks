@@ -1,0 +1,52 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - name: Holiday with fresh progress and unconfigured fresh install do not alert
+    interval: 1m
+    input_series:
+      - series: 'ats_worker_expected{job="ats-api",instance="holiday"}'
+        values: '1+0x10'
+      - series: 'ats_worker_heartbeat_healthy{job="ats-api",instance="holiday"}'
+        values: '1+0x10'
+      - series: 'ats_worker_expected{job="ats-api",instance="setup"}'
+        values: '0+0x10'
+      - series: 'ats_worker_heartbeat_healthy{job="ats-api",instance="setup"}'
+        values: '0+0x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ATSWorkerStalled
+        exp_alerts: []
+  - name: Exact lease stall, repeated failures and broker suspension alert
+    interval: 1m
+    input_series:
+      - series: 'ats_worker_expected{job="ats-api",instance="paper"}'
+        values: '1+0x10'
+      - series: 'ats_worker_heartbeat_healthy{job="ats-api",instance="paper"}'
+        values: '0+0x10'
+      - series: 'ats_worker_job_failures_last_hour{job="ats-api",instance="paper",kind="ingestion"}'
+        values: '3+0x10'
+      - series: 'ats_broker_entries_suspended{job="ats-api",instance="paper"}'
+        values: '1+0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ATSWorkerStalled
+        exp_alerts:
+          - exp_labels: {job: ats-api, instance: paper, severity: critical}
+            exp_annotations:
+              summary: "Expected paper worker has no fresh progress from its exact leader lease"
+              runbook: "docs/RUNBOOKS.md#api-or-worker-down"
+      - eval_time: 5m
+        alertname: ATSRepeatedJobFailures
+        exp_alerts:
+          - exp_labels: {job: ats-api, instance: paper, kind: ingestion, severity: critical}
+            exp_annotations:
+              summary: "At least three ingestion jobs failed or partially failed in the last hour"
+              runbook: "docs/RUNBOOKS.md#api-or-worker-down"
+      - eval_time: 5m
+        alertname: ATSBrokerOutage
+        exp_alerts:
+          - exp_labels: {job: ats-api, instance: paper, severity: critical}
+            exp_annotations:
+              summary: "Paper broker recovery has paused entries or opened its circuit"
+              runbook: "docs/RUNBOOKS.md#broker-unavailable"

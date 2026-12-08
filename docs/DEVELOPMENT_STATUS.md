@@ -6,6 +6,12 @@ based on the code and on tests run in this environment. A feature is called
 that depends on an outside system this environment cannot reach is called
 *unverified*.
 
+**Paper autopilot update, 2026-12-08:** all thirteen implementation layers are
+complete. Current verification and remaining external acceptance are recorded
+in [the final delivery section](#deployment-monitoring-and-final-acceptance-delivery-layer-13).
+Sections 1-6 retain the original assessment snapshot; the chronological
+increment sections below describe the subsequent changes.
+
 ## 1. Verdict
 
 | Use | Ready? | Why |
@@ -699,3 +705,62 @@ on this layer with model research left at its default off; the synthetic suite
 test separately exercises opted-in training. Still **0 verified real paper trades**, no real-data model training
 and no external delivery/hosted-CI acceptance. Deployment/monitoring and final
 full-suite acceptance remain.
+
+### Deployment, monitoring and final acceptance (delivery layer 13)
+
+The NUC deployment path now accepts a safely waiting unconfigured paper worker,
+refuses non-paper deployment, waits for worker health, and directs first use to
+the browser wizard. Pre-deploy encrypted backups must pass an isolated restore
+before builds. The checker can stream into an older backup image and verify an
+actual downgraded pre-vault schema; child commands cannot consume the streamed
+script and accidentally skip verification.
+
+Production backups run at startup and nightly at **07:00 UTC**, with five-minute
+failure retries, uniquely owned scratch-database restore checks, cleanup,
+system audits and a last-success health marker. New automation refuses live
+mode. A real read-only-root, capability-dropped, non-root backup container
+encrypted and restored the database successfully, included a private simulated
+account fixture and became healthy. Backend base-image user creation was checked
+against the backup UID for private-file compatibility. These are isolated local checks, not a
+deployed-host disaster-recovery drill.
+
+Stored-only paper metrics cover effective state, exact fresh leader progress,
+active-run jobs/orders, last completed cycle duration, daily symbol freshness,
+broker suspension/circuit and reconciliation quality. Scrapes capture the
+current hot runtime without mutating a shared collector; probe-error counters
+remain monotonic. An architecture rule prevents the new projection from
+reaching execution/risk authority. Private Grafana JSON and independent alerts
+cover stalls, repeated failures, broker outages and incomplete scrapes without
+guessing UTC market hours or requiring holiday silences.
+
+| Final check | Verified result |
+|---|---|
+| Full backend, SQLite | **1,377 passed, 13 skipped**; skips require PostgreSQL row locks/roles/RLS, PostgreSQL backup tools or Redis |
+| Full backend, PostgreSQL 16 + Redis 7 | **1,390 passed, 0 skipped** |
+| Replay/chaos acceptance | Both full suites include the **two 60-session clean/combined-chaos cases**, with nonzero approved orders/closed trades, no duplicates/unprotected positions and settled reconciliation |
+| Focused final PostgreSQL backup/metrics/autopilot selection | **33 passed**, including legacy-schema stdin bootstrap, wrong passphrase/failure cleanup, health marker and live refusal |
+| Frontend Vitest / TypeScript / production build | **86 passed** / clean / passed |
+| Production-browser setup/operator journey | **1 passed**, `--trace off`; isolated simulator, not Alpaca |
+| Prometheus | Config and **15 alert rules** valid; rule fixtures for fresh holiday/setup and actual stalls/failures/outages passed |
+| Docker/Compose and shell | Hardened backup-image smoke passed; all three worker stacks rendered; ShellCheck passed |
+| Alembic | PostgreSQL ORM check clean at head **0025**; both full suites exercise migration round trips |
+| Ruff / formatting / dependency audits | Clean; `pip-audit` found no known vulnerabilities (local editable project excluded); `npm audit` reported zero |
+
+The first full runs exposed an outdated API assertion that omitted the new
+model-maintenance job. It was corrected and **both complete suites were rerun
+successfully**. The final layer adds five collected backend cases over layer 12;
+frontend changes were already exercised in the earlier UI increments.
+README, the browser daily routine, NUC provisioning/recovery and runbooks now
+describe setup, Home, digests and reasoned recovery instead of routine CLI/YAML
+operations. No schema change is introduced in this layer; head remains **0025**.
+
+**External acceptance is still open:** no fresh deployed NUC/Tailscale/TLS run,
+timed non-developer setup, real e-mail/webhook acceptance, off-site recovery/key
+custody drill, external accessibility/security audit or hosted-CI execution is
+claimed. GitHub reported no checks on the preceding layer at publication
+preflight. SQL and the simulated-account file are not a cross-store atomic
+snapshot; recovery requires clean reconciliation before resume. Weekly model
+research was default off during replay and is separately tested on synthetic
+data. There are still **0 verified real paper trades**, no real-data model
+training and no evidence of profitability. The existing live gate and sealed
+risk engine remain unchanged.

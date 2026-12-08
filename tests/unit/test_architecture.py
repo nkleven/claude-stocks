@@ -214,6 +214,7 @@ def test_strategy_code_cannot_reach_a_broker_or_the_risk_controls():
         "backend.execution.overview",
         "backend.execution.operator_records",
         "backend.execution.operator_health",
+        "backend.execution.operator_metrics",
         "backend.execution.digest",
     ],
 )

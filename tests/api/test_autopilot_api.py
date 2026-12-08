@@ -55,6 +55,7 @@ def test_status_requires_login_and_is_read_only(sim, db):
         "news",
         "earnings",
         "instruments",
+        "model_maintenance",
     }
     assert rows(db, AutopilotState) == []
     c.trader.run_cycle()

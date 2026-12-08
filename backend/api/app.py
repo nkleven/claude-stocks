@@ -61,7 +61,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         c = container or AppContainer.build(get_settings())
         app.state.container = c
         app.state.paper_runtime = PaperRuntime(c)
-        app.state.metrics = Metrics(c)
+        app.state.metrics = Metrics()
         if owned:
             init_error_reporting(c.settings, "api")
             c.record_startup("api")
@@ -85,7 +85,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     if container is not None:
         app.state.container = container
         app.state.paper_runtime = PaperRuntime(container)
-        app.state.metrics = Metrics(container)
+        app.state.metrics = Metrics()
 
     origins = container.settings.cors_origins if container else get_settings().cors_origins
     if origins:
