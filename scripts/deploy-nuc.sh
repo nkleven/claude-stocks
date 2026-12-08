@@ -138,7 +138,7 @@ COMPOSE+=(--profile trading)
 
 broker=$(env_value BROKER)
 [[ -n $broker && $broker != none ]] \
-  || warn "BROKER is '${broker:-none}': the worker runs but places no paper orders"
+  || die "the worker does not start with BROKER=${broker:-none}: set BROKER=simulated or BROKER=alpaca in .env"
 printf 'Access: %s | Broker: %s | Trading mode: %s | Live enabled: %s\n' \
   "$NUC_ACCESS" "${broker:-none}" "$(env_value TRADING_MODE)" "$(env_value LIVE_TRADING_ENABLED)"
 

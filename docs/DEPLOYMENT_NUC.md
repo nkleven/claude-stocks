@@ -261,17 +261,19 @@ set_env CREDENTIAL_ENCRYPTION_KEYS "$(python3 -c 'import base64,os; print(base64
 set_env REQUIRE_ADMIN_MFA true
 set_env TRADING_MODE paper
 set_env LIVE_TRADING_ENABLED false
-set_env BROKER none
+set_env BROKER simulated
 ```
 
-`BROKER=none` is deliberate for the first start: the system comes up, but the
-worker places no orders until you have checked everything (step 13).
+`BROKER=simulated` is deliberate for the first start. It is a paper broker
+built into the system: no account or keys, and no orders leave the NUC. You
+switch to the Alpaca paper account in step 13, once everything checks out. (The
+worker refuses to start with `BROKER=none`.)
 
 Now open `.env` (`nano .env`) and fill in the rest by hand:
 
 | Setting | Value |
 |---|---|
-| `ALPACA_API_KEY_ID`, `ALPACA_API_SECRET_KEY` | From <https://app.alpaca.markets>: switch to the **Paper** account and generate API keys. These keys serve both market data and the paper account. Leave `ALPACA_DATA_FEED=iex` (free). |
+| `ALPACA_API_KEY_ID`, `ALPACA_API_SECRET_KEY` | From <https://app.alpaca.markets>: switch to the **Paper** account and generate API keys. These keys serve both market data and, from step 13, the paper account. Leave `ALPACA_DATA_FEED=iex` (free). |
 | `POLYGON_API_KEY`, `FINNHUB_API_KEY`, `ALPHA_VANTAGE_API_KEY` | Optional extra providers ([DATA_PROVIDERS.md](DATA_PROVIDERS.md)). Leave empty if you have none. |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM` | The mail account that sends notifications. With most providers this is an app password, not your normal password. |
 | `NOTIFY_EMAIL_TO` | Where notifications go (comma-separated). |
@@ -482,7 +484,8 @@ even on paper.
 
 ## 13. Start paper trading
 
-When the data, models and checks look right, connect the Alpaca paper account:
+When the data, models and checks look right, switch from the simulated broker
+to the Alpaca paper account:
 
 ```bash
 cd ~/claude-stocks && sed -i 's|^BROKER=.*|BROKER=alpaca|' .env
@@ -501,8 +504,9 @@ ats exec api trading trade reconcile
 ```
 
 Compose recreates the containers with the new setting. `trade account` should
-show the Alpaca **paper** account, and `trade reconcile` should report no
-differences. Watch the worker during the next trading session:
+show the Alpaca **paper** account. `trade reconcile` compares the system's
+order journal with the broker and places nothing: review any difference it
+reports (orders from the simulated period exist only in the journal). Watch the worker during the next trading session:
 
 ```bash
 ats logs -f worker
