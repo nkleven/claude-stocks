@@ -1345,6 +1345,7 @@ def worker_run(
             monitor=c.monitor,
             reload_config=runtime.refresh,
             allow_unconfigured_paper=c.settings.trading_mode is TradingMode.PAPER,
+            ai=c.ai,
         )
         if c.settings.trading_mode is TradingMode.PAPER:
             from backend.execution.recovery import PaperDataRecovery

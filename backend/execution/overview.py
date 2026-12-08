@@ -338,6 +338,10 @@ class OperatorOverview:
             slots["market_analysis", ingest] = max(ingest, self.calendar.session(day).close)
             report = self.schedule.at(day, self.trading.config.schedule.daily_report_time)
             slots["daily_report", report] = report
+            if self.trading.config.ai.weekly_maintenance_enabled:
+                weekly_slot = self.schedule.maintenance_slot(day)
+                if self.schedule.ready_at("model_maintenance", weekly_slot) is not None:
+                    slots["model_maintenance", weekly_slot] = self.schedule.maintenance_ready(day)
         attempts: dict[tuple[str, datetime], list[WorkerRun]] = {}
         slots = {key: at for key, at in slots.items() if at >= not_before}
         for row in runs:

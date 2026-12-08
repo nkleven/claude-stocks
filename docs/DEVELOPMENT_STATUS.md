@@ -664,3 +664,38 @@ UI tests verify secret input clearing, channel-specific acceptance and
 stale-download refusal. No real third-party webhook/SMTP acceptance or
 hosted CI was verified. Still **0 verified real paper trades**. Remaining:
 opt-in model lifecycle, deployment/monitoring and final full-suite acceptance.
+
+### Opt-in advisory model lifecycle (delivery layer 12)
+
+Default-off weekly paper research trains the configured 2/5/10-session suite
+from fresh stored data after ingestion and reports. Versions remain challengers.
+An independent default-off promotion opt-in requires a human-established champion,
+persistent signing, real recognized market-provider provenance, passed calibrated
+classification validation, matching training/comparison fingerprints, adequate
+purged out-of-sample folds/rows, strictly better ECE and Brier score, sufficient
+champion monitoring and no drift alerts. Approval and replacement share the
+family-lock transaction; an audit failure rolls everything back. Regression,
+synthetic, CSV and unknown-source models cannot be promoted automatically.
+
+Reviewed hot settings expose the opt-ins and tighten-only improvement margin.
+AI analysis offers evidence/history, reasoned manual paper decisions and one-click
+expected-champion rollback. Every new write path refuses live/unknown mode.
+Migration **0025** widens worker job kinds and refuses destructive evidence loss
+on downgrade. Architecture tests prohibit the maintenance import closure from
+reaching brokers, risk controls or execution authority.
+
+Focused model/worker/settings/API/architecture selection: **209 passed on SQLite
+and 209 on PostgreSQL/Redis**, including migration downgrade/upgrade/ORM checks,
+live refusal before artifact access, evidence boundaries, transaction rollback,
+stale review and holiday/DST/weekly-slot checks. Real purged computation trains
+all **12 synthetic suite models** and confirms none is automatically promoted.
+Invented registry-policy fixtures exercise a successful guarded state transition;
+they are not real-market training or performance evidence.
+
+Frontend: **86 tests**, TypeScript, production build and the production-browser
+setup/operator journey with `--trace off` passed. No new full-suite result is
+claimed here. Both **60-session clean and combined-chaos replay cases passed**
+on this layer with model research left at its default off; the synthetic suite
+test separately exercises opted-in training. Still **0 verified real paper trades**, no real-data model training
+and no external delivery/hosted-CI acceptance. Deployment/monitoring and final
+full-suite acceptance remain.

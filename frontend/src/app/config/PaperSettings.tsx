@@ -24,6 +24,7 @@ export const RISK_FIELDS = [
 type RiskField = typeof RISK_FIELDS[number][0];
 type Risk = Record<RiskField, number>;
 interface Config {
+  ai: { weekly_maintenance_enabled: boolean; auto_promote_in_paper: boolean; paper_promotion_margin: number };
   risk: Risk;
   schedule: { trading_window_start: string; trading_window_end: string };
   autopilot: {
@@ -56,6 +57,7 @@ interface Runs {
 
 function patch(config: Config) {
   return {
+    ai: config.ai,
     risk: Object.fromEntries(RISK_FIELDS.map(([key]) => [key, config.risk[key]])),
     schedule: {
       trading_window_start: config.schedule.trading_window_start,
@@ -180,6 +182,15 @@ export function SettingsEditor({ state, profiles, saved, reload }: {
               </div>}
             </div>;
           })}
+        </Panel>
+        <Panel title="Advisory model lifecycle (paper only)">
+          <p>Off by default. Weekly research trains the 2/5/10-session suite after ingestion and reports. Models remain challengers; none can place orders or relax risk limits.</p>
+          <label className="row"><input type="checkbox" checked={draft.ai.weekly_maintenance_enabled} onChange={(e) => change({ ...draft, ai: { ...draft.ai, weekly_maintenance_enabled: e.target.checked, auto_promote_in_paper: e.target.checked && draft.ai.auto_promote_in_paper } })} />Enable weekly paper model research</label>
+          <label className="row"><input type="checkbox" disabled={!draft.ai.weekly_maintenance_enabled} checked={draft.ai.auto_promote_in_paper} onChange={(e) => change({ ...draft, ai: { ...draft.ai, auto_promote_in_paper: e.target.checked } })} />Opt in to automatic paper promotion</label>
+          <label>Minimum improvement in both calibration error and Brier score (%)
+            <input type="number" required step="any" min={state.defaults.ai.paper_promotion_margin * 100} max={50} value={draft.ai.paper_promotion_margin * 100} onChange={(e) => change({ ...draft, ai: { ...draft.ai, paper_promotion_margin: e.target.valueAsNumber / 100 } })} />
+          </label>
+          <p className="small muted">Improvement must exceed this margin on identical purged out-of-sample folds, with real data, persistent signing, adequate champion monitoring and no drift alerts. An administrator must establish the first champion. Regression models remain for human review because probability calibration and Brier score do not apply. Turning research off also turns automatic promotion off. Review and rollback are on <a href="/ai">AI analysis</a>.</p>
         </Panel>
         <Panel title="Session and autopilot">
           <div className="grid settings-fields">

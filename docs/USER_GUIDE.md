@@ -408,8 +408,28 @@ The result shows:
 
 If the model list is empty, no model has been trained or promoted to production.
 Missing model advice never becomes a made-up prediction and does not bypass
-strategy or risk checks. Automated, opt-in paper model maintenance is a later
-delivery layer; current manual research is described in [ML.md](ML.md).
+strategy or risk checks. In **Settings**, optional **weekly paper model research**
+trains the 2/5/10-session suite from fresh stored data after ingestion and reports.
+It is off by default. Every trained version starts as a challenger; missing data
+is reported, not invented. The job runs after the first session of each week
+(normally 18:15 New York time), or catches up after a later completed ingestion.
+
+**Automatic paper promotion** is a separate, default-off opt-in. It requires a
+human-established champion, real recognized market-provider provenance (CSV and
+unknown sources require human review), persistent artifact signing, passed
+validation, identical purged out-of-sample comparison data, and improvements
+**beyond** the configured margin in both calibration error and Brier score.
+The champion needs enough resolved monitoring observations; neither model may
+have a drift alert. Regression models remain challengers for human review because
+probability calibration and Brier score do not apply to them.
+
+An administrator can **Review** a model's validation, comparison and history,
+give a reason, approve a validated challenger, and promote it only after a won
+comparison. **Restore previous paper champion** is a one-click, audited rollback
+of the reviewed champion; a stale selection is refused. Paper controls refuse live
+mode. All model outputs stay advisory; promotion cannot change any risk limit.
+System health and the audit log explain skipped training or refused promotion.
+Advanced research details remain in [ML.md](ML.md).
 
 ### Models and events
 
@@ -616,7 +636,7 @@ The paper dashboard deliberately does not offer:
 | Change trading mode | Not available in the paper settings editor |
 | Discretionary buy/sell buttons or raised risk ceilings | Not available |
 | Same-account broker key rotation while positions are open | Not supported by the flat-account connection activation flow |
-| Unattended model promotion | Subsequent delivery layer; default-off promotion remains off |
+| Unrestricted model promotion | Not available. Optional paper promotion has strict evidence gates; it cannot establish the first champion or promote regression/unknown-source models automatically |
 
 ### Read and recover from the browser
 

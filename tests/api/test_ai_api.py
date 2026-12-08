@@ -6,6 +6,7 @@ Validation is configured to accept synthetic data here; production must not.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 
 import httpx
@@ -16,7 +17,7 @@ from fastapi.testclient import TestClient
 from backend.api.app import create_app
 from backend.container import AppContainer
 from backend.core.config import load_settings
-from backend.core.enums import Role
+from backend.core.enums import Role, TradingMode
 from backend.core.jobs import JobManager
 from backend.core.security import hash_password
 from backend.data.models import NewsItem
@@ -30,6 +31,38 @@ from tests.integration.test_ai_text import SUBMISSIONS
 
 LAST = date(2024, 7, 10)
 CONFIRM = {"reason": "validation reviewed", "confirm": True}
+
+
+@pytest.mark.parametrize("mode", ["paper", "live"])
+def test_new_paper_model_controls_refuse_live_and_enforce_roles(db, clock, cache, provider, mode):
+    container = build(db, clock, cache, provider)
+    if mode == "live":
+        # Test the router defense without authorizing live settings or constructing a live broker.
+        container = replace(
+            container,
+            settings=container.settings.model_copy(
+                update={"trading_mode": TradingMode.LIVE},
+            ),
+        )
+        container.ai.mode = TradingMode.LIVE
+    with TestClient(create_app(container)) as client:
+        admin, viewer = token(client, "admin"), token(client, "viewer")
+        for action in ("approve", "promote", "compare", "rollback"):
+            path = (
+                "/api/v1/ai/paper/families/missing/rollback"
+                if action == "rollback"
+                else f"/api/v1/ai/paper/models/123/{action}"
+            )
+            body = (
+                {**CONFIRM, "expected_model_id": 123}
+                if action == "rollback"
+                else None
+                if action == "compare"
+                else CONFIRM
+            )
+            assert client.post(path, headers=viewer, json=body).status_code == 403
+            result = client.post(path, headers=admin, json=body)
+            assert result.status_code in ((403,) if mode == "live" else (404, 409)), result.text
 
 
 def build(db, clock, cache, provider, trading=None, **settings) -> AppContainer:

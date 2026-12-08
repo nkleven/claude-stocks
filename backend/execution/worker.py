@@ -40,6 +40,7 @@ from backend.database.repositories.paper_runs import active_run_id
 from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.trading import WorkerRunRepository
 from backend.database.session import Database
+from backend.execution.model_maintenance import PaperModelMaintenance
 from backend.execution.operator_health import publish_worker_progress
 from backend.execution.recovery import PaperDataRecovery
 from backend.execution.reports import (
@@ -53,6 +54,7 @@ from backend.execution.schedule import RETRY_AFTER, WorkerSchedule
 from backend.execution.service import TradingService
 
 if TYPE_CHECKING:
+    from backend.ai.service import AIService
     from backend.container import AppContainer
 
 log = get_logger(__name__)
@@ -79,6 +81,7 @@ class TradingWorker:
         recovery: PaperDataRecovery | None = None,
         reload_config: Callable[[], AppContainer] | None = None,
         allow_unconfigured_paper: bool = False,
+        ai: AIService | None = None,
     ):
         if allow_unconfigured_paper and trading is not None and trading.mode != "paper":
             raise ConfigurationError("Setup-waiting workers are paper-only.")
@@ -100,6 +103,7 @@ class TradingWorker:
         self.regime = regime
         self.scanner = scanner
         self.monitor = monitor
+        self.ai = ai
         self.heartbeat = heartbeat  # WorkerHeartbeat: progress marks for the health endpoint
         self.recovery = recovery
         self.external_heartbeat = None
@@ -135,6 +139,7 @@ class TradingWorker:
         self.schedule = WorkerSchedule(self.db, self.config, self.calendar, self.mode)
         self.ingestion, self.reporter, self.events = c.ingestion, c.reports, c.notifications
         self.regime, self.scanner, self.monitor = c.regime, c.scanner, c.monitor
+        self.ai = c.ai
         self.recovery = PaperDataRecovery(
             self.db,
             self.config,
@@ -231,6 +236,17 @@ class TradingWorker:
             report_at = self._at(d, self.config.schedule.daily_report_time)
             if now >= report_at and self._due("daily_report", report_at, now):
                 ran.append(self._job("daily_report", lambda: self._report(d, report_at)))
+        if self.mode == "paper" and self.config.ai.weekly_maintenance_enabled:
+            data_day = self.calendar.last_completed_session(now)
+            model_slot = self.schedule.maintenance_slot(data_day)
+            if (
+                now >= self.schedule.maintenance_ready(data_day)
+                and self._ingested(self._at(data_day, self.config.schedule.daily_ingestion_time))
+                and self._due("model_maintenance", model_slot, now)
+            ):
+                ran.append(
+                    self._job("model_maintenance", lambda: self._maintain_models(model_slot))
+                )
         if self.mode == "paper":
             self.trading.autopilot.sync()
         return ran
@@ -372,6 +388,17 @@ class TradingWorker:
         """Daily ingestion for the slot finished (fully or partly): analysis may use it."""
         with self.db.session() as s:
             return WorkerRunRepository(s).done(self.mode, "ingestion", slot) is not None
+
+    def _maintain_models(self, slot: datetime) -> dict[str, Any]:
+        if self.ai is None:
+            raise ConfigurationError("Model research is enabled but the AI service is unavailable.")
+        maintenance = PaperModelMaintenance(
+            self.ai,
+            can_run=lambda: self.leader.held,
+            progress=self._beat,
+            events=self.events,
+        )
+        return self._record("model_maintenance", slot, lambda: maintenance.run(slot))
 
     def _analyse(self, slot: datetime) -> dict[str, Any]:
         """After ingestion: record the session's regime, then run the scanner.

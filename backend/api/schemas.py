@@ -899,6 +899,7 @@ class ModelSummaryOut(BaseModel):
     approved_by: str | None
     promoted_by: str | None
     promoted_at: datetime | None
+    replaces_id: int | None = None
     retired_at: datetime | None
 
 
@@ -1025,6 +1026,10 @@ class ModelDecisionRequest(BaseModel):
     confirm: Literal[True] = Field(
         description="must be true: acknowledges that this changes which model is used"
     )
+
+
+class PaperModelRollbackRequest(ModelDecisionRequest):
+    expected_model_id: int = Field(gt=0)
 
 
 class DetectEventsRequest(BaseModel):

@@ -23,6 +23,7 @@ JOB_KINDS = (
     "news",
     "earnings",
     "instruments",
+    "model_maintenance",
 )
 
 
@@ -52,6 +53,19 @@ class WorkerSchedule:
             return None
         step = timedelta(minutes=self.config.schedule.signal_interval_minutes)
         return start + ((now - start) // step) * step
+
+    def maintenance_slot(self, d: date) -> datetime:
+        week = d - timedelta(days=d.weekday())
+        first = self.calendar.next_session(week, inclusive=True)
+        return self.maintenance_ready(first)
+
+    def maintenance_ready(self, d: date) -> datetime:
+        return max(
+            self.at(d, "18:15"),
+            self.at(d, self.config.schedule.daily_ingestion_time) + timedelta(minutes=30),
+            self.at(d, self.config.schedule.daily_report_time) + timedelta(minutes=30),
+            self.calendar.session(d).close + timedelta(minutes=90),
+        )
 
     def ready_at(self, kind: str, slot: datetime) -> datetime | None:
         """None for a completed slot; otherwise its initial or retry time."""
@@ -141,6 +155,17 @@ class WorkerSchedule:
         candidates: list[tuple[datetime, int, str]] = [(rec_at, 1, "reconciliation")]
         d = self.calendar.local_date(now)
         step = timedelta(minutes=self.config.schedule.signal_interval_minutes)
+        if self.mode == "paper" and self.config.ai.weekly_maintenance_enabled:
+            day = d if self.calendar.is_session(d) else self.calendar.next_session(d)
+            weekly_slot = self.maintenance_slot(day)
+            ready = self.ready_at("model_maintenance", weekly_slot)
+            if ready is None:
+                week = day - timedelta(days=day.weekday())
+                day = self.calendar.next_session(week + timedelta(days=7), inclusive=True)
+                ready = self.maintenance_slot(day)
+            candidates.append(
+                (max(now, ready, self.maintenance_ready(day)), 5, "model_maintenance")
+            )
         if self.mode == "paper" and feeds_enabled:
             current_slot = self.slot(now)
             if current_slot is not None:

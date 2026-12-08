@@ -210,7 +210,9 @@ class AppContainer:
                     "MODEL_SIGNING_KEY is not set: models trained by this process cannot be "
                     "loaded after it exits"
                 )
-            ai = AIService(db, trading, clock, calendar, key, key_persistent)
+            ai = AIService(
+                db, trading, clock, calendar, key, key_persistent, mode=settings.trading_mode
+            )
         text = TextAnalysisService(db, trading, clock, edgar)
         live_gate = LiveGate(db, settings, trading, clock, calendar, events=notifications)
         regime = RegimeService(db, trading, clock, calendar)

@@ -363,6 +363,11 @@ backtest:
 # still passes the risk engine, and nothing here can change a risk limit.
 # Training never changes this file. See docs/ML.md.
 ai:
+  # Optional paper-only weekly research. New models are challengers, never orders.
+  weekly_maintenance_enabled: false
+  maintenance_lookback_sessions: 756
+  auto_promote_in_paper: false
+  paper_promotion_margin: 0.02     # ECE AND Brier must each improve by MORE than 2%
   feature_set: tech-v1             # tech-v1 | tech-sent-v1 (adds news sentiment features)
   default_horizons:                # sessions ahead, per target
     direction: 5

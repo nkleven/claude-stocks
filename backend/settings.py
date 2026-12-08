@@ -38,6 +38,7 @@ MAX_RISK_LIMITS = frozenset(
     )
 )
 EDITABLE = {
+    "ai": {"weekly_maintenance_enabled", "auto_promote_in_paper", "paper_promotion_margin"},
     "risk": MAX_RISK_LIMITS | {"min_avg_dollar_volume"},
     "schedule": {"trading_window_start", "trading_window_end"},
     "autopilot": {
@@ -149,6 +150,10 @@ class PaperSettings:
         ):
             raise ConfigurationError("The trading window can only narrow the installation window.")
         auto, maximum = config.autopilot, self.base.config.autopilot
+        if config.ai.paper_promotion_margin < self.base.config.ai.paper_promotion_margin:
+            raise ConfigurationError("The paper promotion evidence margin can only be tightened.")
+        if config.ai.auto_promote_in_paper and not config.ai.weekly_maintenance_enabled:
+            raise ConfigurationError("Enable weekly paper maintenance before automatic promotion.")
         if auto.max_scanner_symbols > maximum.max_scanner_symbols:
             raise ConfigurationError("Scanner size cannot exceed the installation ceiling.")
         if auto.strategy_min_closed_trades < maximum.strategy_min_closed_trades:

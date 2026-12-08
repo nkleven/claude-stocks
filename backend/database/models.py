@@ -1137,7 +1137,7 @@ class WorkerRun(Base):
         CheckConstraint("mode IN ('paper', 'live')", name="valid_mode"),
         CheckConstraint(
             "kind IN ('trading_cycle', 'ingestion', 'daily_report', 'market_analysis', "
-            "'news', 'earnings', 'instruments')",
+            "'news', 'earnings', 'instruments', 'model_maintenance')",
             name="valid_kind",
         ),
         CheckConstraint(
@@ -1152,7 +1152,7 @@ class WorkerRun(Base):
     broker: Mapped[str | None] = mapped_column(String(16))
     paper_run_id: Mapped[int | None] = mapped_column(ForeignKey("paper_runs.id"), index=True)
     config_sha256: Mapped[str | None] = mapped_column(String(64))
-    kind: Mapped[str] = mapped_column(String(16))
+    kind: Mapped[str] = mapped_column(String(32))
     slot: Mapped[datetime] = mapped_column(UTCDateTime())
     status: Mapped[str] = mapped_column(String(16))
     summary: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)

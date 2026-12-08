@@ -331,6 +331,29 @@ def test_paper_connection_validation_has_no_order_or_risk_control_path():
     }
 
 
+def test_model_maintenance_cannot_reach_brokers_or_risk_controls():
+    module = "backend.execution.model_maintenance"
+    assert not {
+        dependency
+        for dependency in closure(module)
+        if in_package(
+            dependency,
+            "backend.risk",
+            "backend.brokerages",
+            "backend.execution.gateway",
+            "backend.execution.service",
+            "backend.execution.live_gate",
+        )
+    }
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "reset_halt",
+        "deactivate_kill_switch",
+        "authorize",
+    } & set(calls(module))
+
+
 def test_paper_setup_connection_never_places_cancels_or_approves_orders_or_changes_risk_state():
     module = "backend.execution.setup_connection"
     assert not {

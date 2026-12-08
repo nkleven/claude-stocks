@@ -67,6 +67,10 @@ def test_ui_cannot_raise_any_risk_limit_above_the_installation_ceiling(settings_
         {"execution": {"pdt_guard": False}},
         {"autopilot": {"max_scanner_symbols": 100}},
         {"autopilot": {"strategy_min_closed_trades": 19}},
+        {"ai": {"paper_promotion_margin": 0.01}},
+        {"ai": {"paper_promotion_margin": float("nan")}},
+        {"ai": {"auto_promote_in_paper": True}},
+        {"ai": {"weekly_maintenance_enabled": True, "validation": {"allow_synthetic_data": True}}},
     ],
 )
 def test_unsupported_unsafe_or_malformed_settings_are_rejected(settings_service, patch):

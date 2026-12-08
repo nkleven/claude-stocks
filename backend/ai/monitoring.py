@@ -26,11 +26,13 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import date, datetime
 from typing import Any
 
 import numpy as np
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from backend.ai.labels import Target, make_labels
 from backend.ai.metrics import classification_metrics, regression_metrics, reliability
@@ -125,8 +127,13 @@ class PredictionMonitor:
 
     # -- report --------------------------------------------------------------------------
 
-    def report(self, model_id: int | None = None) -> list[dict[str, Any]]:
-        with self.db.session() as s:
+    def report(
+        self,
+        model_id: int | None = None,
+        *,
+        session: Session | None = None,
+    ) -> list[dict[str, Any]]:
+        with self.db.session() if session is None else nullcontext(session) as s:
             q = select(MLModel).where(MLModel.status.in_(("production", "retired")))
             if model_id is not None:
                 q = select(MLModel).where(MLModel.id == model_id)

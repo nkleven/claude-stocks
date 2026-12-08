@@ -5,8 +5,9 @@ training to use, and what it cannot do. Code: `backend/ai/`.
 
 > **Model outputs are statistical estimates from historical data, not
 > recommendations or promises of returns.** They are research outputs and
-> strategy inputs only. No model is used by anything until an administrator
-> approves *and* promotes it; every order still passes the risk engine, and no
+> strategy inputs only. Models require explicit approval/promotion; optional,
+> default-off paper automation applies stricter evidence gates against an
+> existing champion. Every order still passes the risk engine, and no
 > model, prediction or score can change a risk limit, a halt or the kill
 > switch (enforced by architecture tests, `tests/unit/test_architecture.py`).
 
@@ -14,6 +15,16 @@ Every result in this repository's tests was produced on **synthetic** data
 (random walks and AR(1) series with an injected, known effect). No model has
 been trained or evaluated on real market data in this repository, and nothing
 here says any model would be profitable.
+
+The browser's **Settings → Advisory model lifecycle** enables weekly paper
+research and, separately, guarded automatic paper promotion. **AI analysis →
+Review** exposes validation, comparison/history, human approval/promotion and
+one-click expected-champion rollback. See [the user guide](USER_GUIDE.md#models-and-events)
+for the exact gates. Weekly work records a partial result rather than repeatedly
+creating new versions when individual suite members fail; the next weekly slot
+tries fresh data again. Unknown/CSV provenance and regression targets require
+human review. New controls and automation refuse live mode; legacy manual
+research interfaces retain their existing semantics.
 
 ## 1. Overview
 

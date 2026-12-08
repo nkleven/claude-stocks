@@ -30,6 +30,7 @@ const risk = {
   max_participation_of_adv: 0.01, min_avg_dollar_volume: 20_000_000,
 };
 const config = {
+  ai: { weekly_maintenance_enabled: false, auto_promote_in_paper: false, paper_promotion_margin: 0.02 },
   risk,
   schedule: { trading_window_start: "09:45", trading_window_end: "15:45" },
   autopilot: {
@@ -67,6 +68,22 @@ function editor(settings: SettingsState = state) {
 }
 
 describe("Reviewed paper settings", () => {
+  it("makes paper research and automatic promotion explicit reviewed opt-ins", async () => {
+    editor();
+    const automatic = screen.getByLabelText("Opt in to automatic paper promotion");
+    expect(automatic.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByLabelText("Enable weekly paper model research"));
+    fireEvent.click(automatic);
+    fireEvent.click(screen.getByRole("button", { name: "Review changes" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm and save" }));
+    await waitFor(() => expect(post).toHaveBeenLastCalledWith(
+      "/api/v1/settings", expect.objectContaining({
+        patch: expect.objectContaining({ ai: {
+          weekly_maintenance_enabled: true, auto_promote_in_paper: true, paper_promotion_margin: 0.02,
+        } }),
+      }),
+    ));
+  });
   it("previews first, then saves the human reason and expected version", async () => {
     const saved = editor();
     fireEvent.change(screen.getByLabelText(/^Open positions/), { target: { value: "3" } });

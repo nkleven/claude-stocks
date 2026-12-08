@@ -98,6 +98,11 @@ Open **Settings** to choose a risk profile, tighten limits, enable or disable
 strategies, narrow trading hours and review notification filters. Review the
 diff and provide a reason before saving; the worker reloads at its next tick,
 without YAML edits or a restart. Version history supports reviewed rollback.
+Optional weekly model research and automatic paper promotion are **off by
+default**. Enable them separately in Settings; AI analysis shows challenger
+evidence and human registry controls, including one-click rollback. Automatic
+promotion requires a real-data established champion, improved out-of-sample
+calibration/Brier and no drift; models never gain order or risk-control authority.
 Administrators can also reset a paper run with typed confirmation: cancel
 working orders, risk-check position closes, retain the archived evidence, then
 start a separate validation clock. Cash is not replenished and trading stays

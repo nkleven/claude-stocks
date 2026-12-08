@@ -131,6 +131,39 @@ def test_the_worker_runs_each_job_once_per_slot(setup, db, calendar, market, loa
     assert DailyReporter(db, loaded, setup.clock, calendar, "paper").get(date(2024, 7, 10))
 
 
+def test_opt_in_weekly_research_is_recorded_once_across_worker_restarts(
+    setup,
+    db,
+    calendar,
+    monkeypatch,
+):
+    from unittest.mock import Mock
+
+    from backend.execution.model_maintenance import PaperModelMaintenance
+    from backend.execution.schedule import WorkerSchedule
+
+    maintenance = Mock(return_value=("succeeded", {"reason": "Synthetic test job"}))
+    monkeypatch.setattr(PaperModelMaintenance, "run", maintenance)
+    setup.clock.set(datetime(2024, 7, 10, 23, 0, tzinfo=UTC))
+    worker = setup.worker(ai=Mock())
+    worker.config = worker.config.model_copy(
+        update={
+            "ai": worker.config.ai.model_copy(update={"weekly_maintenance_enabled": True}),
+        }
+    )
+    worker.schedule = WorkerSchedule(db, worker.config, calendar, "paper")
+    assert any(job["job"] == "model_maintenance" for job in worker.tick())
+    assert not any(job["job"] == "model_maintenance" for job in worker.tick())
+    worker.leader.release()
+    restarted = setup.worker(ai=Mock())
+    restarted.config = worker.config
+    restarted.schedule = WorkerSchedule(db, restarted.config, calendar, "paper")
+    assert not any(job["job"] == "model_maintenance" for job in restarted.tick())
+    maintenance.assert_called_once()
+    model_runs = [row for row in rows(db, WorkerRun) if row.kind == "model_maintenance"]
+    assert len(model_runs) == 1 and model_runs[0].config_sha256 == worker.config_sha256
+
+
 def test_the_first_pass_reconciles_even_outside_the_session(setup, db):
     setup.clock.set(datetime(2024, 7, 13, 15, tzinfo=UTC))  # Saturday
     w = setup.worker()

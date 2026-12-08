@@ -15,7 +15,7 @@ enforced by the backend, not the page.
 | Autopilot | paper state and pause/resume, next job, today's jobs and retries, run-scoped KPIs, equity against SPY with drawdown, explained fills and operational alerts |
 | Positions | reconciled holdings, actual recorded working protection, entry/target/trailing plans, R multiple, days held, nearest price rule and daily mini chart/table |
 | Journal | symbol/strategy/status/date filters; explicit archived run selection; expandable scanner, signal, all risk checks, orders/fills and exit; current filtered page CSV |
-| AI analysis | symbol lookup (production model prediction with its meaning, calibration, warnings and feature contributions; news sentiment); model registry; detected events |
+| AI analysis | advisory lookup; default-off paper lifecycle status; model validation/comparison/history review; reasoned admin approval/promotion and one-click expected-champion rollback; detected events |
 | Trading activity | trades, orders, reconciliations, notifications (filter by delivery status), worker runs |
 | Strategies | after-cost paper evidence and separate simulator practice, auto-bench state, reviewed enable/disable, human bench resume and historical backtests |
 | Market regime | descriptive scores/reasons, effective entry/exposure rule, explicit disabled-gate state and recorded history |

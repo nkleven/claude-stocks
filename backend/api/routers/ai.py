@@ -31,11 +31,13 @@ from backend.api.schemas import (
     ModelDecisionRequest,
     ModelOut,
     ModelSummaryOut,
+    PaperModelRollbackRequest,
     PredictionOut,
     SentimentOut,
     TrainModelRequest,
 )
 from backend.container import AppContainer
+from backend.core.enums import TradingMode
 from backend.core.errors import ConfigurationError, ModelArtifactError, ModelRegistryError
 from backend.database.repositories.system import AuditRepository
 
@@ -202,6 +204,54 @@ def rollback_family(
 ):
     """Retire the production model of ``name`` and restore the one it replaced."""
     return _call(container.ai.rollback, name, user.username, body.reason)
+
+
+@router.post("/paper/families/{name}/rollback", response_model=ModelOut)
+def rollback_paper_family(
+    name: str,
+    body: PaperModelRollbackRequest,
+    user: CurrentUser = Depends(require_admin),
+    container: AppContainer = Depends(get_container),
+):
+    _require_paper(container)
+    return _call(
+        container.ai.rollback_paper,
+        name,
+        user.username,
+        body.reason,
+        expected_model_id=body.expected_model_id,
+    )
+
+
+def _require_paper(container: AppContainer) -> None:
+    if (
+        container.settings.trading_mode is not TradingMode.PAPER
+        or container.ai.mode is not TradingMode.PAPER
+    ):
+        raise HTTPException(403, "Paper model controls refuse live or unknown mode.")
+
+
+@router.post("/paper/models/{model_id}/compare", response_model=JobOut, status_code=202)
+def compare_paper_model(
+    model_id: int,
+    user: CurrentUser = Depends(require_trader),
+    container: AppContainer = Depends(get_container),
+):
+    _require_paper(container)
+    return compare_model(model_id, user, container)
+
+
+@router.post("/paper/models/{model_id}/{action}", response_model=ModelOut)
+def decide_paper_model(
+    model_id: int,
+    action: Literal["approve", "promote"],
+    body: ModelDecisionRequest,
+    user: CurrentUser = Depends(require_admin),
+    container: AppContainer = Depends(get_container),
+):
+    _require_paper(container)
+    decision = container.ai.approve if action == "approve" else container.ai.promote
+    return _call(decision, model_id, user.username, body.reason)
 
 
 @router.get("/predict/{symbol}", response_model=PredictionOut)

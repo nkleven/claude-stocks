@@ -482,6 +482,20 @@ Details, validation rules and limitations: `docs/ML.md`.
   constraints repeat the rules (approved/production only if validated; one
   production model per family). Artifacts are pickled, HMAC-signed with
   `MODEL_SIGNING_KEY` and verified before loading.
+* **Optional paper lifecycle** (`execution/model_maintenance.py`): a weekly
+  `model_maintenance` slot follows completed ingestion and reports. Migration
+  0025 widens the job kind and retains evidence on downgrade. Stored bars must
+  include the last completed session; each suite fit remains a challenger.
+  Leader checks and progress marks separate fits/comparisons. Opt-in promotion
+  locks the family, verifies its current champion/comparison, then checks real
+  recognized provider provenance, signing, validation, matching fingerprint,
+  purged sample/fold counts, strictly better ECE/Brier and monitoring/drift
+  evidence in the same transaction as approval/replacement. Regression and
+  CSV/unknown-source models require human review; no automatic first champion.
+  New browser decisions/rollback are paper-only, with actor/reason audits and
+  expected-champion rollback. Defaults are off and hot settings can only tighten
+  the evidence margin. The orchestration's import closure cannot reach brokers,
+  risk controls or execution authority.
 * **Predictions** return a calibrated probability, a labelled score, or a value
   with an 80 % interval, plus staleness, feature values, an explanation,
   warnings and a disclaimer. Only production models are used by name.
@@ -695,7 +709,8 @@ database backups, health/readiness endpoints, error monitoring hook.
   and live results are kept in separate categories, and only paper results count.
 * **Model monitoring** (`ai/monitoring.py`): resolves logged predictions with the
   training labeller. Computes accuracy, calibration, by-regime performance and
-  feature PSI, and emits `model_drift`. Retraining and promotion stay manual.
+  feature PSI, and emits `model_drift`. Retraining and promotion remain manual
+  unless the guarded paper-only lifecycle above is explicitly enabled.
 * **Period reports** (`execution/reports.py`): weekly and monthly reports from
   stored records of one mode.
 * **Security**: TOTP MFA (`core/totp.py`); admin endpoints require an MFA

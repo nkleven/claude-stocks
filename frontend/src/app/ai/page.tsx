@@ -6,6 +6,10 @@ import { dateTime, num, pct } from "@/lib/format";
 import type { Model } from "@/lib/types";
 import { useApi } from "@/lib/useApi";
 import { useState, type FormEvent } from "react";
+import { ModelReview } from "@/components/ModelReview";
+import { useSession } from "@/components/Shell";
+import { isAdmin } from "@/lib/api";
+import type { SettingsState } from "@/app/config/PaperSettings";
 
 interface Prediction {
   symbol: string;
@@ -110,16 +114,25 @@ function Lookup() {
 
 export default function AiAnalysis() {
   const models = useApi<Model[]>("/api/v1/ai/models?limit=100");
+  const settings = useApi<SettingsState>("/api/v1/settings");
+  const session = useSession();
+  const [selected, setSelected] = useState<Model>();
   const events = useApi<Event[]>("/api/v1/ai/events?limit=50", 120_000);
   return (
     <div className="stack">
       <div className="page-head"><h1>AI analysis</h1></div>
       <p className="note">Models give probabilities and estimates with known error; they never place orders or change risk limits. Every model-driven trade still passes the deterministic risk engine.</p>
+      <Panel title="Paper model lifecycle">
+        <Loading error={settings.error} loading={settings.loading && !settings.data} />
+        {settings.data && <p>Weekly research: <strong>{settings.data.config.ai.weekly_maintenance_enabled ? "enabled" : "off"}</strong>. Automatic paper promotion: <strong>{settings.data.config.ai.auto_promote_in_paper ? "opted in" : "off"}</strong>. Both are off by default. Change them in <a href="/config">reviewed settings</a>.</p>}
+        <p>New suite models are challengers. Automatic promotion requires real data, better out-of-sample calibration and Brier score, an established champion with enough monitoring observations, and no drift alert. Regression challengers need human review. Job results and refusal reasons appear in System health and the audit log.</p>
+      </Panel>
       <Lookup />
       <Panel title="Models">
         <Loading error={models.error} loading={models.loading && !models.data} />
-        <DataTable rows={models.data} rowKey={(x) => x.id} empty="No models trained yet (trading ai train)." columns={modelColumns} />
+        <DataTable rows={models.data} rowKey={(x) => x.id} empty="No challengers yet. Optional weekly paper research, enabled in Settings, trains the suite after the first session's ingestion and reports each week." columns={[...modelColumns, { key: "review", label: "Evidence", render: (model: Model) => <button type="button" onClick={() => setSelected(model)}>Review {model.name} v{model.version}</button> }]} />
       </Panel>
+      {selected && <ModelReview key={selected.id} model={selected} editable={!!settings.data?.writable && !settings.error && isAdmin(session?.role)} reload={models.reload} />}
       <Panel title="Detected events">
         <Loading error={events.error} />
         <DataTable rows={events.data} rowKey={(x) => x.id} empty="No events detected." columns={[

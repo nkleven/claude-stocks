@@ -188,6 +188,7 @@ class WorkerReplay:
             regime=self.c.regime,
             scanner=self.c.scanner,
             monitor=self.c.monitor,
+            ai=self.c.ai,
             reload_config=self.runtime.refresh,
             recovery=PaperDataRecovery(
                 self.db,

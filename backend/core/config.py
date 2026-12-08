@@ -810,7 +810,8 @@ class ModelMonitoringConfig(_Strict):
 class AIConfig(_Strict):
     """Prediction models and text analysis. Model outputs are inputs to strategies
     (features and filters) only; every order still passes the risk engine, and no
-    model is used for anything until an administrator promotes it."""
+    model is used until explicitly promoted. Optional paper promotion has stricter
+    evidence gates and is off by default."""
 
     feature_set: Literal["tech-v1", "tech-sent-v1"] = "tech-v1"
     default_horizons: dict[
@@ -827,6 +828,10 @@ class AIConfig(_Strict):
         }
     )
     horizon_suite: HorizonSuiteConfig = Field(default_factory=lambda: HorizonSuiteConfig())
+    weekly_maintenance_enabled: bool = False
+    maintenance_lookback_sessions: int = Field(default=756, ge=252, le=1260)
+    auto_promote_in_paper: bool = False
+    paper_promotion_margin: float = Field(default=0.02, ge=0.01, le=0.5)
     max_training_symbols: int = Field(default=500, ge=1, le=5000)
     seed: int = Field(default=7, ge=0, le=2**31 - 1)
     walk_forward: AIWalkForwardConfig = Field(default_factory=AIWalkForwardConfig)
