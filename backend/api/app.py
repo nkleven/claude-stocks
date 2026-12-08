@@ -17,6 +17,7 @@ from backend.api.routers import (
     auth,
     autopilot,
     backtests,
+    events,
     ingestion,
     market_data,
     notifications,
@@ -79,6 +80,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.api_fallback = MemoryCache()
+    app.state.event_slots = events.StreamSlots()
     if container is not None:
         app.state.container = container
         app.state.paper_runtime = PaperRuntime(container)
@@ -122,7 +124,12 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Cache-Control"] = "no-store"
+        # SSE frames must not wait in a reverse proxy's compression buffer.
+        response.headers["Cache-Control"] = (
+            "no-store, no-transform"
+            if response.headers.get("content-type", "").startswith("text/event-stream")
+            else "no-store"
+        )
         if getattr(request.state, "api_rate_degraded", False):
             response.headers["X-RateLimit-Backend"] = "degraded-local"
         if request.url.path not in ("/health", "/ready"):
@@ -173,6 +180,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     app.include_router(system.router)
     app.include_router(auth.router)
     app.include_router(autopilot.router)
+    app.include_router(events.router)
     app.include_router(market_data.router)
     app.include_router(ingestion.router)
     app.include_router(signals.router)

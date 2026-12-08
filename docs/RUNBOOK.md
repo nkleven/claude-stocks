@@ -216,6 +216,21 @@ Previously unattributed report/account evidence is not guessed or attached to a
 newly connected account. Keep it for investigation. See the
 [setup walkthrough](USER_GUIDE.md#first-sign-in-on-a-new-install).
 
+## Live dashboard updates
+
+If the header reports unavailable live updates, automatic polling remains
+active; do not pause/restart trading just to repair the browser stream. Reload
+once and check the API and TLS reverse proxy. The SSE response at
+`/api/v1/events/stream` must keep `Cache-Control: no-store, no-transform` and
+`X-Accel-Buffering: no`, without gzip buffering or a short proxy read timeout.
+Normal streams close after 55 seconds and reconnect. Too many open tabs can
+receive 429; close unused tabs and allow reconnect backoff.
+
+A revoked/expired session must return to sign-in. A green live-update label
+only confirms browser/API connectivity, not a healthy worker or broker. For
+missed jobs, stale snapshots or unpriced protection, inspect worker runs and
+reconciliation separately; never treat missing risk as zero.
+
 ## Daily market scanner operations
 
 Run migrations before starting the API/worker. Configure providers and scanner

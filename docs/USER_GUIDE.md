@@ -18,7 +18,7 @@ secured, see [DASHBOARD.md](DASHBOARD.md).
 2. [Signing in](#2-signing-in)
 3. [Finding your way around](#3-finding-your-way-around)
 4. [Daily routine](#4-daily-routine)
-5. [Overview: account at a glance](#5-overview-account-at-a-glance)
+5. [Autopilot: account at a glance](#5-autopilot-account-at-a-glance)
 6. [Daily scanner: ranked setups](#6-daily-scanner-ranked-setups)
 7. [AI analysis: looking up a symbol](#7-ai-analysis-looking-up-a-symbol)
 8. [Trading activity: what happened](#8-trading-activity-what-happened)
@@ -159,7 +159,7 @@ The header holds the main navigation:
 
 | Link | Use it to |
 |---|---|
-| **Overview** | Check the account, open trades and recent alerts |
+| **Autopilot** | Pause/resume, check jobs, account risk and paper results, read today's explained fills and alerts |
 | **Daily scanner** | See today's ranked setups and run the scanner |
 | **AI analysis** | Look up a symbol's model prediction and news sentiment |
 | **Trading activity** | Review trades, orders, reconciliations, notifications and worker jobs |
@@ -182,8 +182,9 @@ On the right of the header:
   small samples with care.
 - Anything labelled **synthetic** comes from generated test data, not the
   market.
-- Most pages refresh by themselves every 30 to 60 seconds. Reload the browser
-  page to refresh now.
+- The header says **Live updates connected** when changes refresh automatically.
+  If the connection fails, pages fall back to their usual periodic refresh;
+  unsaved settings are not overwritten.
 
 ## 4. Daily routine
 
@@ -199,11 +200,11 @@ host is alive; check worker jobs and liveness too.
 Resume does not clear either. Already-submitted entry orders may still fill
 while paused; their protective stops stay active.
 
-1. **Overview.** Check the status badge at the top right. It should read
-   **New entries allowed**. If it reads **Kill switch on** or **Trading halted**,
-   go to [Risk](#10-risk-kill-switch-and-halts).
-2. **Overview → Recent notifications.** Look for `critical` or `warning`
-   entries, such as a broker failure, a risk breach or a stop-loss hit.
+1. **Autopilot.** Read the large state card and next job. Market closed is
+   normal outside a session. A running request is not proof of worker health.
+   For a halt or kill switch, follow [Risk](#10-risk-kill-switch-and-halts).
+2. **What happened today.** Read fills, their strategy/risk explanation and
+   operational alerts. Check today's job timeline for failed or missed jobs.
 3. **Daily scanner.** Confirm **Last successful scan** is for the
    **Last completed session**. Review the top candidates.
 4. **Trading activity → Reconciliations.** The latest run should show status
@@ -212,40 +213,49 @@ while paused; their protective stops stay active.
    and read its error.
 6. **Risk → Recent risk decisions.** See which proposals were rejected and why.
 
-## 5. Overview: account at a glance
+## 5. Autopilot: account at a glance
 
-**Status badge** (top right of the page):
+**State card:**
 
 | Badge | Meaning |
 |---|---|
-| **New entries allowed** | Normal. The system may open new trades. |
-| **New entries blocked** | A risk rule is blocking new trades. See the Risk page. |
-| **Trading halted: *reason*** | An automatic loss halt tripped. Paper daily-loss halts can recover after next-open checks; drawdown halts need an admin. |
-| **Kill switch on** | Someone turned the kill switch on. An admin must turn it off. |
+| **Running** | Entries may be considered; every order still needs risk approval. |
+| **Paused** | New entries are paused. A trader can resume with a reason once setup is ready. |
+| **Halted** | Read the reason and Risk page. Resume never clears a halt or kill switch. |
+| **Market closed** | No entries now; the card shows the next open. |
+| **Stopped** | The worker cannot currently operate; read the reason and check setup/health. |
 
-In every blocked state, protective exits (stops and targets) keep working.
+**Pause entries** preserves managed exits and protective stops. Previously
+submitted orders may still fill. Use the separate kill switch for an emergency.
+Paper daily-loss halts may recover after clean next-open checks; drawdown and
+kill-switch recovery still require an administrator.
 
 **Tiles:**
 
 | Tile | Shows |
 |---|---|
 | Equity | Account value at the last broker snapshot, with its time |
-| Cash | Cash and buying power |
-| Daily loss | Loss against the previous session's close |
-| Drawdown from peak | Fall from the highest recorded equity |
-| Open trades | Open trades and open orders |
-| Broker | Which broker, and whether it is a paper or live account |
+| Today's P&L | Equity change from the stored daily reference |
+| Run P&L versus SPY | Current-run equity change, its return and SPY's comparable return |
+| Open risk / budget | Estimated loss to known stops plus pending entries, against the configured budget |
+| Open positions | Current positions out of the configured maximum |
+| Paper validation | Days and closed trades toward the program; simulator practice never counts |
 
-**Account equity chart.** Choose **30d**, **90d** or **365d** above the chart.
-Hover over the line for exact values. The figures come from the snapshots taken
-at each reconciliation.
+Unknown protection counts conservatively as full position value where priced.
+An uncertain or unpriced risk total is **missing**, never zero. Check the
+protection warning and trading records before interpreting it.
 
-**Open trades** lists each open position with its entry, stop and target.
-**Recent notifications** shows the last eight events and whether each was
-e-mailed (`sent`) or not (`skipped`, `suppressed`, `failed`).
+**Equity against SPY.** The solid line is this paper run; the dashed line is
+SPY scaled from the same first snapshot. Shading to the stored peak is drawdown.
+Hover or focus the chart, or open **Show as table**. Missing benchmark history
+stays missing, not zero. Deposits/withdrawals can affect equity P&L.
 
-The line at the bottom shows when the latest trading cycle and reconciliation
-ran.
+**Today's jobs** distinguishes done, running, failed, upcoming and missed slots,
+including retries. A missed slot is not a successful run. **What happened
+today** explains fills with strategy, scanner evidence where recorded, risk
+decision, planned stop/target and exit reason. Warnings can concern the whole
+paper service rather than only this account. No records yet means there is no
+evidence to show; the empty state gives the next scheduled cycle when known.
 
 ## 6. Daily scanner: ranked setups
 
@@ -582,7 +592,8 @@ The following are not part of the current dashboard:
 | Paper account will not connect | Use Alpaca paper keys and a flat paper account with no working orders. Read the refusal; nothing was automatically closed or cancelled. |
 | Setup reports a version conflict | Another operation changed the saved state. Reload and review the current choices before retrying. |
 | Stuck on **Password** or **Choose a new password** | The account has a default or one-time password. Change it to continue, or click **Sign out**. |
-| Lots of "—" on the Overview | No reconciliation has run yet, so there is no account snapshot. Check **Trading activity → Worker runs**. |
+| Lots of "—" on Autopilot | Current-run account or benchmark evidence is missing. Check reconciliation and **Trading activity → Worker runs**; missing never means zero. |
+| Header says live updates unavailable | Periodic refresh is active. If it persists, see [live dashboard updates](RUNBOOK.md#live-dashboard-updates). |
 | Scanner shows **No completed scan available** | No scan has run yet. Click **Run daily analysis** (trader or admin), or wait for the scheduled post-close run. |
 | **Run daily analysis** returns an old run number | A scan already exists for that session, so it is shown instead. Tick **Recompute existing daily session** to run again. |
 | AI analysis has no models | No model is in production. Train and promote one ([ML.md](ML.md)). |

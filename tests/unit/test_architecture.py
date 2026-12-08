@@ -170,6 +170,7 @@ def test_only_the_execution_package_imports_broker_code():
         "backend.core.setup",
         "backend.core.credential_settings",
         "backend.execution.fencing",
+        "backend.execution.event_cursor",
     ],
 )
 def test_autopilot_controls_cannot_reach_orders_or_modify_risk(module):
@@ -205,6 +206,47 @@ def test_strategy_code_cannot_reach_a_broker_or_the_risk_controls():
     for module in sources:
         bad = {d for d in closure(module) if in_package(d, *forbidden)}
         assert not bad, f"{module} can reach {bad}"
+
+
+def test_operator_overview_uses_only_read_models_and_cannot_trade_or_modify_risk():
+    module = "backend.execution.overview"
+    forbidden = (
+        "backend.brokerages",
+        "backend.execution.gateway",
+        "backend.execution.service",
+        "backend.execution.live_gate",
+        "backend.risk.service",
+        "backend.risk.engine",
+        "backend.risk.approval",
+        "backend.database.repositories.risk",
+    )
+    assert not {dep for dep in closure(module) if in_package(dep, *forbidden)}
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
+        "add",
+        "add_all",
+        "delete",
+        "commit",
+        "record",
+    } & set(calls(module))
+
+
+def test_event_stream_does_not_trade_change_settings_or_expose_token_payloads():
+    module = "backend.api.routers.events"
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
+        "change",
+        "record",
+        "create_access_token",
+    } & set(calls(module))
 
 
 def test_replay_composes_only_the_simulator_and_never_submits_or_approves_directly():

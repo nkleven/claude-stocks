@@ -103,6 +103,15 @@ pre { background: var(--bg); padding: 10px; border-radius: 6px; overflow: auto; 
 footer { max-width: 1280px; margin: 0 auto; padding: 16px; color: var(--text-secondary); font-size: 12px; }
 
 .chart { position: relative; }
+.capitalize { text-transform: capitalize; }
+.autopilot-card { border-top: 3px solid var(--accent); }
+.autopilot-heading { font-size: clamp(18px, 3vw, 25px); margin: 12px 0 4px; max-width: 46rem; overflow-wrap: anywhere; }
+.job-timeline, .activity-feed { list-style: none; padding: 0; margin: 12px 0; max-height: 28rem; overflow-y: auto; }
+.job-timeline li, .activity-feed li { padding: 12px 0; border-bottom: 1px solid var(--grid); overflow-wrap: anywhere; }
+.job-timeline time { color: var(--text-secondary); font-size: 12px; }
+.activity-feed p { margin: 8px 0; }
+.autopilot-card .setup-field { flex: 1 1 240px; }
+abbr[title] { cursor: help; text-decoration: underline dotted; text-underline-offset: 3px; }
 .chart svg { display: block; max-width: 100%; overflow: visible; }
 .chart .tooltip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.12); white-space: nowrap; }
 details summary { cursor: pointer; color: var(--text-secondary); font-size: 12px; margin-top: 8px; }

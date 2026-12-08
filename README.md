@@ -98,7 +98,11 @@ Administrators can also reset a paper run with typed confirmation: cancel
 working orders, risk-check position closes, retain the archived evidence, then
 start a separate validation clock. Cash is not replenished and trading stays
 paused until explicitly resumed. The kill switch cannot be bypassed.
-The home control center and webhook setup are subsequent delivery layers.
+The **Autopilot** home page shows paper state and reasoned pause/resume,
+the next job and today's job history, stop-based open risk, current-run
+equity against SPY and plain-language fills and operational alerts.
+Authenticated live updates refresh the dashboard; automatic polling takes
+over if the stream is unavailable. Webhook setup is a subsequent delivery layer.
 For engineering acceptance without waiting for market sessions, the isolated
 `trading replay --start YYYY-MM-DD --end YYYY-MM-DD` command drives the real
 worker against stored history and a simulated account. See

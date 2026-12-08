@@ -10,6 +10,7 @@ from backend.api.deps import CurrentUser, get_container, require_trader, require
 from backend.api.schemas import MarketClockOut
 from backend.container import AppContainer
 from backend.core.errors import RiskControlStateError
+from backend.execution.overview import OperatorOverview
 
 router = APIRouter(prefix="/api/v1/autopilot", tags=["autopilot"])
 
@@ -68,6 +69,21 @@ def strategy_performance(
     container: AppContainer = Depends(get_container),
 ):
     return container.strategy_performance.status()
+
+
+@router.get("/overview")
+def operator_overview(
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+):
+    return OperatorOverview(
+        container.db,
+        container.trading,
+        container.clock,
+        container.calendar,
+        container.settings.trading_mode.value,
+        container.broker.name if container.broker is not None else None,
+    ).build()
 
 
 @router.get("/watchlist")

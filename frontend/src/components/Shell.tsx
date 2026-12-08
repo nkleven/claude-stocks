@@ -7,9 +7,10 @@ import { ApiError, getSession, isAdmin, logout, restoreSession, type Session } f
 import type { SetupStatus } from "@/lib/setup";
 import { useApi } from "@/lib/useApi";
 import { Badge } from "./ui";
+import { LiveUpdates } from "./LiveUpdates";
 
 const NAV = [
-  ["/", "Overview"],
+  ["/", "Autopilot"],
   ["/scanner", "Daily scanner"],
   ["/ai", "AI analysis"],
   ["/activity", "Trading activity"],
@@ -118,6 +119,7 @@ export function Shell({ children }: { children: ReactNode }) {
           </nav>
           <div className="user">
             <ModeBadge />
+            <LiveUpdates />
             <span className="muted small">{session.username} · {session.role}</span>
             <Link href="/change-password" className="small">Change password</Link>
             <button

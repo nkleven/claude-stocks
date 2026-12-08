@@ -596,9 +596,20 @@ forbid this module from reaching brokers, the gateway or risk-control code.
   [DASHBOARD.md](DASHBOARD.md#notifications).
 * Dashboard (`frontend/`): Next.js + TypeScript client of the API; the Next
   server forwards `/api/*` to the backend. It holds no logic the API does not
-  enforce; its only actions are the kill switch, halt reset and a test message,
-  under the API's role checks. Read-only dashboard endpoints added:
-  `/trading/performance`, `/trading/equity`, `/notifications`.
+  enforce. Setup, reviewed paper settings/reset, pause/resume and risk controls
+  retain API role, paper-mode, CSRF, audit and ceiling checks.
+* Control center (`execution/overview.py`): a stored-only projection of the
+  current explicit paper run/broker, with point-in-time SPY, stored peaks,
+  conservative stop/pending-entry risk, session jobs/retries and explained
+  fills. It reuses pure `risk.models.Holding`, never approval/control code.
+  Architecture tests forbid broker/gateway/engine/service access and writes.
+* Live updates (`execution/event_cursor.py`, `api/routers/events.py`): non-secret
+  revision-only authenticated SSE invalidations over stored record changes.
+  Connections are bounded to 55 seconds, re-authenticate each tick and reserve
+  capped expiring process-local slots. No-transform/no-buffer headers preserve
+  delivery through Next's proxy. The browser reconnects with backoff, restoring
+  polling on failures; static editable forms do not subscribe to invalidations.
+  These read paths cannot trade or modify controls, including in live mode.
 
 ### 4.11 Security hardening, monitoring, deployment (Phase 8) — implemented
 

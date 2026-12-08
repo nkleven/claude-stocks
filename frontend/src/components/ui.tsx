@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-export function Tile({ label, value, sub }: { label: string; value: ReactNode; sub?: ReactNode }) {
+export function Tile({ label, value, sub }: { label: ReactNode; value: ReactNode; sub?: ReactNode }) {
   return (
     <div className="tile">
       <div className="label">{label}</div>
@@ -27,6 +27,7 @@ const TONES: Record<string, Tone> = {
   filled: "good",
   sent: "good",
   succeeded: "good",
+  done: "good",
   ok: "good",
   closed: "neutral",
   open: "neutral",
@@ -35,6 +36,7 @@ const TONES: Record<string, Tone> = {
   pending_submit: "warning",
   unknown: "warning",
   partial: "warning",
+  missed: "warning",
   suppressed: "neutral",
   skipped: "neutral",
   discrepancies: "warning",

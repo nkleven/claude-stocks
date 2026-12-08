@@ -542,3 +542,45 @@ Alpaca/SMTP or deployed TLS; it is not a timed non-developer usability study.
 The home control center, webhook configuration, remaining dashboard/lifecycle/
 operations layers and hosted end-to-end CI are still pending. Still **0 verified
 real paper trades**, with no profitability or deployed acceptance claim.
+
+### Home control center and authenticated live updates (delivery layer 9)
+
+The home page now shows paper state, reasoned pause/resume, the next scheduled
+job, today's jobs with retries and genuinely missed slots, six run-scoped KPIs,
+SPY comparison/drawdown and plain-language fills/operational alerts. The new
+stored-only overview does not call brokers/providers or write records.
+Account/fill evidence excludes archived, unattributed, other-broker and future
+snapshots; operational warning/critical alerts are mode-wide. Simulator
+practice never advances real paper validation. Missing benchmark baseline or
+history stays missing; SPY bars must have been available at each snapshot.
+Risk uses actual normalized protective-order states and remaining quantities,
+not raw Alpaca statuses; cancelling/insufficient stops count conservatively
+and uncertain submissions/unpriced totals never appear as zero.
+
+Bounded, continuously authenticated SSE sends non-secret revisions, observes
+session revocation and caps process-local connections. Refreshing views use
+invalidations with polling fallback; static editors keep unsaved drafts.
+Architecture tests forbid new trading/control paths. No schema change,
+live-gate change or risk-engine modification was required.
+
+Final focused backend selection: **108 passed on SQLite and 108 on
+PostgreSQL/Redis**. Both **60-session clean and combined-chaos acceptance
+replays passed** again on this layer (2 selected cases). Frontend:
+**69 tests**, TypeScript and production build passed. Ruff/format and diff
+checks passed. These are selected layer-9 results, not new full-suite counts.
+
+A production-build loopback browser check at **375 x 812** used explicit
+synthetic seeded trades, not real paper evidence. It reproduced gzip buffering
+through Next's proxy, then verified the no-transform fix delivered a first
+frame in **13 ms** with no gzip. An independent CSRF-protected pause appeared
+through SSE; the real UI resumed with a reason. The chart/data table, stop-based
+risk and trade explanation rendered without horizontal overflow, no tokens in
+browser storage and no console errors on the final walkthrough. Polling
+failure/reconnect behavior and static-draft preservation are unit-tested,
+not claimed as a deployed outage drill. The requested `dataviz` skill was
+unavailable; the existing accessible SVG chart was extended.
+
+Remaining layers: other dashboard pages/UX and hosted end-to-end coverage,
+digests/webhooks, opt-in model lifecycle, deployment/monitoring. Still **0
+verified real paper trades**. No timed non-developer setup, real e-mail/webhook,
+deployed TLS, profitability or hosted-CI acceptance is claimed here.

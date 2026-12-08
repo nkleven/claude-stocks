@@ -12,29 +12,31 @@ enforced by the backend, not the page.
 
 | Page | Shows |
 |---|---|
-| Overview | equity, cash, daily loss, drawdown, open trades, broker; equity chart (30/90/365 days, hover tooltip, table view); open trades; recent notifications; kill switch / halt state |
+| Autopilot | paper state and pause/resume, next job, today's jobs and retries, run-scoped KPIs, equity against SPY with drawdown, explained fills and operational alerts |
 | AI analysis | symbol lookup (production model prediction with its meaning, calibration, warnings and feature contributions; news sentiment); model registry; detected events |
 | Trading activity | trades, orders, reconciliations, notifications (filter by delivery status), worker runs |
 | Strategies | realized results per strategy with sample sizes, backtests (synthetic runs flagged), strategy list |
 | Risk | kill switch, halt, entries allowed, daily loss, drawdown, exposure; limits in force; recent risk decisions; controls |
-| Configuration | version, mode, live setting, config hash; notification settings and a test button (admin); live-gate status (read-only); the trading config |
+| Settings | reviewed paper profiles, tighten-only limits, strategies, universe, hours and notification filters; version history and rollback; typed paper reset; notification test (admin) |
 
 **What it can change.** Only the controls the API already allows each role:
 
-- A trader can turn the kill switch **on** (with a reason).
+- A trader can pause/resume paper entries and turn the kill switch **on** (with a reason).
 - An administrator can turn it **off** or reset an automatic halt, with a reason
   and the typed phrase `RESUME TRADING`; the API also requires `confirm: true`.
-- An administrator can send a test notification.
+- An administrator can complete setup, review and save paper settings inside
+  the ceilings, roll back through the same validation, reset a paper run with
+  typed confirmation, and send a test notification.
 
-Nothing on the dashboard can change a risk limit, a strategy, the trading mode
-or a live authorization. Live authorization stays in the CLI/API
-(`trading live authorize`), and live orders still need the live settings at
-startup ([EXECUTION.md](EXECUTION.md#live-trading)).
+None of these controls changes the trading mode or grants live authorization.
+Every order still needs the risk engine's sealed approval. Pause preserves
+managed exits and existing broker protective stops; Resume cannot clear a
+halt or kill switch.
 
 **Sign-in.** Users are the backend's users. A new install has one, the default
 administrator ([SETUP.md](SETUP.md#first-sign-in-the-default-administrator)),
-whose first sign-in goes straight to **Choose a new password**; nothing else opens
-until it is changed. **Change password** in the header changes your own. The access
+whose first sign-in opens the resumable **Setup** wizard, beginning with a new
+password. **Change password** in the header changes your own. The access
 credential is held only in a host-only `Secure`, httpOnly, `SameSite=Strict`
 session cookie; JavaScript receives non-sensitive account metadata, never a JWT.
 No authentication is stored in browser storage. Mutations require a signed,
@@ -59,6 +61,30 @@ in production. Pages are rendered per request because of the nonce.
 with their sample size. Paper results are labelled as simulated fills, model
 outputs as estimates, backtests on synthetic data as synthetic. The footer of
 every page says that nothing shown is investment advice.
+
+### Control-center evidence and live updates
+
+`GET /api/v1/autopilot/overview` is a stored-only read model. It never calls a
+broker or provider or writes an audit event. Account figures, fills and chart
+points belong to the current explicit paper run and broker; archived,
+unattributed and future snapshots are excluded. Operational warning/critical
+alerts are mode-wide. Simulator trades never count toward paper validation.
+
+SPY uses adjusted daily bars available at each snapshot and the last completed
+exchange session. Missing baseline/history stays missing: the chart never
+rebases later or fills benchmark gaps. Equity P&L is not cash-flow-adjusted.
+Open risk includes known stop risk and pending entries; uncertain protection
+counts full position value, while unpriced/uncertain totals show missing, not
+zero. The chart supports hover, keyboard focus and a data table.
+
+The authenticated `/api/v1/events/stream` sends revision-only SSE invalidations,
+not account values or credentials. Streams recheck session revocation, expire
+after 55 seconds and reconnect with backoff; per-process capacity is bounded.
+`Cache-Control: no-store, no-transform` and `X-Accel-Buffering: no` prevent
+compression/proxy buffering. Refreshing read views refetch on invalidation;
+their usual polling resumes during outages. Static settings forms are not
+invalidated, preserving unsaved edits. See the [runbook](RUNBOOK.md#live-dashboard-updates)
+if the header stays in polling mode.
 
 ### Running it
 
