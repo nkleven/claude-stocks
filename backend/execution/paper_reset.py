@@ -55,6 +55,7 @@ class PaperAccountReset:
 
     def require_paper(self) -> None:
         t = self.trader
+        t._guard_connection()
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise RiskControlStateError(
                 "The paper reset reached its three-minute work limit. Entries stay paused; "
@@ -73,6 +74,17 @@ class PaperAccountReset:
             )
 
     def _request(
+        self,
+        operation_id: str,
+        expected_run_id: int,
+        label: str,
+        actor: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        with self.trader._operation():
+            return self._request_locked(operation_id, expected_run_id, label, actor, reason)
+
+    def _request_locked(
         self,
         operation_id: str,
         expected_run_id: int,

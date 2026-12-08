@@ -116,3 +116,28 @@ dialog { max-width: min(600px, calc(100vw - 32px)); max-height: calc(100dvh - 32
 dialog::backdrop { background: rgb(0 0 0 / 55%); }
 dialog input { display: block; width: 100%; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+.setup-shell { max-width: 1000px; margin: 24px auto; }
+.setup-eyebrow { color: var(--accent); font-size: 11px; font-weight: 700; letter-spacing: .12em; }
+.setup-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 8px; padding: 0; list-style: none; }
+.setup-steps button { width: 100%; text-align: left; min-height: 44px; }
+.setup-steps [aria-current="step"] { border-color: var(--accent); color: var(--accent); font-weight: 700; }
+.setup-field { display: block; max-width: 600px; }
+.setup-field input, .setup-field select { display: block; width: 100%; margin-top: 6px; min-height: 44px; }
+.setup-check { display: flex; gap: 8px; align-items: center; min-height: 36px; }
+.setup-check input { flex: 0 0 auto; width: 18px; height: 18px; }
+.setup-alert { padding: 16px; border: 1px solid var(--critical); border-radius: var(--radius); background: var(--critical-bg); }
+.setup-alert p { overflow-wrap: anywhere; }
+.setup-secret { display: block; padding: 16px; background: var(--bg); font-size: 18px; letter-spacing: .08em; overflow-wrap: anywhere; }
+.setup-limits { margin: 12px 0; }
+.setup-limits > div { display: flex; justify-content: space-between; gap: 16px; border-bottom: 1px solid var(--grid); padding: 8px 0; }
+.setup-limits dt { flex: 1; }
+.setup-limits dd { flex: 1; margin: 0; text-align: right; overflow-wrap: anywhere; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.setup-strategy { display: block; color: var(--text-primary); }
+.setup-strategy p { margin-bottom: 0; }
+.setup-shell abbr { cursor: help; text-decoration: underline dotted; }
+@media (max-width: 600px) {
+  .setup-shell { margin: 8px auto; }
+  .setup-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .setup-steps button { font-size: 12px; padding: 6px 8px; }
+}

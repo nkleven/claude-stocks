@@ -151,12 +151,64 @@ position gets a fabricated trade.
 
 Current financial reads are run-scoped, not timestamp-partitioned. Positive
 `paper_run_id` query parameters select an archived run on orders, trades,
-performance, equity and report APIs. Daily reports have per-run uniqueness;
-legacy reports retain namespace zero, including reports already in progress at
-rollover. Shared market/model/settings evidence and operational logs remain
+performance, equity and report APIs. Daily reports have per-broker/per-run
+uniqueness. Migration 0021 separates legacy namespace zero by explicit broker
+provenance, including reports already in progress during a connection change.
+Reports without verifiable broker provenance stay preserved and audited in an
+unattributed namespace, outside connected accounts' report lists; no broker is
+guessed. Shared market/model/settings evidence and operational logs remain
 available. Before downgrading, back up/export these labels and histories:
 the older schema cannot represent multiple reports for the same date, and
-0019 refuses that downgrade rather than delete evidence.
+0019 and 0021 refuse lossy downgrades rather than delete evidence.
+
+Migration 0022 adds the platform setup credential store. Values are encrypted
+with the existing vault, bound to the credential name and version; plaintext
+is excluded from representations and audit details and registered for log
+redaction. Writes require paper mode, a persistent encryption key, a human
+actor/reason and an atomic expected-version match. Clearing retains a versioned
+tombstone so disconnect/reconnect cannot reuse a stale connection revision.
+This store does not select an account, create a broker or grant order approval.
+One database read binds credential values to their exact revisions. An outer
+activation transaction can include the credential write and its audit event,
+so a failed activation rolls both back. Paper runtime bundles resolve saved
+broker, data-provider and e-mail values over immutable deployment defaults;
+cleared credentials never restore those deployment values implicitly.
+Broker revision changes rebuild transports and stale trading services are
+fenced before reconciliation and submission. Paper cycle locks renew while
+held and are checked before side effects; live execution keeps its existing
+lock and authorization path.
+
+Migration 0023 persists non-secret setup acknowledgements with an expected
+version and audit trail. Missing or incomplete setup blocks entries and Resume,
+not exits or broker protective stops. Acknowledgements alone never complete
+setup or authorize trading. Synthetic test/replay bootstrap explicitly records
+completed setup rather than adding a production bypass. An unconfigured paper
+worker remains healthy while waiting for its saved connection and requires a
+fresh reconciliation when the connection appears or changes. Read-only Alpaca
+setup validation uses the fixed paper endpoint, rejects nonempty or blocked
+accounts, and cannot submit or cancel orders.
+
+Migration 0024 binds verified paper runs to a broker/account fingerprint;
+legacy identity stays unknown rather than being inferred. Downgrade refuses
+populated fingerprints instead of silently discarding attribution.
+`execution/setup_connection.py` activates only a flat paper account with typed
+human consent and a renewable operation lease. Old-account reconciliation,
+new-account verification, credential revisions, run archival, an explicit
+human-approved baseline and progress reset commit together. Ordinary
+reconciliation rejects an unexpected verified account before recording its
+equity. Lease ownership is context-local so an overlapping request cannot
+borrow another request's lock after losing its own.
+
+Authenticated `/api/v1/setup` routes expose non-secret resumable progress and
+admin-only paper mutations. `execution/setup_review.py` checks the real user,
+password/MFA policy, current credential revisions and config hash, configured
+bars/strategies, exact verified run and a fresh clean flat reconciliation.
+Completion and human autopilot resume share a transaction; acknowledgements
+cannot manufacture readiness. These new modules have broker/approval/control
+architecture boundaries. `/setup` performs actual password, MFA/recovery,
+paper-account, optional provider/e-mail and reviewed settings operations;
+secret inputs and recovery codes remain in component memory, never browser
+storage. The first unfinished step is reconstructed from persisted metadata.
 
 **Live-trading gate (enforced at config load):** `TRADING_MODE=live` is
 rejected unless `LIVE_TRADING_ENABLED=true` *and*

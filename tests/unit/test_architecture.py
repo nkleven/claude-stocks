@@ -166,6 +166,10 @@ def test_only_the_execution_package_imports_broker_code():
         "backend.database.repositories.paper_runs",
         "backend.api.browser_session",
         "backend.core.recovery_codes",
+        "backend.core.credentials",
+        "backend.core.setup",
+        "backend.core.credential_settings",
+        "backend.execution.fencing",
     ],
 )
 def test_autopilot_controls_cannot_reach_orders_or_modify_risk(module):
@@ -231,6 +235,59 @@ def test_paper_runtime_only_composes_services_and_never_sends_or_approves_orders
     } & set(calls(module))
 
 
+def test_paper_connection_validation_has_no_order_or_risk_control_path():
+    module = "backend.execution.paper_connection"
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "reset_paper_run",
+        "deactivate_kill_switch",
+        "authorize",
+        "rollover",
+    } & set(calls(module))
+    assert not {
+        dependency
+        for dependency in closure(module)
+        if in_package(dependency, "backend.risk", "backend.execution.live_gate")
+    }
+
+
+def test_paper_setup_connection_never_places_cancels_or_approves_orders_or_changes_risk_state():
+    module = "backend.execution.setup_connection"
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
+        "authorize",
+        "RiskState",
+    } & set(calls(module))
+    assert "backend.risk.approval" not in GRAPH[module]
+    assert "RiskState" not in {n.id for n in ast.walk(TREES[module]) if isinstance(n, ast.Name)}
+    assert {m for m in MODULES if "start_paper_connection" in set(calls(m))} == {module}
+
+
+@pytest.mark.parametrize("module", ["backend.execution.setup_review", "backend.api.routers.setup"])
+def test_setup_review_and_api_never_trade_or_reset_risk_controls(module):
+    assert not {d for d in GRAPH[module] if in_package(d, "backend.brokerages")}
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "run_cycle",
+        "_submit",
+        "reset_halt",
+        "reset_paper_run",
+        "start_paper_connection",
+        "deactivate_kill_switch",
+        "authorize",
+        "RiskState",
+    } & set(calls(module))
+
+
 def test_paper_reset_never_mints_approvals_or_changes_the_live_gate_or_kill_switch():
     module = "backend.execution.paper_reset"
     assert not {
@@ -244,7 +301,10 @@ def test_paper_reset_never_mints_approvals_or_changes_the_live_gate_or_kill_swit
     } & set(calls(module))
     assert "backend.risk.approval" not in GRAPH[module]
     assert "RiskState" not in {n.id for n in ast.walk(TREES[module]) if isinstance(n, ast.Name)}
-    assert {m for m in MODULES if "reset_paper_run" in set(calls(m))} == {module}
+    assert {m for m in MODULES if "reset_paper_run" in set(calls(m))} == {
+        module,
+        "backend.risk.service",
+    }
 
 
 def test_advisory_sources_cannot_request_settings_or_account_resets():
@@ -255,6 +315,7 @@ def test_advisory_sources_cannot_request_settings_or_account_resets():
             assert not {
                 "rollover",
                 "reset_paper_run",
+                "start_paper_connection",
                 "PaperAccountReset",
                 "PaperSettings",
                 "deactivate_kill_switch",

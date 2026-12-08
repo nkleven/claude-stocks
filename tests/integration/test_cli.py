@@ -432,7 +432,9 @@ def test_cli_trading(env, tmp_path, monkeypatch):
     # No broker configured: the trading commands say so.
     r = runner.invoke(app, ["trade", "reconcile"])
     assert r.exit_code == 2 and "BROKER=none" in r.stderr
-    assert runner.invoke(app, ["worker", "run", "--once"]).exit_code == 2
+    waiting = runner.invoke(app, ["worker", "run", "--once"])
+    assert waiting.exit_code == 0, waiting.output
+    assert json.loads(waiting.stdout)[0]["status"] == "waiting_for_setup"
 
     monkeypatch.setenv("BROKER", "simulated")
     monkeypatch.setenv("SIMULATED_BROKER_STATE_PATH", str(tmp_path / "sim.json"))

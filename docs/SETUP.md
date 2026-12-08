@@ -13,7 +13,9 @@
 ```bash
 cp .env.example .env
 # Edit .env: set POSTGRES_PASSWORD, JWT_SECRET and MODEL_SIGNING_KEY (each >= 32
-# chars, different values) and any provider keys.
+# chars, different values), plus a persistent CREDENTIAL_ENCRYPTION_KEYS value.
+# Generate the vault key separately; keep the same key on API and worker:
+python -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
 python -c "import secrets; print(secrets.token_urlsafe(48))"   # run once per secret
 
 docker compose --env-file .env -f docker/docker-compose.yml up -d --build
@@ -23,10 +25,15 @@ curl http://127.0.0.1:8000/ready
 Then open the dashboard at http://127.0.0.1:3000 and sign in as the default
 administrator ([First sign-in](#first-sign-in-the-default-administrator)).
 
-The stack runs PostgreSQL, Redis, a one-shot `migrate` service and the API (bound to
+The stack runs PostgreSQL, Redis, a one-shot `migrate` service, the paper worker,
+the dashboard and the API (bound to
 `127.0.0.1:8000`; put a TLS reverse proxy in front for remote access). The image runs
 as a non-root user with `ENVIRONMENT=production`, which refuses to start without
-`JWT_SECRET` and `MODEL_SIGNING_KEY`. Any CLI command can be run in the container:
+`JWT_SECRET` and `MODEL_SIGNING_KEY`. Browser credential storage also requires
+the persistent vault key. Keep its backup separate from encrypted database
+backups; losing it makes saved credentials and MFA seeds unrecoverable.
+Broker/provider/SMTP credentials can be saved through `/setup`, without
+restarting the API or worker. Any advanced CLI command can be run in the container:
 
 ```bash
 docker compose --env-file .env -f docker/docker-compose.yml run --rm api ingest bars --symbols SPY,AAPL
@@ -68,10 +75,16 @@ creates one administrator with a fixed, documented password:
 |---|---|
 | `admin` | `ChangeMe-Admin-1!` |
 
-The first sign-in with it must choose a new password: the dashboard opens
-**Choose a new password**, and the API answers every request except
+The first admin sign-in opens the resumable **Set up paper autopilot** wizard at
+`/setup`, beginning with a required new password. Follow its password, MFA,
+paper-account, provider, e-mail, risk, strategy and review steps
+([walkthrough](USER_GUIDE.md#first-sign-in-on-a-new-install)). The worker waits
+for verified setup; it never replaces missing Alpaca credentials with a simulator.
+Other accounts with a required password change still use **Choose a new password**.
+The API answers protected requests except
 `POST /api/v1/auth/password`, `GET /api/v1/auth/me`, `GET /api/v1/auth/session` and
-`POST /api/v1/auth/logout-all` with 403 `password_change_required` until it is
+`POST /api/v1/auth/logout-all` and read-only `GET /api/v1/setup`
+with 403 `password_change_required` until it is
 changed. The new password follows the usual rules (below) and can never be the
 default again; changing it signs out every other session of the account.
 

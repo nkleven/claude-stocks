@@ -9,7 +9,7 @@ from sqlalchemy import select
 from backend.api.browser_session import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
 from backend.core import totp
 from backend.core.cache import MemoryCache
-from backend.database.models import MfaRecoveryCode
+from backend.database.models import MfaRecoveryCode, User
 from backend.database.repositories.system import AuditRepository, UserRepository
 from backend.database.session import MIGRATIONS_DIR
 from tests.api.conftest import PASSWORDS, token
@@ -317,11 +317,19 @@ def test_admin_mfa_reset_discards_recovery_codes(client, container):
 
 def test_security_schema_roundtrip_preserves_users_and_revokes_old_sessions(client, container):
     headers = token(client, "trader")
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 200
+    with container.db.session() as s:
+        before = [
+            (u.id, u.username, u.token_version) for u in s.scalars(select(User).order_by(User.id))
+        ]
     cfg = Config()
     cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
     cfg.set_main_option("sqlalchemy.url", container.db.url.replace("%", "%%"))
     command.downgrade(cfg, "0019")
-    assert client.get("/api/v1/auth/me", headers=headers).status_code == 200
+    with container.db.session() as s:
+        assert [
+            (u.id, u.username, u.token_version) for u in s.scalars(select(User).order_by(User.id))
+        ] == before
     command.upgrade(cfg, "head")
     command.check(cfg)
     assert client.get("/api/v1/auth/me", headers=headers).status_code == 401

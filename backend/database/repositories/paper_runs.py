@@ -112,28 +112,37 @@ def rollover(
     actor: str,
     reason: str,
     now: datetime,
+    account_fingerprint: str | None = None,
 ) -> PaperRun:
     current = active_run_id(s, "paper", broker)
     if (current or 0) != expected_run_id:
         raise ValueError("The paper run changed. Refresh before requesting another reset.")
     if current is None:
+        previous = s.scalar(
+            select(PaperRun).where(PaperRun.broker == broker).order_by(PaperRun.id.desc()).limit(1)
+        )
         first = s.scalar(
             select(AccountSnapshot.ts)
             .where(AccountSnapshot.mode == "paper", AccountSnapshot.source == f"broker:{broker}")
             .order_by(AccountSnapshot.ts)
             .limit(1)
         )
-        old = PaperRun(
-            broker=broker,
-            label="Initial paper run",
-            is_legacy=True,
-            started_at=first or now,
-            ended_at=now,
-            actor=actor,
-            reason=reason,
+        legacy = s.scalar(
+            select(PaperRun).where(PaperRun.broker == broker, PaperRun.is_legacy.is_(True))
         )
-        s.add(old)
-        s.flush()
+        if legacy is None:
+            legacy = PaperRun(
+                broker=broker,
+                label="Initial paper run",
+                is_legacy=True,
+                started_at=first or now,
+                ended_at=now,
+                actor=actor,
+                reason=reason,
+            )
+            s.add(legacy)
+            s.flush()
+        old = previous or legacy
         for model, condition in (
             (Order, Order.broker == broker),
             (Trade, Trade.entry_order_id.in_(select(Order.id).where(Order.broker == broker))),
@@ -157,7 +166,7 @@ def rollover(
                     model.paper_run_id.is_(None),
                     condition,
                 )
-                .values(paper_run_id=old.id)
+                .values(paper_run_id=legacy.id)
             )
     else:
         old = s.get(PaperRun, current)
@@ -166,6 +175,7 @@ def rollover(
         s.flush()
     new = PaperRun(
         broker=broker,
+        account_fingerprint=account_fingerprint or old.account_fingerprint,
         label=label,
         is_legacy=False,
         started_at=now,

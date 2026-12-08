@@ -37,6 +37,7 @@ from backend.core.leader import LeaderLock
 from backend.core.logging import get_logger, redact
 from backend.data.ingestion import IngestionService
 from backend.database.repositories.paper_runs import active_run_id
+from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.trading import WorkerRunRepository
 from backend.database.session import Database
 from backend.execution.recovery import PaperDataRecovery
@@ -64,7 +65,7 @@ class TradingWorker:
         trading_config: LoadedTradingConfig,
         clock: Clock,
         calendar: TradingCalendar,
-        trading: TradingService,
+        trading: TradingService | None,
         ingestion: IngestionService,
         reporter: DailyReporter,
         leader: LeaderLock,
@@ -76,17 +77,22 @@ class TradingWorker:
         heartbeat: Any = None,
         recovery: PaperDataRecovery | None = None,
         reload_config: Callable[[], AppContainer] | None = None,
+        allow_unconfigured_paper: bool = False,
     ):
+        if allow_unconfigured_paper and trading is not None and trading.mode != "paper":
+            raise ConfigurationError("Setup-waiting workers are paper-only.")
+        if trading is None and (not allow_unconfigured_paper or reload_config is None):
+            raise ConfigurationError("An unconfigured paper worker needs a hot runtime connection.")
         self.db = db
         self.config = trading_config.config
         self.config_sha256 = trading_config.sha256
         self.clock = clock
         self.calendar = calendar
-        self.trading = trading
+        self._trading = trading
         self.ingestion = ingestion
         self.reporter = reporter
         self.leader = leader
-        self.mode = trading.mode
+        self.mode = trading.mode if trading is not None else "paper"
         self.schedule = WorkerSchedule(db, self.config, calendar, self.mode)
         self.poll_seconds = poll_seconds
         self.events = events
@@ -98,16 +104,32 @@ class TradingWorker:
         self.external_heartbeat = None
         self._started = False
         self.reload_config = reload_config
+        self._waiting_for_setup = False
+
+    @property
+    def trading(self) -> TradingService:
+        if self._trading is None:
+            raise ConfigurationError("Connect a paper broker in Setup before trading.")
+        return self._trading
 
     def _refresh_config(self) -> None:
         if self.mode != "paper" or self.reload_config is None:
             return
         c = self.reload_config()
-        if c.trader is None or c.trader.mode != "paper":
-            raise ConfigurationError("Hot settings require a paper trading service.")
-        if c.trader is self.trading:
+        if c.settings.trading_mode.value != "paper" or (
+            c.trader is not None and c.trader.mode != "paper"
+        ):
+            raise ConfigurationError("Hot connections require paper mode.")
+        if c.trader is self._trading:
             return
-        self.config, self.trading = c.trading.config, c.trader
+        previous = self._trading
+        self.config, self._trading = c.trading.config, c.trader
+        if (
+            previous is None
+            or c.trader is None
+            or previous.connection_fence.version != c.trader.connection_fence.version
+        ):
+            self._started = False
         self.config_sha256 = c.trading.sha256
         self.schedule = WorkerSchedule(self.db, self.config, self.calendar, self.mode)
         self.ingestion, self.reporter, self.events = c.ingestion, c.reports, c.notifications
@@ -139,6 +161,37 @@ class TradingWorker:
     def tick(self) -> list[dict[str, Any]]:
         """Run whatever is due now. Returns a summary of each job run."""
         self._refresh_config()
+        if self._trading is None:
+            reason = (
+                "The worker is healthy and waiting for a paper connection in Setup. "
+                "It will pick up saved credentials automatically; no restart is needed."
+            )
+            if not self._waiting_for_setup:
+                with self.db.session() as s:
+                    AuditRepository(s).record(
+                        "system",
+                        "worker.waiting_for_setup",
+                        self.clock.now(),
+                        "worker",
+                        details={"reason": reason},
+                    )
+                log.info(reason)
+                self._waiting_for_setup = True
+            return [{"job": "none", "status": "waiting_for_setup", "reason": reason}]
+        if self._waiting_for_setup:
+            with self.db.session() as s:
+                AuditRepository(s).record(
+                    "system",
+                    "worker.paper_connection_ready",
+                    self.clock.now(),
+                    "worker",
+                    details={
+                        "reason": "A paper adapter is configured. "
+                        "Reconcile before permitting entries.",
+                        "connection_version": self.trading.connection_fence.version,
+                    },
+                )
+            self._waiting_for_setup = False
         if not self.leader.acquire():
             return [{"job": "none", "reason": "another worker holds the leader lock"}]
         if self.mode == "paper":
@@ -432,7 +485,7 @@ class TradingWorker:
             if self.heartbeat is not None:
                 self.heartbeat.stopped()
             try:
-                if self.mode == "paper" and self.leader.held:
+                if self.mode == "paper" and self.leader.held and self._trading is not None:
                     self.trading.autopilot.stopped()
             finally:
                 self.leader.release()

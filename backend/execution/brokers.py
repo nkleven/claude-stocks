@@ -80,6 +80,9 @@ def build_broker(
         )
     creds = settings.broker_credentials(live=live)
     if creds is None:
+        if not live:
+            log.warning("Paper broker not connected; waiting for credentials in Setup.")
+            return None
         raise ConfigurationError(
             "Alpaca " + ("live" if live else "paper") + " API keys are not configured"
         )

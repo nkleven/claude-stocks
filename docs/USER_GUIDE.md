@@ -55,12 +55,12 @@ your username.
 |---|---|
 | `viewer` | See every page. Change nothing. |
 | `trader` | Everything a viewer can, plus **run the daily scanner**, **pause/resume paper autopilot** and **turn the kill switch on**. |
-| `admin` | Everything a trader can, plus **edit paper settings**, **reset a paper run**, **turn the kill switch off**, **reset an automatic halt** and **send a test notification**. |
+| `admin` | Everything a trader can, plus **complete first-run setup**, **edit paper settings**, **reset a paper run**, **turn the kill switch off**, **reset an automatic halt** and **send a test notification**. |
 
 Paper autopilot pause/resume is available through the authenticated API.
 Settings includes resume after a manual pause or completed reset. The home
-control-center buttons and first-run wizard are still pending; sign-in below
-is unchanged.
+control-center buttons are a subsequent delivery layer. Administrators complete
+the browser setup wizard before the first resume is allowed.
 
 Routine paper recovery now runs without operator action: a broker outage
 pauses new entries and resumes them only after a healthy connection and clean
@@ -88,11 +88,40 @@ user management screen.
 
 A new install has one account: username `admin`, password `ChangeMe-Admin-1!`.
 
-1. Sign in with it. The dashboard opens **Choose a new password**; no other page
-   opens until you do this.
-2. Enter the default password as **Current password**, then your new password
-   twice.
-3. Click **Change password**. You land on the Overview.
+The dashboard opens **Set up paper autopilot** at `/setup`. Its eight steps are:
+
+1. **Password:** replace the default password.
+2. **Protect sign-in:** optionally enroll an authenticator and save the ten
+   one-use recovery codes outside the browser. If the host requires admin MFA,
+   this step cannot be skipped.
+3. **Paper account:** choose Alpaca paper or the simulator. Enter only Alpaca
+   **paper** keys, review the account switch and type `CONNECT PAPER ACCOUNT`.
+   The app checks the account without placing or cancelling orders, then shows
+   its equity. Both old and new accounts must have no positions or working
+   orders. A verified account starts a separate paper run; old results stay
+   archived, not mixed into its baseline.
+4. **Data providers:** optionally save additional provider keys. Saved does not
+   mean validated online; check data freshness once ingestion has run.
+5. **Notifications:** save e-mail settings and send a test, or explicitly skip.
+   A skipped or failed delivery is not reported as sent. Webhooks are a later
+   delivery layer; without e-mail, use the dashboard to check for failures.
+6. **Risk profile:** read the description and exact limits, review the proposed
+   changes, then save. Limits cannot exceed the installation's ceilings.
+7. **Strategies:** review enabled strategies and their historical backtests.
+   None of the three walk-forward-tested defaults passed; this is evidence
+   gathering, not a promise of profit. Review changes before saving.
+8. **Review and start:** check the account, saved choices and trading hours.
+   **Start autopilot** requires a new clean, flat account reconciliation and
+   cannot bypass the kill switch, a halt or missing readiness checks.
+
+Progress is saved without storing secret form fields in browser storage.
+Reload or sign in again to resume at the first unfinished step. Password changes
+and completed MFA enrollment persist, but recovery codes are shown only in
+memory: save them before continuing. If another administrator changes a version
+or connection, reload and review rather than overwriting their choices.
+The worker reloads saved connections and settings without a restart. Starting
+does not force an immediate order: entries wait for a scheduled session cycle,
+fresh data, an eligible signal and independent risk approval.
 
 Do this straight after the first start, before anyone else can reach the
 dashboard. Anyone who signs in with the default first gets to choose the
@@ -549,7 +578,10 @@ The following are not part of the current dashboard:
 | Page loads, every panel shows an error | The API is not reachable. Check that the `api` service is running (`docker compose ... ps`). For a local build, `BACKEND_URL` must be set when the frontend is **built**, not only when started. |
 | Sent back to the sign-in page | Your session expired or was revoked. Sign in again. |
 | "account is locked" on sign-in | Ten failed attempts. Ask an administrator to unlock the account. |
-| Stuck on **Choose a new password** | The account has a default or one-time password. Change it to continue, or click **Sign out**. |
+| Setup says the vault is unavailable | The host needs a persistent encryption key shared by API and worker. Ask the installation owner; do not enter credentials until this is fixed. |
+| Paper account will not connect | Use Alpaca paper keys and a flat paper account with no working orders. Read the refusal; nothing was automatically closed or cancelled. |
+| Setup reports a version conflict | Another operation changed the saved state. Reload and review the current choices before retrying. |
+| Stuck on **Password** or **Choose a new password** | The account has a default or one-time password. Change it to continue, or click **Sign out**. |
 | Lots of "—" on the Overview | No reconciliation has run yet, so there is no account snapshot. Check **Trading activity → Worker runs**. |
 | Scanner shows **No completed scan available** | No scan has run yet. Click **Run daily analysis** (trader or admin), or wait for the scheduled post-close run. |
 | **Run daily analysis** returns an old run number | A scan already exists for that session, so it is shown instead. Tick **Recompute existing daily session** to run again. |

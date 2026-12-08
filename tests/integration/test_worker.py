@@ -17,7 +17,14 @@ from backend.core.errors import (
     RiskControlStateError,
 )
 from backend.core.leader import LeaderLock
-from backend.database.models import AccountSnapshot, AutopilotState, Order, Trade, WorkerRun
+from backend.database.models import (
+    AccountSnapshot,
+    AutopilotState,
+    DailyReport,
+    Order,
+    Trade,
+    WorkerRun,
+)
 from backend.database.repositories.system import AuditRepository
 from backend.execution.reports import (
     DailyReporter,
@@ -329,6 +336,47 @@ def test_daily_report_from_stored_records(setup, db, calendar, market, loaded):
     # An empty day reports nulls, not invented numbers.
     empty = reporter.build(date(2024, 7, 11))
     assert empty["account"] is None and empty["trades"]["realized_pnl"] == 0.0
+
+
+def test_initial_reports_are_isolated_across_paper_brokers(setup, db, calendar, loaded):
+    day = date(2024, 7, 10)
+    reporters = [
+        DailyReporter(db, loaded, setup.clock, calendar, "paper", broker=broker)
+        for broker in ("simulated", "alpaca")
+    ]
+    for reporter in reporters:
+        reporter.generate(day)
+    for reporter in reporters:
+        assert reporter.get(day)["paper_run"]["broker"] == reporter.broker
+        assert len(reporter.list()) == 1
+    with db.session() as s:
+        assert {(r.paper_run_id, r.broker) for r in s.query(DailyReport)} == {
+            (0, "simulated"),
+            (0, "alpaca"),
+        }
+
+
+def test_inflight_report_keeps_its_broker_namespace_after_connection_switch(
+    setup, db, calendar, loaded, monkeypatch
+):
+    day = date(2024, 7, 10)
+    reporter = DailyReporter(db, loaded, setup.clock, calendar, "paper", broker="simulated")
+    build = reporter.build
+
+    def build_then_switch(session_date):
+        report = build(session_date)
+        reporter.broker = "alpaca"
+        return report
+
+    monkeypatch.setattr(reporter, "build", build_then_switch)
+    reporter.generate(day)
+    assert reporter.get(day) is None
+    assert (
+        DailyReporter(db, loaded, setup.clock, calendar, "paper", broker="simulated").get(day)[
+            "paper_run"
+        ]["broker"]
+        == "simulated"
+    )
 
 
 def test_period_bounds():

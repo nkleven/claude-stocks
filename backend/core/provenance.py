@@ -19,6 +19,11 @@ import pandas as pd
 SYNTHETIC_PROVIDER_PREFIXES = ("synthetic",)
 
 
+def account_fingerprint(broker: str, account_id: str) -> str:
+    """Bind paper-run evidence without storing a raw brokerage account identifier."""
+    return hashlib.sha256(f"{broker}:{account_id}".encode()).hexdigest()
+
+
 def is_synthetic(providers: Mapping[str, int]) -> bool:
     return any(p.lower().startswith(SYNTHETIC_PROVIDER_PREFIXES) for p in providers)
 

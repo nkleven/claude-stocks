@@ -970,6 +970,37 @@ class PaperSettingsVersion(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime())
 
 
+class SetupState(Base):
+    """Non-secret first-run progress. A missing row is incomplete, never implicit consent."""
+
+    __tablename__ = "setup_state"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="singleton"),
+        CheckConstraint("version > 0", name="positive_version"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    version: Mapped[int] = mapped_column(Integer)
+    progress: Mapped[dict[str, bool]] = mapped_column(JSONType, default=dict)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    updated_by: Mapped[str] = mapped_column(String(64))
+
+
+class PlatformSecret(Base):
+    """Single-account application credentials; ciphertext is never an API response."""
+
+    __tablename__ = "platform_secrets"
+    __table_args__ = (CheckConstraint("version > 0", name="positive_version"),)
+
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer)
+    ciphertext: Mapped[str | None] = mapped_column(Text)
+    fingerprint: Mapped[str | None] = mapped_column(String(8))
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    updated_by: Mapped[str] = mapped_column(String(64))
+
+
 class PaperRun(Base):
     """A retained account episode; closing one never deletes its evidence."""
 
@@ -993,6 +1024,7 @@ class PaperRun(Base):
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
     broker: Mapped[str] = mapped_column(String(16))
+    account_fingerprint: Mapped[str | None] = mapped_column(String(64))
     label: Mapped[str] = mapped_column(String(80))
     is_legacy: Mapped[bool] = mapped_column(Boolean, default=False)
     started_at: Mapped[datetime] = mapped_column(UTCDateTime())
@@ -1133,7 +1165,7 @@ class WorkerRun(Base):
 class DailyReport(Base):
     __tablename__ = "daily_reports"
     __table_args__ = (
-        UniqueConstraint("mode", "session_date", "paper_run_id"),
+        UniqueConstraint("mode", "session_date", "paper_run_id", "broker"),
         CheckConstraint("mode IN ('paper', 'live')", name="valid_mode"),
         CheckConstraint("paper_run_id >= 0", name="non_negative_run"),
     )
@@ -1141,6 +1173,7 @@ class DailyReport(Base):
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
     mode: Mapped[str] = mapped_column(String(8))
     paper_run_id: Mapped[int] = mapped_column(BigIntPK, default=0, server_default="0")
+    broker: Mapped[str] = mapped_column(String(16), default="", server_default="")
     session_date: Mapped[date] = mapped_column(Date)
     report: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime())

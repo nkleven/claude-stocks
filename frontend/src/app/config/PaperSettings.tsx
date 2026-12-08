@@ -7,7 +7,7 @@ import { canTrade, isAdmin, post } from "@/lib/api";
 import { dateTime } from "@/lib/format";
 import { useApi } from "@/lib/useApi";
 
-const RISK_FIELDS = [
+export const RISK_FIELDS = [
   ["max_risk_per_trade_pct", "Risk per trade", "percent"],
   ["max_open_positions", "Open positions", "count"],
   ["max_position_pct", "One position's share of equity", "percent"],

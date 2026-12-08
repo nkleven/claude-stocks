@@ -26,6 +26,7 @@ from backend.api.routers import (
     risk,
     scanner,
     settings,
+    setup,
     signals,
     system,
     trading,
@@ -183,6 +184,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     app.include_router(regime.router)
     app.include_router(scanner.router)
     app.include_router(settings.router)
+    app.include_router(setup.router)
     app.include_router(paper_runs.router)
     app.include_router(orgs.router)
     return app

@@ -324,12 +324,15 @@ class DailyReportRepository:
     def __init__(self, session: Session):
         self.s = session
 
-    def get(self, mode: str, session_date: date, paper_run_id: int = 0) -> DailyReport | None:
+    def get(
+        self, mode: str, session_date: date, paper_run_id: int = 0, *, broker: str = ""
+    ) -> DailyReport | None:
         return self.s.scalars(
             select(DailyReport).where(
                 DailyReport.mode == mode,
                 DailyReport.session_date == session_date,
                 DailyReport.paper_run_id == paper_run_id,
+                DailyReport.broker == broker,
             )
         ).one_or_none()
 
@@ -340,8 +343,10 @@ class DailyReportRepository:
         report: dict[str, Any],
         now: datetime,
         paper_run_id: int = 0,
+        *,
+        broker: str = "",
     ):
-        row = self.get(mode, session_date, paper_run_id)
+        row = self.get(mode, session_date, paper_run_id, broker=broker)
         if row is None:
             row = DailyReport(
                 mode=mode,
@@ -350,6 +355,7 @@ class DailyReportRepository:
                 created_at=now,
                 updated_at=now,
                 paper_run_id=paper_run_id,
+                broker=broker,
             )
             self.s.add(row)
         else:
@@ -365,9 +371,10 @@ class DailyReportRepository:
         limit: int = 30,
         offset: int = 0,
         paper_run_id: int = 0,
+        broker: str = "",
     ):
         q = select(DailyReport)
-        q = q.where(DailyReport.paper_run_id == paper_run_id)
+        q = q.where(DailyReport.paper_run_id == paper_run_id, DailyReport.broker == broker)
         if mode is not None:
             q = q.where(DailyReport.mode == mode)
         q = q.order_by(DailyReport.session_date.desc()).limit(limit).offset(offset)

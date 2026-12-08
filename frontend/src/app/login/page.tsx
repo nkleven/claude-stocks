@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
-import { login } from "@/lib/api";
+import { isAdmin, login } from "@/lib/api";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -16,7 +16,7 @@ export default function LoginPage() {
     setError(undefined);
     try {
       const s = await login(String(f.get("username")), String(f.get("password")), String(f.get("code") ?? ""));
-      router.replace(s.mustChangePassword ? "/change-password" : "/");
+      router.replace(s.mustChangePassword ? (isAdmin(s.role) ? "/setup" : "/change-password") : "/");
     } catch (err) {
       setError((err as Error).message);
     } finally {

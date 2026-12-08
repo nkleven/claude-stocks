@@ -209,6 +209,7 @@ class DailyReporter:
                 report,
                 now,
                 (report.get("paper_run") or {}).get("report_key", 0),
+                broker=(report.get("paper_run") or {}).get("broker") or "",
             )
             AuditRepository(s).record(
                 triggered_by,
@@ -216,7 +217,12 @@ class DailyReporter:
                 now,
                 "daily_report",
                 row.id,
-                {"session_date": session_date.isoformat(), "mode": self.mode},
+                {
+                    "session_date": session_date.isoformat(),
+                    "mode": self.mode,
+                    "broker": row.broker or None,
+                    "paper_run_id": row.paper_run_id,
+                },
             )
         return report
 
@@ -227,6 +233,7 @@ class DailyReporter:
                 self.mode,
                 session_date,
                 scope.report_key if scope else 0,
+                broker=(scope.broker or "") if scope else "",
             )
             return dict(row.report) if row is not None else None
 
@@ -244,6 +251,7 @@ class DailyReporter:
                 limit=limit,
                 offset=offset,
                 paper_run_id=scope.report_key if scope else 0,
+                broker=(scope.broker or "") if scope else "",
             )
             return [
                 {

@@ -88,7 +88,7 @@ def get_user_pending_password_change(
     container: AppContainer = Depends(get_container),
 ) -> CurrentUser:
     """Like get_current_user, but also accepts a user who must change their password.
-    Only for /auth/me, /auth/session, /auth/password and /auth/logout-all."""
+    Only for /auth/me, /auth/session, /auth/password, /auth/logout-all and read-only /setup."""
     user = _authenticate(
         credential(request, token, container.settings.effective_jwt_secret()),
         container,

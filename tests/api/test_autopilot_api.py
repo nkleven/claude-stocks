@@ -5,18 +5,23 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
 from backend.api.app import create_app
+from backend.core.credentials import PlatformCredentials
 from backend.core.errors import RiskControlStateError
+from backend.core.vault import Vault
 from backend.database.models import (
     AutopilotState,
     PaperStrategyControl,
     RiskState,
     SessionWatchlist,
+    SetupState,
 )
 from backend.database.repositories.system import AuditRepository
 from backend.execution.autopilot import AutopilotService
+from backend.execution.runtime import PaperRuntime
 from tests.api.conftest import token
 from tests.api.test_trading_api import build
 from tests.fixtures.trading import rows
@@ -129,6 +134,126 @@ def test_traders_pause_and_resume_with_audit_and_no_risk_mutations(sim, db):
         events = AuditRepository(s).list(actor="trader")
         assert {e.action for e in events} >= {"autopilot.paused", "autopilot.resumed"}
         assert all(e.details["reason"] for e in events if e.action.startswith("autopilot."))
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_setup_gate_blocks_entries_and_resume_but_preserves_existing_broker_stops(sim, db, missing):
+    client, c, _, prices, *_ = sim
+    assert c.trader.run_cycle().count("submitted") == 1
+    assert c.broker.get_positions()
+    with db.session() as s:
+        row = s.get(SetupState, 1)
+        if missing:
+            s.delete(row)
+        else:
+            row.completed_at = None
+    trader = token(client, "trader")
+    status = client.get(PATH, headers=trader).json()
+    assert status["state"] == "paused" and "setup checklist" in status["reason"]
+    assert not status["entries_allowed"] and status["exits_allowed"]
+    response = client.post(f"{PATH}/resume", headers=trader, json=REASON)
+    assert response.status_code == 409 and "setup checklist" in response.json()["detail"]
+    assert c.trader.run_cycle().count("submitted") == 0
+    prices["AAA"] = 1.0
+    c.trader.reconcile()
+    assert c.broker.get_positions() == []
+
+
+def test_disconnecting_hot_reloads_without_restart_and_fences_old_services_before_broker_reads(
+    sim,
+    db,
+    monkeypatch,
+):
+    _, c, *_ = sim
+    c.vault = Vault([Fernet.generate_key().decode()])
+    store = PlatformCredentials(db, c.vault, c.clock, "paper")
+    previous = c.trader
+    store.save(
+        "paper-broker",
+        None,
+        expected_version=0,
+        actor="admin",
+        reason="Disconnect before connecting a different paper account.",
+    )
+
+    def forbidden_read():
+        raise AssertionError("A stale service must never reach the old account.")
+
+    monkeypatch.setattr(c.broker, "get_account", forbidden_read)
+    for action in (previous.run_cycle, previous.reconcile, previous.reconciler.run):
+        with pytest.raises(RiskControlStateError, match="connection changed"):
+            action()
+    runtime = PaperRuntime(c)
+    refreshed = runtime.refresh()
+    assert refreshed.trader is None and refreshed.broker is None
+    assert refreshed.credential_versions == (("paper-broker", 1),)
+    assert previous.broker is c.broker
+    with db.session() as s:
+        assert len(AuditRepository(s).list(action="credentials.stale_operation_blocked")) == 3
+        assert len(AuditRepository(s).list(action="credentials.applied")) == 1
+
+
+@pytest.mark.parametrize("failure", ["connection", "lease"])
+def test_connection_or_lease_changed_after_approval_blocks_submission(
+    sim, db, monkeypatch, failure
+):
+    _, c, *_ = sim
+    c.vault = Vault([Fernet.generate_key().decode()])
+    store = PlatformCredentials(db, c.vault, c.clock, "paper")
+    decide = c.trader._decide
+
+    def change_after_approval(*args, **kwargs):
+        decision = decide(*args, **kwargs)
+        if failure == "connection":
+            store.save(
+                "paper-broker",
+                None,
+                expected_version=0,
+                actor="admin",
+                reason="Disconnect while an old service still holds an approval.",
+            )
+        else:
+            c.cache.delete("lock:trading:cycle")
+        return decision
+
+    monkeypatch.setattr(c.trader, "_decide", change_after_approval)
+    result = c.trader.run_cycle()
+    assert result.status.value == "failed" and result.count("submitted") == 0
+    assert not c.broker.get_positions()
+    if failure == "connection":
+        with db.session() as s:
+            assert AuditRepository(s).list(action="credentials.stale_operation_blocked")
+
+
+def test_overlapping_operations_cannot_borrow_each_others_lease(sim, monkeypatch):
+    from contextvars import Context
+
+    from backend.core.errors import LockNotAcquiredError
+    from backend.core.leader import LeaderLock
+
+    _, c, *_ = sim
+    monkeypatch.setattr(LeaderLock, "start_heartbeat", lambda _: None)
+    first_context, second_context = Context(), Context()
+    first, second = c.trader._operation(), c.trader._operation()
+    first_context.run(first.__enter__)
+    second_entered, first_exited = False, False
+    try:
+        c.cache.delete("lock:trading:cycle")
+        second_context.run(second.__enter__)
+        second_entered = True
+        with pytest.raises(LockNotAcquiredError, match="lost its lock"):
+            first_context.run(c.trader._guard_connection)
+        first_context.run(first.__exit__, None, None, None)
+        first_exited = True
+        second_context.run(c.trader._guard_connection)
+        c.cache.delete("lock:trading:cycle")
+        with pytest.raises(LockNotAcquiredError, match="lost its lock"):
+            second_context.run(c.trader._guard_connection)
+    finally:
+        if second_entered:
+            second_context.run(second.__exit__, None, None, None)
+        if not first_exited:
+            first_context.run(first.__exit__, None, None, None)
 
 
 @pytest.mark.parametrize(

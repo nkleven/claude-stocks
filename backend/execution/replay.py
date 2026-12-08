@@ -24,7 +24,7 @@ from backend.core.jobs import JobManager
 from backend.core.leader import LeaderLock
 from backend.core.provenance import document_fingerprint, json_document
 from backend.data.providers.registry import ProviderRegistry
-from backend.database.models import Order, RiskDecisionRecord, Trade, WorkerRun
+from backend.database.models import Order, RiskDecisionRecord, SetupState, Trade, WorkerRun
 from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database, run_migrations
 from backend.execution.recovery import PaperDataRecovery
@@ -81,6 +81,28 @@ class WorkerReplay:
         )
         self.db = Database(f"sqlite:///{self.output / 'replay.db'}")
         run_migrations(self.db.url)
+        with self.db.session() as s:
+            s.add(
+                SetupState(
+                    id=1,
+                    version=1,
+                    progress={},
+                    completed_at=self.clock.now(),
+                    updated_at=self.clock.now(),
+                    updated_by="synthetic-replay",
+                )
+            )
+            AuditRepository(s).record(
+                "system",
+                "replay.setup_initialized",
+                self.clock.now(),
+                "setup",
+                1,
+                {
+                    "reason": "Explicit simulated setup in the isolated replay; "
+                    "no real-account consent."
+                },
+            )
         self.cache = MemoryCache(monotonic=lambda: self.clock.now().timestamp())
         self.registry = ProviderRegistry({self.provider.name: self.provider}, {})
         self.settings = settings.model_copy(

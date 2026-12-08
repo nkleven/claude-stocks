@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import hashlib
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
@@ -63,10 +65,12 @@ from backend.core.errors import (
     BrokerRejectedError,
     DuplicateOrderError,
     LiveTradingNotAuthorizedError,
+    LockNotAcquiredError,
     RiskViolationError,
     TradingSystemError,
 )
 from backend.core.events import EventKind, EventSink, safe_emit
+from backend.core.leader import LeaderLock
 from backend.core.logging import get_logger, redact
 from backend.data.history import load_daily
 from backend.data.service import MarketDataService
@@ -87,6 +91,7 @@ from backend.database.repositories.trading import (
 )
 from backend.database.session import Database
 from backend.execution.autopilot import AutopilotService
+from backend.execution.fencing import PaperConnectionFence
 from backend.execution.gateway import OrderGateway
 from backend.execution.journal import OrderContext, OrderJournal
 from backend.execution.live_gate import LiveGate
@@ -211,6 +216,7 @@ class TradingService:
         sleep: Callable[[float], None] = time.sleep,
         events: EventSink | None = None,
         regime: Any = None,
+        connection_version: int = 0,
     ):
         self.db = db
         self.trading = trading
@@ -226,6 +232,10 @@ class TradingService:
         self.mode = risk.account_mode
         self.sleep = sleep
         self.events = events
+        self.connection_fence = PaperConnectionFence(db, clock, self.mode, connection_version)
+        self._cycle_lease: ContextVar[LeaderLock | None] = ContextVar(
+            "paper_cycle_lease", default=None
+        )
         self.schedule = WorkerSchedule(db, self.config, calendar, self.mode)
         self.autopilot = AutopilotService(
             db,
@@ -261,7 +271,36 @@ class TradingService:
             journal=self.journal,
             risk=risk,
             events=events,
+            guard=self._guard_connection,
         )
+
+    def _guard_connection(self) -> None:
+        lease = self._cycle_lease.get()
+        if lease is not None and not lease.renew():
+            raise LockNotAcquiredError(
+                "The paper operation lost its lock; no further changes are allowed."
+            )
+        self.connection_fence.require_current()
+
+    @contextmanager
+    def _operation(self) -> Iterator[None]:
+        if self.mode != "paper":
+            with self.cache.lock(CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL):
+                yield
+            return
+        lease = LeaderLock(self.cache, name=CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL)
+        if not lease.acquire():
+            raise LockNotAcquiredError(
+                "Another trading operation is in progress. Try again shortly."
+            )
+        token = self._cycle_lease.set(lease)
+        try:
+            lease.start_heartbeat()
+            self._guard_connection()
+            yield
+        finally:
+            self._cycle_lease.reset(token)
+            lease.release()
 
     # -- schedule ----------------------------------------------------------------------
 
@@ -279,7 +318,7 @@ class TradingService:
 
     def reconcile(self, triggered_by: str = "system") -> ReconcileResult:
         """Reconcile under the cycle lock (never at the same time as a cycle)."""
-        with self.cache.lock(CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL):
+        with self._operation():
             rec = self._reconcile_account(triggered_by)
             if rec.ok:
                 self._emergency(triggered_by)
@@ -315,7 +354,7 @@ class TradingService:
     def apply_controls(self, triggered_by: str = "system") -> dict[str, Any] | None:
         """Run the emergency procedure now (e.g. right after the kill switch is
         turned on), under the cycle lock. None when trading is not halted."""
-        with self.cache.lock(CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL):
+        with self._operation():
             return self._emergency(triggered_by)
 
     # -- emergency procedure -----------------------------------------------------------
@@ -425,6 +464,7 @@ class TradingService:
         return out
 
     def _cancel_entries(self, out: dict[str, Any]) -> None:
+        self._guard_connection()
         with self.db.session() as s:
             entries = [
                 (o.id, o.symbol, o.client_order_id, o.broker_order_id)
@@ -519,7 +559,7 @@ class TradingService:
         as_of = ensure_utc(as_of)
         if as_of > now:
             raise ValueError("the decision time cannot be in the future")
-        with self.cache.lock(CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL):
+        with self._operation():
             with self.db.session() as s:
                 run_id = (
                     WorkerRunRepository(s)
@@ -888,6 +928,7 @@ class TradingService:
         decision: dict[str, Any],
         can_submit: Callable[[], bool],
     ) -> dict[str, Any]:
+        self._guard_connection()
         key = approval.idempotency_key
         if self.mode == "paper" and approval.intent is OrderIntent.OPEN:
             reason = self.autopilot.entry_block_reason() or self.performance.entry_block_reason(
@@ -1094,6 +1135,7 @@ class TradingService:
         if not legs:
             return True, "no protective orders open"
         for _, _, broker_id in legs:
+            self._guard_connection()
             try:
                 self.broker.cancel_order(broker_id)
             except BrokerError as exc:

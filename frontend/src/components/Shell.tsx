@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { ApiError, getSession, logout, restoreSession, type Session } from "@/lib/api";
+import { ApiError, getSession, isAdmin, logout, restoreSession, type Session } from "@/lib/api";
+import type { SetupStatus } from "@/lib/setup";
 import { useApi } from "@/lib/useApi";
 import { Badge } from "./ui";
 
@@ -34,6 +35,20 @@ function ModeBadge() {
   return <Badge tone="good">{data.trading_mode} mode</Badge>;
 }
 
+function SetupGate({ children, role }: { children: ReactNode; role: Session["role"] }) {
+  const path = usePathname();
+  const router = useRouter();
+  const { data, error, loading, reload } = useApi<SetupStatus>("/api/v1/setup", 60_000);
+  const redirect = path === "/" && isAdmin(role) && data?.writable && !data.completed_at;
+  useEffect(() => { if (redirect) router.replace("/setup"); }, [redirect, router]);
+  if (redirect || (path === "/" && loading && !data)) return <p role="status">Loading your saved setup...</p>;
+  if (path === "/" && error) return <div role="alert"><p className="error">Could not check setup: {error}</p><button onClick={reload}>Try again</button></div>;
+  return <>{data?.writable && !data.completed_at && <aside className="note" role="status">
+    Setup is unfinished. New entries stay paused; existing exits remain managed.{" "}
+    <Link href="/setup">{isAdmin(role) ? "Finish setup" : "View the setup checklist"}</Link>
+  </aside>}{children}</>;
+}
+
 export function Shell({ children }: { children: ReactNode }) {
   const path = usePathname();
   const router = useRouter();
@@ -43,6 +58,7 @@ export function Shell({ children }: { children: ReactNode }) {
   const [signingOut, setSigningOut] = useState(false);
   const isLogin = path === "/login";
   const isChangePassword = path === "/change-password";
+  const isSetup = path === "/setup";
 
   useEffect(() => {
     let active = true;
@@ -53,7 +69,8 @@ export function Shell({ children }: { children: ReactNode }) {
         const s = await restoreSession();
         if (!active) return;
         setSession(s); setReady(true);
-        if (s.mustChangePassword && !isChangePassword) router.replace("/change-password");
+        if (s.mustChangePassword && !isChangePassword && !isSetup)
+          router.replace(isAdmin(s.role) ? "/setup" : "/change-password");
       } catch (e) {
         if (!active) return;
         setReady(true);
@@ -66,7 +83,7 @@ export function Shell({ children }: { children: ReactNode }) {
       setSession(null);
       router.replace("/login");
     };
-    const mustChange = () => router.replace("/change-password");
+    const mustChange = () => router.replace(isAdmin(getSession()?.role) ? "/setup" : "/change-password");
     window.addEventListener("ats:signed-out", out);
     window.addEventListener("ats:password-change-required", mustChange);
     return () => {
@@ -74,14 +91,14 @@ export function Shell({ children }: { children: ReactNode }) {
       window.removeEventListener("ats:signed-out", out);
       window.removeEventListener("ats:password-change-required", mustChange);
     };
-  }, [isLogin, isChangePassword, router]);
+  }, [isLogin, isChangePassword, isSetup, router]);
 
   if (isLogin) return <main>{children}</main>;
   if (!ready || !session) return <main>{error ? <><p className="error" role="alert">{error}</p><button onClick={() => window.location.reload()}>Reload and try again</button></> : <p className="muted">Loading…</p>}</main>;
-  if (isChangePassword || session.mustChangePassword) {
+  if (isSetup || isChangePassword || session.mustChangePassword) {
     return (
       <SessionContext.Provider value={session}>
-        <main>{isChangePassword ? children : <p className="muted">Loading…</p>}</main>
+        <main>{isChangePassword || isSetup ? children : <p className="muted">Loading…</p>}</main>
       </SessionContext.Provider>
     );
   }
@@ -118,7 +135,7 @@ export function Shell({ children }: { children: ReactNode }) {
           </div>
         </div>
       </header>
-      <main>{error && <p className="error" role="alert">{error}</p>}{children}</main>
+      <main>{error && <p className="error" role="alert">{error}</p>}<SetupGate role={session.role}>{children}</SetupGate></main>
       <footer>
         Paper results use simulated fills and do not predict live results. Model outputs are
         estimates, not certainties. Nothing on this dashboard is investment advice or a promise of

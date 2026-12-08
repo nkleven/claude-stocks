@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import asdict
 from typing import Any, Literal
 
@@ -14,7 +15,8 @@ from backend.core.config import LoadedTradingConfig
 from backend.core.errors import RiskControlStateError
 from backend.core.events import EventKind, EventSink, Severity, safe_emit
 from backend.core.logging import redact
-from backend.database.models import AutopilotState, RiskState
+from backend.core.setup import SETUP_REQUIRED
+from backend.database.models import AutopilotState, RiskState, SetupState
 from backend.database.repositories.paper_runs import pending_reset
 from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.upsert import bulk_upsert
@@ -63,17 +65,24 @@ class AutopilotService:
             else None
         )
 
+    @staticmethod
+    def _setup_reason(s: Session) -> str | None:
+        setup = s.get(SetupState, 1)
+        return SETUP_REQUIRED if setup is None or setup.completed_at is None else None
+
     def _ensure(self, s: Session) -> AutopilotState:
         now = self.clock.now()
-        reason = "Paper autopilot started; every order still requires risk approval."
+        setup = self._setup_reason(s)
+        reason = setup or "Paper autopilot started; every order still requires risk approval."
+        state = "paused" if setup else "running"
         inserted = bulk_upsert(
             s,
             AutopilotState.__table__,
             [
                 {
                     "id": 1,
-                    "state": "running",
-                    "desired_state": "running",
+                    "state": state,
+                    "desired_state": state,
                     "reason": reason,
                     "desired_reason": reason,
                     "broker_paused": False,
@@ -88,7 +97,12 @@ class AutopilotService:
         assert row is not None
         if inserted:
             AuditRepository(s).record(
-                "system", "autopilot.started", now, "autopilot", 1, {"reason": reason}
+                "system",
+                "autopilot.initialized" if setup else "autopilot.started",
+                now,
+                "autopilot",
+                1,
+                {"reason": reason},
             )
         return row
 
@@ -100,6 +114,8 @@ class AutopilotService:
         reset = self._reset_reason(s)
         if not halt and reset:
             state, reason = "paused", reset
+        if not halt and (setup := self._setup_reason(s)):
+            state, reason = "paused", setup
         if (row.state, row.reason) != (state, reason):
             before = row.state
             row.state, row.reason = state, reason
@@ -168,12 +184,21 @@ class AutopilotService:
                 {"from": before, "to": "stopped", "reason": row.reason},
             )
 
-    def change(self, state: Literal["paused", "running"], actor: str, reason: str) -> None:
+    def change(
+        self,
+        state: Literal["paused", "running"],
+        actor: str,
+        reason: str,
+        *,
+        session: Session | None = None,
+    ) -> None:
         self.require_paper()
         reason = redact(reason.strip())
         if not 3 <= len(reason) <= 500:
             raise ValueError("Give a reason between 3 and 500 characters.")
-        with self.db.session() as s:
+        with nullcontext(session) if session is not None else self.db.session() as s:
+            if state == "running" and (setup := self._setup_reason(s)):
+                raise RiskControlStateError(setup)
             if state == "running" and self._reset_reason(s):
                 raise RiskControlStateError(self._reset_reason(s))
             if state == "running" and self._halt_reason(s):
@@ -197,6 +222,8 @@ class AutopilotService:
     def entry_block_reason(self) -> str | None:
         self.require_paper()
         with self.db.session() as s:
+            if reason := self._setup_reason(s):
+                return reason
             if reason := self._reset_reason(s):
                 return reason
             row = s.get(AutopilotState, 1)
@@ -229,6 +256,13 @@ class AutopilotService:
                     state, reason = "paused", row.broker_reason
             if self.mode == "paper" and not halt and (reset := self._reset_reason(s)):
                 state, reason = "paused", reset
+            if (
+                self.mode == "paper"
+                and self.enabled
+                and not halt
+                and (setup := self._setup_reason(s))
+            ):
+                state, reason = "paused", setup
             out = {
                 "mode": self.mode,
                 "state": state,

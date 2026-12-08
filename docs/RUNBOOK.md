@@ -29,6 +29,7 @@ stops keep protecting positions.
 | Database role setup | §9 |
 | Live trading | RUNBOOKS.md: Live trading; §10 |
 | Paper account reset is unfinished | §11 |
+| First-run setup cannot finish | §12 |
 
 ## 1. Emergency procedure fired (`emergency_shutdown` notification)
 
@@ -193,6 +194,27 @@ intentional; do not start a second request or delete history to make it disappea
 If reconciliation still cannot settle, leave entries paused and investigate.
 The [paper reset guide](USER_GUIDE.md#start-a-separate-paper-run) describes the
 normal flow.
+
+## 12. First-run setup cannot finish
+
+Start at `/setup` while signed in as an administrator. A missing or unfinished
+setup blocks entries and Resume, not existing protective exits or broker stops.
+Never delete setup/credential/run rows or loosen risk limits to bypass a refusal.
+
+| Refusal | Action |
+|---|---|
+| Vault is not persistent | The installation owner must supply the same persistent `CREDENTIAL_ENCRYPTION_KEYS` to API and worker, then restart those services. Do not lose or log the existing key when correcting deployment configuration. |
+| Paper credentials rejected | Use keys from Alpaca's paper dashboard. The validator uses only the fixed paper endpoint, never a live fallback. |
+| Positions or orders already exist | Review protection in the old and proposed paper accounts. Wait for normal exits or explicitly manage them in the paper broker's dashboard. Connection does not flatten or cancel for you. |
+| Account, configuration or version changed | Reload the wizard, review the current account and diff, then retry. Do not blindly retry a stale review. |
+| Another operation owns the account | Wait for its reconciliation/cycle/reset to finish. A lost lease fails closed; do not remove shared locks manually. |
+| E-mail test not sent | Read its delivery reason. Correct the complete SMTP connection, including optional credentials, then test again. Skipping is explicit and means no e-mail outage alert. |
+| Start refuses readiness | Finish required password/MFA and saved choices; check provider routing, pending reset, account reconciliation, kill switch and halts. Acknowledgements alone are not authorization. |
+
+Upgrades with existing positions also preserve exits while setup is unfinished.
+Previously unattributed report/account evidence is not guessed or attached to a
+newly connected account. Keep it for investigation. See the
+[setup walkthrough](USER_GUIDE.md#first-sign-in-on-a-new-install).
 
 ## Daily market scanner operations
 

@@ -476,3 +476,69 @@ Dependabot covers pip/npm/actions. Hosted CI and external penetration testing
 are not claimed. S3-S6 status is updated in SECURITY_REVIEW.md; setup/MFA
 enrollment UI, broader dashboard work and the remaining delivery layers are
 still pending. No new code changes the live gate or risk engine.
+
+### Resumable paper setup (delivery layer 8)
+
+Migrations 0021-0024 and regressions now cover broker-separated report
+namespaces, vault-backed platform credentials and resumable, audited non-secret
+setup progress. Unattributed legacy reports remain preserved rather than being
+assigned to whichever account connects next. Credential writes can join an
+outer activation transaction and retain monotonically increasing tombstones.
+Immutable paper runtime bundles hot-load broker/provider/e-mail connections;
+stale bundles are refused before broker reads and before submission, even if
+they already obtained a sealed risk approval. Paper operation locks renew
+and fail closed when ownership is lost; context-local ownership prevents one
+overlapping request from borrowing another request's lease.
+
+An unconfigured paper worker now waits without inventing a simulated account.
+A real threaded worker/loopback-health test verifies healthy waiting and
+subsequent adoption/reconciliation of a saved persistent simulator connection
+without restarting. Incomplete setup blocks entries and Resume while existing
+broker stops still execute. Standalone replay explicitly initializes its own
+synthetic setup; production has no bypass flag. Read-only paper validation is
+tested against mocked HTTP, including live-mode/live-key refusal and refusal
+to cancel existing orders or positions.
+
+Verified activation requires typed human consent, a renewed operation lease,
+flat old/new paper accounts and exact credential/run versions. The credential
+write, account fingerprint, archived run, explicit new baseline and progress
+reset commit together. Ordinary reconciliation rejects an unexpected verified
+account before recording equity. Start checks actual password/MFA policy,
+providers, strategies, credentials/config hash, run identity, completed choices
+and a fresh clean flat reconciliation with an active, unblocked, positive-equity
+account; completion and resume are atomic.
+All new mutation paths refuse live mode. The live gate and risk engine remain
+unchanged.
+
+The eight-step `/setup` wizard now performs password change, authenticator
+enrollment and recovery-code acknowledgement, read-only paper connection with
+equity, optional provider/e-mail storage and delivery test, reviewed profiles
+and strategy diffs, and actual Start. Fresh admins are redirected to it; progress
+resumes after reload. Secrets/codes stay in component memory. Loading and
+conflict states do not manufacture readiness or overwrite partially loaded
+strategy settings. The wizard uses existing responsive light/dark dashboard
+tokens; the requested `frontend-design` skill was unavailable, not silently
+substituted. No charts were added.
+
+The full SQLite suite passed **1,263 tests, 11 skipped** and the full
+PostgreSQL/Redis suite **1,273 tests, 1 skipped** (shellcheck unavailable).
+These include both
+60-session clean/combined-chaos replay acceptance cases, which require nonzero
+orders and closed trades, complete jobs, no duplicate/unprotected orders and
+settled reconciliation. The foundation selection passed **199 tests on each
+database**. After reproducing and fixing Start accepting a newly blocked account,
+the final setup/API/architecture selection passed **71 on each database**,
+including two new regressions beyond those full-suite counts. Frontend:
+**61 tests**, TypeScript and production build passed; Ruff/format and diff
+checks passed.
+
+A local production-build browser walkthrough at **375 x 812** completed fresh
+admin sign-in, password, mandatory MFA, ten recovery codes, typed persistent
+simulator connection with $100,000 equity, reload/resume, reviewed settings and
+Start. It confirmed paper/running status, no browser token storage, httpOnly
+session visibility, sampled steps without horizontal overflow, and no console
+errors on final Home navigation. This used synthetic local data, not real
+Alpaca/SMTP or deployed TLS; it is not a timed non-developer usability study.
+The home control center, webhook configuration, remaining dashboard/lifecycle/
+operations layers and hosted end-to-end CI are still pending. Still **0 verified
+real paper trades**, with no profitability or deployed acceptance claim.

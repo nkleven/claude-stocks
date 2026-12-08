@@ -1306,7 +1306,9 @@ def worker_run(
         typer.secho("The autopilot worker runs only in paper mode.", fg=typer.colors.RED, err=True)
         raise typer.Exit(2)
     with _container() as c:
-        trader = _trader_or_exit(c)
+        trader = c.trader
+        if trader is None and c.settings.trading_mode is not TradingMode.PAPER:
+            trader = _trader_or_exit(c)
         if isinstance(c.cache, MemoryCache):
             if c.settings.environment in (Environment.STAGING, Environment.PRODUCTION):
                 typer.secho(
@@ -1342,6 +1344,7 @@ def worker_run(
             scanner=c.scanner,
             monitor=c.monitor,
             reload_config=runtime.refresh,
+            allow_unconfigured_paper=c.settings.trading_mode is TradingMode.PAPER,
         )
         if c.settings.trading_mode is TradingMode.PAPER:
             from backend.execution.recovery import PaperDataRecovery
