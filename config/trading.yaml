@@ -74,6 +74,11 @@ data:
     wide_spread_warning_pct: 0.02
     allow_extended_hours: false
 
+paper_settings_ceilings:
+  # Balanced keeps 5 positions. Only an explicit human setting/profile may use 8.
+  # This is still validated against RiskConfig's hard ceiling; UI cannot edit it.
+  max_open_positions: 8
+
 risk:
   # Phase 10 initial configuration (MAX_RISK_PER_TRADE=0.005, MAX_OPEN_POSITIONS=5,
   # MAX_PORTFOLIO_RISK=0.02, MAX_DAILY_LOSS=0.015, MAX_DRAWDOWN=0.08,

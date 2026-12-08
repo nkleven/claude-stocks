@@ -19,8 +19,10 @@ The default output is a new, git-ignored `data/replays/<unique-id>` directory.
 Existing directories are refused, never reset or overwritten. Invalid dates,
 empty session ranges and configured live mode are refused before creating
 replay records. The configured source is only read: market instruments, bars,
-news and earnings. Source orders, users, settings overlays, model/credential
-vault records and account history are not copied.
+news, earnings and the current validated paper settings overlay. The effective
+settings become the isolated replay's baseline; its later local settings changes
+are recorded separately. Source orders, users, model/credential vault records
+and account history are not copied.
 
 Every replay creates its own migrated SQLite database, persistent simulated
 broker account and in-process cache. It never constructs the configured external
@@ -52,7 +54,8 @@ advancing ingestion without advancing the replay clock.
 
 Each completed replay produces `replay.db`, `account.json`, `config.json` and
 `result.json`. The result records the exact effective configuration hash
-(separate from the source YAML hash), input fingerprint, source data coverage,
+(separate from the source YAML hash), final configuration hash/settings versions,
+input fingerprint, source data coverage,
 job counts, failures, missing mandatory jobs, order/trade counts, invariant
 violations and final reconciliation status.
 

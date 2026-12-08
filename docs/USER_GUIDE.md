@@ -24,7 +24,7 @@ secured, see [DASHBOARD.md](DASHBOARD.md).
 8. [Trading activity: what happened](#8-trading-activity-what-happened)
 9. [Strategies: results and backtests](#9-strategies-results-and-backtests)
 10. [Risk: kill switch and halts](#10-risk-kill-switch-and-halts)
-11. [Configuration: settings and test e-mail](#11-configuration-settings-and-test-e-mail)
+11. [Settings: profiles, history and paper reset](#11-settings-profiles-history-and-paper-reset)
 12. [What the dashboard cannot do](#12-what-the-dashboard-cannot-do)
 13. [Troubleshooting](#13-troubleshooting)
 
@@ -54,12 +54,13 @@ your username.
 | Role | On the dashboard you can |
 |---|---|
 | `viewer` | See every page. Change nothing. |
-| `trader` | Everything a viewer can, plus **run the daily scanner** and **turn the kill switch on**. |
-| `admin` | Everything a trader can, plus **turn the kill switch off**, **reset an automatic halt** and **send a test notification**. |
+| `trader` | Everything a viewer can, plus **run the daily scanner**, **pause/resume paper autopilot** and **turn the kill switch on**. |
+| `admin` | Everything a trader can, plus **edit paper settings**, **reset a paper run**, **turn the kill switch off**, **reset an automatic halt** and **send a test notification**. |
 
-Paper autopilot pause/resume is now available to traders and administrators
-through the authenticated API. The dashboard buttons and first-run wizard are
-still pending; the current sign-in and daily dashboard flow below is unchanged.
+Paper autopilot pause/resume is available through the authenticated API.
+Settings includes resume after a manual pause or completed reset. The home
+control-center buttons and first-run wizard are still pending; sign-in below
+is unchanged.
 
 Routine paper recovery now runs without operator action: a broker outage
 pauses new entries and resumes them only after a healthy connection and clean
@@ -125,7 +126,7 @@ The header holds the main navigation:
 | **Trading activity** | Review trades, orders, reconciliations, notifications and worker jobs |
 | **Strategies** | Compare realized results and backtests per strategy |
 | **Risk** | See limits and risk decisions; use the kill switch |
-| **Configuration** | Read system settings; send a test e-mail |
+| **Settings** | Review paper limits, profiles, strategies and version history; reset a paper run; test e-mail |
 
 On the right of the header:
 
@@ -447,19 +448,72 @@ trades and notifications in Trading activity.
 2. Type a **Reason** and `RESUME TRADING`.
 3. Click **Reset the halt**.
 
-## 11. Configuration: settings and test e-mail
+## 11. Settings: profiles, history and paper reset
 
-This page is read-only. It shows:
+**Settings** (`/config`) is readable by everyone. Only an administrator can save
+changes, roll back a version or reset a paper run. All changes require a reason
+and are audited. In live mode the editor is read-only; none of these actions
+changes trading mode or authorizes live orders.
 
-- **System**: version, environment, trading mode, whether the live-trading
-  setting is on, and the config fingerprint. Open **Dependencies** to check the
-  database, cache and data providers.
-- **Notifications**: whether e-mail is configured and the state of the delivery
-  circuit (`closed` is normal; `open` means delivery is paused after repeated
-  failures).
-- **Live-trading gate**: **Live orders blocked** or **Live orders allowed**, and
-  the paper track record checked before going live.
-- **Trading config**: the full contents of the loaded `config/trading.yaml`.
+### Choose and review settings
+
+Choose a preset or edit individual limits, strategy switches, the universe
+mode and scanner cap, trading hours, recovery/auto-bench options or notification
+filters. **Review changes** shows the old and new values. Check the diff,
+enter a reason and confirm. If someone saved another version, reload and
+review again rather than overwriting it.
+
+| Preset | Risk per trade | Positions | Daily loss | Drawdown | Gross exposure |
+|---|---|---|---|---|---|
+| Conservative | 0.25% | 3 | 1% | 5% | 80% |
+| Balanced | 0.5% | 5 | 1.5% | 8% | 80% |
+| Active | 0.5% | 8 | 1.5% | 8% | 60% |
+
+Conservative reduces position risk and tolerates less loss; Balanced restores
+the installation defaults; Active allows more, smaller positions with a lower
+aggregate exposure cap. These are limits, not targets or promises of return.
+The page shows every preset's exact limits. A more restrictive installation
+caps presets and identifies the capped fields. The reviewed installation
+ceiling permits eight positions, while the default remains five.
+
+The worker uses a saved version at its next tick; work already in progress
+finishes with its recorded configuration. Today's frozen watchlist is not
+replaced midway through a session. Disabling a strategy stops its new entries,
+not management of existing positions or protective stops. Re-enabling an
+automatically benched strategy requires the explicit **resume benched** choice;
+a settings rollback alone never clears a bench.
+
+**Version history** keeps who changed what and why. Preview a rollback and
+confirm it with a new reason. A rollback creates another version; it does not
+erase history. Limits remain within installation and hard-coded ceilings.
+
+### Start a separate paper run
+
+This is not a way to undo losses or replenish broker cash. It closes the current
+paper episode and starts new measurements without mixing its results with the
+archived run.
+
+1. Review the paper account and halt reason. The kill switch must be reviewed
+   separately; reset cannot turn it off or bypass it.
+2. Open **Reset paper account**, supply a run label and reason, and read the
+   effects. Type `RESET PAPER ACCOUNT` exactly.
+3. Confirm. New entries are blocked while orders are cancelled, positions are
+   closed through the risk engine and the account is checked.
+4. After completion, review the new run and explicitly **Resume autopilot**.
+
+Existing records remain archived. Performance, equity, reports, strategy
+samples and paper-validation duration/trades start separately for the new run.
+Cash, configured limits and automatic strategy benches are not reset.
+Positions require an open market and accepted risk checks. Externally opened
+fractional or short positions must first be closed in the paper broker's
+dashboard; the app does not invent an entry or P&L for external positions.
+
+If reset stops, entries remain blocked and Settings shows the pending request
+and error. Review account protection and broker health, then retry that same
+request. Broker stop cancellation and closing submission are not atomic:
+an outage between them can leave a position without its stop and needs prompt
+review. A failed reset is not reported as completed, and retry after archival
+does not create another run. See [the reset incident runbook](RUNBOOK.md#11-paper-account-reset-is-unfinished).
 
 ### Send a test e-mail (admin only)
 
@@ -469,13 +523,12 @@ or `Not sent: ...` with the reason. If e-mail is not configured, see
 
 ## 12. What the dashboard cannot do
 
-These are deliberate. Use the CLI, the API or a config edit instead.
+The following are not part of the current dashboard:
 
 | Task | Where to do it |
 |---|---|
 | Place, change or cancel an order | Not available. The system trades on its own, within the risk limits. |
-| Change risk limits, strategies or the trading mode | Edit `config/trading.yaml` or `.env` and restart |
-| Turn on live trading | `trading live authorize` plus the live settings at startup ([EXECUTION.md](EXECUTION.md#live-trading)) |
+| Change trading mode | Not available in the paper settings editor |
 | Create users or unlock an account | `trading create-user`, or the API ([SETUP.md](SETUP.md#users-and-roles)) |
 | Ingest data, train models, run backtests | CLI or API ([SETUP.md](SETUP.md)) |
 

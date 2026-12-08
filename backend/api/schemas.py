@@ -1031,6 +1031,7 @@ class OrderOut(BaseModel):
     id: int
     mode: str
     broker: str
+    paper_run_id: int | None = None
     client_order_id: str
     broker_order_id: str | None
     parent_id: int | None
@@ -1069,6 +1070,7 @@ class OrderDetailOut(OrderOut):
 class TradeOut(BaseModel):
     id: int
     mode: str
+    paper_run_id: int | None = None
     symbol: str
     strategy: str | None
     direction: str
@@ -1096,6 +1098,7 @@ class ReconciliationSummaryOut(BaseModel):
     id: int
     mode: str
     broker: str
+    paper_run_id: int | None = None
     status: str
     equity: float | None
     positions_count: int
@@ -1133,6 +1136,9 @@ class ReconcileResultOut(BaseModel):
 class WorkerRunOut(BaseModel):
     id: int
     mode: str
+    config_sha256: str | None = None
+    broker: str | None = None
+    paper_run_id: int | None = None
     kind: str
     slot: datetime
     status: str

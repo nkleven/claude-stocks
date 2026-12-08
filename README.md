@@ -77,8 +77,15 @@ eligible prior-session scanner candidates (default `both`, up to 20 scanner
 symbols). Missing or stale scans trigger an audited, notified static fallback.
 Every entry remains independently risk-approved; exits are not restricted by
 the new watchlist.
-The setup wizard and dashboard controls are **not implemented yet**; this is
-the backend backbone, recovery, strategy-evidence and watchlist portion of the series.
+Open **Settings** to choose a risk profile, tighten limits, enable or disable
+strategies, narrow trading hours and review notification filters. Review the
+diff and provide a reason before saving; the worker reloads at its next tick,
+without YAML edits or a restart. Version history supports reviewed rollback.
+Administrators can also reset a paper run with typed confirmation: cancel
+working orders, risk-check position closes, retain the archived evidence, then
+start a separate validation clock. Cash is not replenished and trading stays
+paused until explicitly resumed. The kill switch cannot be bypassed.
+The first-run wizard and home control center are **not implemented yet**.
 For engineering acceptance without waiting for market sessions, the isolated
 `trading replay --start YYYY-MM-DD --end YYYY-MM-DD` command drives the real
 worker against stored history and a simulated account. See

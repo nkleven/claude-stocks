@@ -15,6 +15,7 @@ from backend.core.errors import RiskControlStateError
 from backend.core.events import EventKind, EventSink, Severity, safe_emit
 from backend.core.logging import redact
 from backend.database.models import AutopilotState, RiskState
+from backend.database.repositories.paper_runs import pending_reset
 from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.upsert import bulk_upsert
 from backend.database.session import Database
@@ -53,6 +54,15 @@ class AutopilotService:
             return f"Risk halt: {risk.halt_reason}. An administrator must review it."
         return None
 
+    @staticmethod
+    def _reset_reason(s: Session) -> str | None:
+        reset = pending_reset(s)
+        return (
+            f"Paper reset {reset.id} is unfinished. Retry it in Settings before resuming entries."
+            if reset is not None
+            else None
+        )
+
     def _ensure(self, s: Session) -> AutopilotState:
         now = self.clock.now()
         reason = "Paper autopilot started; every order still requires risk approval."
@@ -87,6 +97,9 @@ class AutopilotService:
         state, reason = ("halted", halt) if halt else (row.desired_state, row.desired_reason)
         if not halt and row.broker_paused and row.desired_state == "running":
             state, reason = "paused", row.broker_reason
+        reset = self._reset_reason(s)
+        if not halt and reset:
+            state, reason = "paused", reset
         if (row.state, row.reason) != (state, reason):
             before = row.state
             row.state, row.reason = state, reason
@@ -161,6 +174,8 @@ class AutopilotService:
         if not 3 <= len(reason) <= 500:
             raise ValueError("Give a reason between 3 and 500 characters.")
         with self.db.session() as s:
+            if state == "running" and self._reset_reason(s):
+                raise RiskControlStateError(self._reset_reason(s))
             if state == "running" and self._halt_reason(s):
                 raise RiskControlStateError(
                     "Resume cannot clear a risk halt or the kill switch. Ask an administrator "
@@ -182,6 +197,8 @@ class AutopilotService:
     def entry_block_reason(self) -> str | None:
         self.require_paper()
         with self.db.session() as s:
+            if reason := self._reset_reason(s):
+                return reason
             row = s.get(AutopilotState, 1)
             if row is not None and row.broker_paused:
                 return f"Broker recovery pause: {row.broker_reason}"
@@ -210,6 +227,8 @@ class AutopilotService:
                 )
                 if state == "running" and row.broker_paused:
                     state, reason = "paused", row.broker_reason
+            if self.mode == "paper" and not halt and (reset := self._reset_reason(s)):
+                state, reason = "paused", reset
             out = {
                 "mode": self.mode,
                 "state": state,

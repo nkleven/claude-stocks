@@ -89,9 +89,11 @@ def replay_worker(
 
     from sqlalchemy.exc import SQLAlchemyError
 
+    from backend.core.clock import SystemClock
     from backend.core.enums import TradingMode
     from backend.database.session import Database
     from backend.execution.replay import WorkerReplay
+    from backend.settings import PaperSettings
 
     settings = get_settings()
     if settings.trading_mode is not TradingMode.PAPER:
@@ -106,13 +108,16 @@ def replay_worker(
     destination = Path(output) if output else Path("data/replays") / uuid.uuid4().hex
     source = Database(settings.database_url)
     try:
+        base = load_trading_config(settings.trading_config_path)
+        effective = PaperSettings(source, base, SystemClock(), "paper").effective()
         with WorkerReplay(
             source,
-            load_trading_config(settings.trading_config_path),
+            effective,
             settings,
             first,
             last,
             destination,
+            source_config_sha256=base.sha256,
         ) as replay:
             result = replay.run()
     except (TradingSystemError, FileExistsError) as exc:
@@ -1319,6 +1324,9 @@ def worker_run(
 
         init_error_reporting(c.settings, "worker")
         c.record_startup("worker")
+        from backend.execution.runtime import PaperRuntime
+
+        runtime = PaperRuntime(c)
         worker = TradingWorker(
             db=c.db,
             trading_config=c.trading,
@@ -1333,6 +1341,7 @@ def worker_run(
             regime=c.regime,
             scanner=c.scanner,
             monitor=c.monitor,
+            reload_config=runtime.refresh,
         )
         if c.settings.trading_mode is TradingMode.PAPER:
             from backend.execution.recovery import PaperDataRecovery

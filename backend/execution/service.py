@@ -78,6 +78,7 @@ from backend.database.models import (
     SignalRecord,
     Trade,
 )
+from backend.database.repositories.paper_runs import active_run_id
 from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.trading import (
     OrderRepository,
@@ -115,10 +116,13 @@ def signal_ref(sig: Signal) -> str:
     )
 
 
-def order_key(mode: str, ref: str, as_of: datetime) -> str:
+def order_key(mode: str, ref: str, as_of: datetime, paper_run_id: int | None = None) -> str:
     """Deterministic client order id (and risk idempotency key) for one signal in
     one cycle: re-running the cycle reproduces it, so nothing is sent twice."""
-    digest = hashlib.sha256(f"{mode}|{ref}|{ensure_utc(as_of).isoformat()}".encode()).hexdigest()
+    namespace = f"|paper-run:{paper_run_id}" if mode == "paper" and paper_run_id else ""
+    digest = hashlib.sha256(
+        f"{mode}|{ref}|{ensure_utc(as_of).isoformat()}{namespace}".encode()
+    ).hexdigest()
     return f"ats-{digest[:28]}"
 
 
@@ -186,6 +190,11 @@ class PolicyExit:
 
 
 class TradingService:
+    @property
+    def paper_run_id(self) -> int | None:
+        with self.db.session() as s:
+            return active_run_id(s, self.mode, self.broker.name)
+
     def __init__(
         self,
         *,
@@ -516,10 +525,13 @@ class TradingService:
                     WorkerRunRepository(s)
                     .start(
                         mode=self.mode,
+                        broker=self.broker.name,
+                        paper_run_id=active_run_id(s, self.mode, self.broker.name),
                         kind="trading_cycle",
                         slot=as_of,
                         triggered_by=triggered_by,
                         started_at=now,
+                        config_sha256=self.trading.sha256,
                     )
                     .id
                 )
@@ -816,7 +828,11 @@ class TradingService:
 
     def _already_acted(self, ref: str) -> Order | None:
         with self.db.session() as s:
-            row = OrderRepository(s).acted_on_signal(self.mode, ref)
+            row = OrderRepository(s).acted_on_signal(
+                self.mode,
+                ref,
+                paper_run_id=active_run_id(s, self.mode, self.broker.name),
+            )
             if row is not None:
                 s.expunge(row)
             return row
@@ -831,7 +847,13 @@ class TradingService:
     ) -> tuple[dict[str, Any] | None, Any, dict[str, Any] | None]:
         """(decision, approval, outcome-if-stopped)."""
         try:
-            decision, approval = self.risk.decide(proposal, state, market, market_info)
+            decision, approval = self.risk.decide(
+                proposal,
+                state,
+                market,
+                market_info,
+                broker=self.broker.name,
+            )
         except DuplicateOrderError:
             return (
                 None,
@@ -960,7 +982,7 @@ class TradingService:
         ref = signal_ref(sig)
         if self._already_acted(ref) is not None:
             return self._outcome(sig, "skipped", "an order was already placed for this signal")
-        key = order_key(self.mode, ref, result.as_of)
+        key = order_key(self.mode, ref, result.as_of, self.paper_run_id)
         signal_id = ids.get((sig.strategy, sig.params_hash, sig.symbol))
         proposal = OrderProposal(
             symbol=sig.symbol,
@@ -1017,7 +1039,7 @@ class TradingService:
         ref = signal_ref(sig)
         if self._already_acted(ref) is not None:
             return self._outcome(sig, "skipped", "an order was already placed for this signal")
-        key = order_key(self.mode, ref, result.as_of)
+        key = order_key(self.mode, ref, result.as_of, self.paper_run_id)
         signal_id = ids.get((sig.strategy, sig.params_hash, sig.symbol))
         price = sig.entry or holding.market_price or holding.avg_price
         proposal = OrderProposal(

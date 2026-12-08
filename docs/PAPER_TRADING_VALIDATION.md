@@ -35,6 +35,16 @@ The evaluator (`backend/execution/validation.py`) separates trades by `mode` and
 by the broker of the entry order. Each category gets its own statistics. No
 figure adds them together.
 
+Within each paper broker, only its current paper run contributes to the active
+evaluation: snapshots, trades, filled-order audit completeness, reconciliations
+and worker stability are run-scoped. Simulated jobs do not count as real-paper
+stability evidence. An administrator's typed reset in **Settings** archives the
+old episode and starts duration and trade counts again; cash is not replenished,
+and old evidence is retained. Equal timestamps at the reset boundary cannot
+combine records. Historical results remain selectable by their positive
+`paper_run_id` in the trading record/report APIs. A reset does not alter the
+live authorization gate or make the new run validated.
+
 ## 2. Criteria (`paper_trading.validation` in `config/trading.yaml`)
 
 | # | Criterion | Requirement | If not enough data |

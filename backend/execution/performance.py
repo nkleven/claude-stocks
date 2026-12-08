@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Any
 
@@ -16,6 +17,7 @@ from backend.core.errors import RiskControlStateError
 from backend.core.events import EventKind, EventSink, Severity, safe_emit
 from backend.core.logging import redact
 from backend.database.models import AccountSnapshot, Order, PaperStrategyControl, Trade
+from backend.database.repositories.paper_runs import active_run_id, current_run_clause
 from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.upsert import bulk_upsert
 from backend.database.session import Database
@@ -50,6 +52,7 @@ class PaperStrategyPerformance:
                 Order.mode == "paper",
                 Trade.status == "closed",
                 Trade.closed_at <= self.clock.now(),
+                current_run_clause(Trade.paper_run_id, Order.broker),
             )
             .order_by(Trade.closed_at, Trade.id)
         )
@@ -76,6 +79,7 @@ class PaperStrategyPerformance:
                 .where(
                     AccountSnapshot.mode == "paper",
                     AccountSnapshot.source == f"broker:{broker}",
+                    current_run_clause(AccountSnapshot.paper_run_id, broker),
                     AccountSnapshot.ts <= min(t.entry_at for t in priced),
                 )
                 .order_by(AccountSnapshot.ts.desc(), AccountSnapshot.id.desc())
@@ -93,6 +97,7 @@ class PaperStrategyPerformance:
                 pct = max(pct, (peak - cumulative) / (baseline + peak))
         return {
             "broker": broker,
+            "paper_run_id": active_run_id(s, "paper", broker) or 0,
             "category": "simulated" if broker == "simulated" else "paper",
             "trade_count": len(priced),
             "total_closed_trades": len(trades),
@@ -259,12 +264,14 @@ class PaperStrategyPerformance:
                 )
         return decisions
 
-    def resume(self, strategy: str, actor: str, reason: str) -> None:
+    def resume(
+        self, strategy: str, actor: str, reason: str, *, session: Session | None = None
+    ) -> None:
         self.require_paper()
         reason = redact(reason.strip())
         if actor == "system" or not 3 <= len(reason) <= 500:
             raise ValueError("A human trader and a reason of 3-500 characters are required.")
-        with self.db.session() as s:
+        with self.db.session() if session is None else nullcontext(session) as s:
             row = s.scalar(
                 select(PaperStrategyControl)
                 .where(PaperStrategyControl.strategy == strategy)

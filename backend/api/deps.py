@@ -25,7 +25,12 @@ class CurrentUser:
 
 
 def get_container(request: Request) -> AppContainer:
-    return request.app.state.container
+    if request.url.path in ("/health", "/ready"):
+        return request.app.state.container
+    container = request.app.state.paper_runtime.refresh()
+    request.app.state.container = container
+    request.app.state.metrics.collector.c = container
+    return container
 
 
 PASSWORD_CHANGE_REQUIRED = "password_change_required"  # noqa: S105 - error code

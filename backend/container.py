@@ -20,6 +20,7 @@ from backend.core.calendar import TradingCalendar, get_calendar
 from backend.core.clock import Clock, SystemClock
 from backend.core.config import LoadedTradingConfig, Settings, load_trading_config
 from backend.core.enums import TradingMode
+from backend.core.errors import ConfigurationError
 from backend.core.jobs import JobManager
 from backend.core.logging import configure_logging, get_logger, register_secrets
 from backend.core.vault import Vault
@@ -149,6 +150,8 @@ class AppContainer:
         registry: ProviderRegistry | None = None,
         jobs: JobManager | None = None,
         broker: Any = None,
+        vault: Vault | None = None,
+        ai: AIService | None = None,
         configure_logs: bool = True,
     ) -> AppContainer:
         if configure_logs:
@@ -179,13 +182,14 @@ class AppContainer:
             [c for c in (EmailChannel.from_settings(settings),) if c is not None],
         )
         risk = RiskService(db, trading, clock, calendar, account_mode, events=notifications)
-        key, key_persistent = settings.effective_model_signing_key()
-        if not key_persistent:
-            log.warning(
-                "MODEL_SIGNING_KEY is not set: models trained by this process cannot be "
-                "loaded after it exits"
-            )
-        ai = AIService(db, trading, clock, calendar, key, key_persistent)
+        if ai is None:
+            key, key_persistent = settings.effective_model_signing_key()
+            if not key_persistent:
+                log.warning(
+                    "MODEL_SIGNING_KEY is not set: models trained by this process cannot be "
+                    "loaded after it exits"
+                )
+            ai = AIService(db, trading, clock, calendar, key, key_persistent)
         text = TextAnalysisService(db, trading, clock, edgar)
         live_gate = LiveGate(db, settings, trading, clock, calendar, events=notifications)
         regime = RegimeService(db, trading, clock, calendar)
@@ -202,7 +206,7 @@ class AppContainer:
             events=notifications,
         )
         validation = PaperValidation(db, trading, clock)
-        vault = Vault.from_settings(settings)
+        vault = vault or Vault.from_settings(settings)
         orgs = OrganizationService(db, trading, clock, vault)
         if not vault.persistent:
             log.warning(
@@ -210,10 +214,17 @@ class AppContainer:
                 "(MFA seeds, broker credentials) cannot be read after it exits"
             )
         monitor = PredictionMonitor(db, trading, clock, calendar, events=notifications)
-        reports = DailyReporter(db, trading, clock, calendar, account_mode)
-        records = TradingRecords(db, account_mode)
         if broker is None:
             broker = build_broker(settings, trading, clock, calendar, db, market_data)
+        reports = DailyReporter(
+            db,
+            trading,
+            clock,
+            calendar,
+            account_mode,
+            broker=broker.name if broker else None,
+        )
+        records = TradingRecords(db, account_mode, broker=broker.name if broker else None)
         trader = (
             TradingService(
                 db=db,
@@ -262,6 +273,26 @@ class AppContainer:
             broker,
             trader,
         )
+
+    def reconfigured(self, trading: LoadedTradingConfig) -> AppContainer:
+        if self.settings.trading_mode is not TradingMode.PAPER:
+            raise ConfigurationError("Hot configuration changes are paper-only.")
+        replacement = AppContainer.build(
+            self.settings,
+            trading=trading,
+            clock=self.clock,
+            db=self.db,
+            cache=self.cache,
+            registry=self.registry,
+            jobs=self.jobs,
+            broker=self.broker,
+            vault=self.vault,
+            ai=self.ai.reconfigured(trading),
+            configure_logs=False,
+        )
+        if self.trader is not None and replacement.trader is not None:
+            replacement.trader.sleep = self.trader.sleep
+        return replacement
 
     def record_startup(self, component: str) -> None:
         """Audit the start of a process with the exact rules (config hash) it runs under."""

@@ -3,8 +3,8 @@ evaluations, all persisted and audited.
 
 Decisions are made only by the pure ``RiskEngine``. This module gathers the
 engine's inputs (the stored controls, stored bars) and records what it decided.
-It never changes a limit: limits come from the trading config, which is frozen
-for the life of the process.
+It never changes a limit: limits come from an immutable, validated config.
+Paper service bundles reload tighten-only operator settings between operations.
 
 * **Kill switch.** Blocks every order, exits included, until an administrator
   turns it off. Any trader may turn it on; turning it off needs an admin and a
@@ -14,7 +14,10 @@ for the life of the process.
   administrator resets it with a reason. A reset re-bases the daily-loss
   reference for the current session and the drawdown peak to the latest equity,
   so the loss already taken does not halt trading again at once; the limits
-  themselves do not change. Nothing resets a halt automatically.
+  themselves do not change. Paper-only daily-loss recovery may clear a prior
+  session's halt after clean reconciliation; it never resets drawdown or the
+  kill switch. A separately confirmed administrator paper-run reset may rebase
+  flat-account references and starts a new evidence namespace.
 * **Account snapshots.** Equity readings (Phase 6: from the broker after each
   reconciliation). Each one is checked against both loss limits.
 * **Dry runs.** A person describes a portfolio and an order; the engine
@@ -35,6 +38,7 @@ from typing import Any
 
 import numpy as np
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from backend.core.calendar import NY, TradingCalendar
 from backend.core.clock import Clock, ensure_utc
@@ -44,8 +48,9 @@ from backend.core.errors import DuplicateOrderError, RiskControlStateError
 from backend.core.events import EventKind, EventSink, Severity, safe_emit
 from backend.core.logging import get_logger
 from backend.data.quality import bar_series_freshness
-from backend.database.models import Reconciliation, RiskDecisionRecord, RiskState
+from backend.database.models import AccountSnapshot, Reconciliation, RiskDecisionRecord, RiskState
 from backend.database.repositories.market import BarRepository, InstrumentRepository
+from backend.database.repositories.paper_runs import active_run_id
 from backend.database.repositories.risk import (
     AccountSnapshotRepository,
     RiskDecisionRepository,
@@ -363,6 +368,70 @@ class RiskService:
 
     # -- halts -----------------------------------------------------------------------
 
+    def reset_paper_run(
+        self,
+        session: Session,
+        *,
+        broker: str,
+        snapshot_id: int,
+        actor: str,
+        reason: str,
+    ) -> None:
+        """Explicit human admin reset, atomically with the paper-run rollover."""
+        if self.account_mode != "paper" or actor == "system":
+            raise RiskControlStateError("A human administrator must authorize a paper-only reset.")
+        text, now = _reason(reason), self.clock.now()
+        row = RiskStateRepository(session).lock(now)
+        if row.kill_switch:
+            raise RiskControlStateError(
+                "The paper reset cannot turn off or bypass the kill switch."
+            )
+        snapshot = session.get(AccountSnapshot, snapshot_id)
+        rec = session.scalar(
+            select(Reconciliation)
+            .where(
+                Reconciliation.mode == "paper",
+                Reconciliation.broker == broker,
+            )
+            .order_by(Reconciliation.id.desc())
+            .limit(1)
+        )
+        if (
+            snapshot is None
+            or rec is None
+            or rec.snapshot_id != snapshot_id
+            or rec.status != "ok"
+            or rec.positions
+            or snapshot.positions
+            or snapshot.mode != "paper"
+            or snapshot.source != f"broker:{broker}"
+            or snapshot.equity <= 0
+            or snapshot.gross_exposure > 0.01
+            or snapshot.ts < now - timedelta(minutes=5)
+            or snapshot.ts > now
+        ):
+            raise RiskControlStateError("A fresh, clean, flat paper reconciliation is required.")
+        before = self._state_dict(row)
+        row.daily_reference_session = self.session_of(now)
+        row.daily_reference_equity = row.peak_equity = snapshot.equity
+        row.halted, row.halt_reason, row.halted_at, row.halt_details = False, None, None, {}
+        row.last_reset_at, row.last_reset_by, row.last_reset_reason = now, actor, text
+        row.updated_at = now
+        AuditRepository(session).record(
+            actor,
+            "risk.paper_run_reset",
+            now,
+            "risk_state",
+            row.id,
+            {
+                "reason": text,
+                "previous": before,
+                "snapshot_id": snapshot.id,
+                "reference_equity": snapshot.equity,
+                "kill_switch_unchanged": True,
+            },
+        )
+
     def session_of(self, ts: datetime) -> date:
         """The trading day a timestamp belongs to: the latest session that has opened
         (after the close it is still that day, until the next open)."""
@@ -584,6 +653,11 @@ class RiskService:
                 ts=ts,
                 session_date=session,
                 mode=self.account_mode,
+                paper_run_id=active_run_id(
+                    s,
+                    self.account_mode,
+                    source.removeprefix("broker:") if source.startswith("broker:") else None,
+                ),
                 source=source,
                 equity=equity,
                 cash=cash,
@@ -948,6 +1022,8 @@ class RiskService:
         market: MarketState,
         market_info: Mapping[str, Any],
         actor: str = "system",
+        *,
+        broker: str | None = None,
     ) -> tuple[dict[str, Any], ApprovedOrder | None]:
         """Evaluate a real order proposal against the live controls, store the
         decision (mode ``paper`` or ``live``) with every check, and return a sealed
@@ -967,6 +1043,7 @@ class RiskService:
             decision = self.engine.evaluate(proposal, portfolio, market, controls)
             record = repo.add(
                 **self._record_fields(decision, self.account_mode, now, actor),
+                paper_run_id=active_run_id(s, self.account_mode, broker),
                 portfolio=json_safe(_portfolio_info(portfolio)),
                 market=json_safe(dict(market_info)),
                 controls=json_safe(controls.__dict__),

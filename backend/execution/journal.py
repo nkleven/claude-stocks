@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy.exc import IntegrityError
 
@@ -24,6 +24,7 @@ from backend.core.enums import OrderIntent, OrderLeg, OrderStatus
 from backend.core.errors import DuplicateOrderError
 from backend.core.logging import get_logger, redact
 from backend.database.models import Order
+from backend.database.repositories.paper_runs import active_run_id
 from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.trading import OrderRepository
 from backend.database.session import Database
@@ -46,6 +47,7 @@ class OrderContext:
     watchlist_id: int | None = None
     scanner_candidate_id: int | None = None
     watchlist_source: dict[str, Any] | None = None
+    exit_reason: Literal["paper_reset"] | None = None
 
 
 def leg_of(order: BrokerOrder) -> OrderLeg:
@@ -76,6 +78,7 @@ class OrderJournal:
                 row = repo.add(
                     mode=self.mode,
                     broker=self.broker,
+                    paper_run_id=active_run_id(s, self.mode, self.broker),
                     client_order_id=request.client_order_id,
                     leg=context.leg.value,
                     decision_id=approval.decision_id,
@@ -104,6 +107,7 @@ class OrderJournal:
                             "expires_at": approval.expires_at.isoformat(),
                         },
                         **({"note": context.note} if context.note else {}),
+                        **({"exit_reason": context.exit_reason} if context.exit_reason else {}),
                         **(
                             {"watchlist": context.watchlist_source}
                             if context.watchlist_source
@@ -212,6 +216,7 @@ class OrderJournal:
             row = repo.add(
                 mode=self.mode,
                 broker=self.broker,
+                paper_run_id=parent.paper_run_id,
                 client_order_id=leg.client_order_id
                 or f"{parent.client_order_id}:{leg.broker_order_id}",
                 broker_order_id=leg.broker_order_id,

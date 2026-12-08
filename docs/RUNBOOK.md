@@ -28,6 +28,7 @@ stops keep protecting positions.
 | Organization broker credential compromise | §8 |
 | Database role setup | §9 |
 | Live trading | RUNBOOKS.md: Live trading; §10 |
+| Paper account reset is unfinished | §11 |
 
 ## 1. Emergency procedure fired (`emergency_shutdown` notification)
 
@@ -154,6 +155,33 @@ Never automatic and never part of a deploy or incident fix. Requirements:
 
 Any configuration change voids the authorization. To stop: kill switch on,
 `trading live revoke`, then restart in paper mode.
+
+## 11. Paper account reset is unfinished
+
+New entries and resume are blocked until the pending request completes. This is
+intentional; do not start a second request or delete history to make it disappear.
+
+1. Read the error in **Settings → Paper runs and account reset** and inspect
+   **Trading activity**. Confirm that you are looking at the paper broker.
+2. Check open positions and stop coverage in the broker's paper dashboard.
+   Cancelling a protective stop and submitting the close are separate calls:
+   if the broker failed between them, a position may be unprotected. Restore
+   protection or close it at the paper broker while the market is open, and
+   record the intervention. Do not assume that a failed close kept the stop.
+3. Resolve the specific cause: wait for the market to open, restore broker/data
+   connectivity, review a rejected risk check, or close unsupported external
+   fractional/short positions. An uncertain submission must reconcile before
+   any new close is attempted.
+4. Choose **Retry pending paper reset**, using the same operation and typed
+   confirmation. A request already archived resumes its final account check,
+   without archiving another run. A kill switch requires separate review and
+   is never cleared by reset.
+5. After completed status, review the new run's baseline and explicitly resume.
+   Cash is unchanged; archived results do not count toward the new validation.
+
+If reconciliation still cannot settle, leave entries paused and investigate.
+The [paper reset guide](USER_GUIDE.md#start-a-separate-paper-run) describes the
+normal flow.
 
 ## Daily market scanner operations
 

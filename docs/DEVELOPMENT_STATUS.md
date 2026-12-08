@@ -353,3 +353,81 @@ the UI layers. No external host, SMTP delivery, real Alpaca order placement or
 setup-under-10-minutes acceptance was verified. There are still **0 verified
 real paper trades**; these two simulated trades per run do not advance the
 90-day program and do not demonstrate profitability.
+
+## Hot settings, risk profiles and paper runs (PR 6 of 13)
+
+Migration 0018 adds append-only settings versions and cycle configuration hashes.
+Migration 0019 adds paper-run labels, resumable reset requests and run-scoped
+account/order/trade/decision/reconciliation/job evidence. YAML remains the
+reviewed baseline. Settings can edit only allowlisted paper options, with
+optimistic version checks, previewed diffs, reason/actor and audited rollback.
+Risk ceilings, liquidity floors and narrower trading windows are validated on
+every save and load. A separate reviewed eight-position UI ceiling permits the
+requested Active preset while Balanced still defaults to five positions.
+
+The worker reloads an immutable service bundle at the next tick without losing
+broker/account state, provider transports, vault or model signing keys. Every
+cycle records its hash. In-flight work retains its bundle and session watchlists
+stay frozen. Disabling strategies preserves shared policy exits. Human strategy
+unbenching is explicit and atomic with a settings save, never an implicit effect
+of rollback. Live mode ignores the overlay and refuses all new mutations.
+
+The responsive **Settings** page includes exact presets, risk limits, strategy
+switches, universe/window/auto-bench/recovery controls, existing notification
+filters, server diffs, version history and reviewed rollback. An administrator's
+typed `RESET PAPER ACCOUNT` confirmation initiates a durable reset: entries are
+blocked, ordinary risk-approved closes flatten supported positions, clean
+reconciliation precedes archival and reference rebasing, and a new snapshot
+starts a separate validation clock. Cash is unchanged; limits, strategy benches
+and the kill switch are not loosened. Resume is a separate human action.
+
+Uncertain submissions are reconciled rather than blindly resent. A failed reset
+persists its stage, audits/notifies the failure and keeps entries blocked.
+Retry after archival finishes the same run rather than creating another.
+Financial reads, reports, strategy samples and validation evidence are scoped by
+run IDs, including same-timestamp reset boundaries. Archived evidence is retained.
+Lossy downgrade of overlapping same-date reports is explicitly refused.
+
+### Verification and limits
+
+Focused cases exercise real-worker next-tick reload, resource/key retention,
+profile ceilings, invalid input, authorization/live refusal, rollback replacement,
+same-timestamp reset/idempotency and subsequent entries, separate validation
+days/trades, recovery after archival failure, kill-switch/stop preservation,
+disabled-strategy policy exits and populated migration round trips.
+
+| Check | Actual result |
+|---|---|
+| Full backend, SQLite | **1,157 passed, 14 skipped** |
+| Full backend, isolated PostgreSQL 16 + Redis 7 | **1,167 passed, 4 skipped** |
+| Final populated/empty migration round trips, downgrade refusal and three Compose worker renders | **6 passed on each database** |
+| Frontend Vitest / TypeScript / production build | **44 passed** / clean / passed |
+| Ruff check/format and diff checks | clean |
+
+The full runs included the clean and combined-chaos 60-session worker acceptance
+cases and **52 new backend cases** relative to PR 5, with no warnings. One further
+lossy-downgrade regression and expanded populated-ledger assertions were added
+afterward and passed in the final six-case checks on both databases: **53 new
+backend cases total**, plus **7 new frontend cases**. The full runs lacked the
+Compose plugin environment and skipped its three renders; those passed in both
+final checks with the installed plugin. Remaining SQLite skips need PostgreSQL/
+Redis or shellcheck; PostgreSQL's remaining skip is unavailable shellcheck.
+
+Broker stop cancellation and closing submission are not atomic. A broker failure
+between them can leave an unprotected position; the request stays unfinished and
+emits a critical notification. Externally opened fractional/short positions must
+be resolved at the paper broker before retry. Neither limitation is reported as
+successful reset/recovery. Review stored overlays before deploying stricter YAML
+ceilings: incompatible persisted settings fail closed rather than silently
+discarding the operator's version.
+
+Connection/account switching is not part of this editor. Safe vault-backed
+connection changes, including separation of pre-tracking legacy report namespace
+zero across broker changes, must be implemented in the setup layer. Do not
+repoint an existing history at another broker/account as a substitute.
+
+PRs **7–13** remain: cookie/CSRF/rate-limit/MFA/dependency security, setup wizard,
+home/SSE and remaining dashboard UX, digests/webhooks, model lifecycle and
+operations. Hosted CI, browser wizard acceptance, deployed host/SMTP delivery,
+real Alpaca orders and setup-under-ten-minutes remain unverified. There are still
+**0 verified real paper trades**.

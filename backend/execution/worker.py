@@ -23,18 +23,20 @@ at once (the cycle's ``can_submit`` check).
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from backend.core.calendar import TradingCalendar
 from backend.core.clock import Clock
 from backend.core.config import LoadedTradingConfig
 from backend.core.enums import IngestionStatus, Timeframe
-from backend.core.errors import LockNotAcquiredError
+from backend.core.errors import ConfigurationError, LockNotAcquiredError
 from backend.core.events import EventKind, EventSink, safe_emit
 from backend.core.leader import LeaderLock
 from backend.core.logging import get_logger, redact
 from backend.data.ingestion import IngestionService
+from backend.database.repositories.paper_runs import active_run_id
 from backend.database.repositories.trading import WorkerRunRepository
 from backend.database.session import Database
 from backend.execution.recovery import PaperDataRecovery
@@ -47,6 +49,9 @@ from backend.execution.reports import (
 )
 from backend.execution.schedule import RETRY_AFTER, WorkerSchedule
 from backend.execution.service import TradingService
+
+if TYPE_CHECKING:
+    from backend.container import AppContainer
 
 log = get_logger(__name__)
 
@@ -70,9 +75,11 @@ class TradingWorker:
         monitor: Any = None,
         heartbeat: Any = None,
         recovery: PaperDataRecovery | None = None,
+        reload_config: Callable[[], AppContainer] | None = None,
     ):
         self.db = db
         self.config = trading_config.config
+        self.config_sha256 = trading_config.sha256
         self.clock = clock
         self.calendar = calendar
         self.trading = trading
@@ -90,6 +97,31 @@ class TradingWorker:
         self.recovery = recovery
         self.external_heartbeat = None
         self._started = False
+        self.reload_config = reload_config
+
+    def _refresh_config(self) -> None:
+        if self.mode != "paper" or self.reload_config is None:
+            return
+        c = self.reload_config()
+        if c.trader is None or c.trader.mode != "paper":
+            raise ConfigurationError("Hot settings require a paper trading service.")
+        if c.trader is self.trading:
+            return
+        self.config, self.trading = c.trading.config, c.trader
+        self.config_sha256 = c.trading.sha256
+        self.schedule = WorkerSchedule(self.db, self.config, self.calendar, self.mode)
+        self.ingestion, self.reporter, self.events = c.ingestion, c.reports, c.notifications
+        self.regime, self.scanner, self.monitor = c.regime, c.scanner, c.monitor
+        self.recovery = PaperDataRecovery(
+            self.db,
+            self.config,
+            self.clock,
+            self.calendar,
+            c.ingestion,
+            c.market_data,
+            self.mode,
+            c.notifications,
+        )
 
     # -- schedule helpers ---------------------------------------------------------------
 
@@ -106,6 +138,7 @@ class TradingWorker:
 
     def tick(self) -> list[dict[str, Any]]:
         """Run whatever is due now. Returns a summary of each job run."""
+        self._refresh_config()
         if not self.leader.acquire():
             return [{"job": "none", "reason": "another worker holds the leader lock"}]
         if self.mode == "paper":
@@ -205,6 +238,7 @@ class TradingWorker:
         return {"status": rec.status, "reconciliation_id": rec.id}
 
     def _record(self, kind: str, slot: datetime, fn) -> dict[str, Any]:
+        broker = self.trading.broker.name if isinstance(self.trading, TradingService) else None
         with self.db.session() as s:
             run_id = (
                 WorkerRunRepository(s)
@@ -214,6 +248,9 @@ class TradingWorker:
                     slot=slot,
                     triggered_by="worker",
                     started_at=self.clock.now(),
+                    config_sha256=self.config_sha256,
+                    broker=broker,
+                    paper_run_id=active_run_id(s, self.mode, broker),
                 )
                 .id
             )

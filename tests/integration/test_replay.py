@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
+from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -26,15 +27,20 @@ from backend.database.models import (
     Instrument,
     NewsArticle,
     Order,
+    PaperResetRequest,
+    PaperRun,
     PriceBar,
     ScannerRun,
     SessionWatchlist,
+    Trade,
     WorkerRun,
 )
 from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database
+from backend.execution.paper_reset import CONFIRMATION, PaperAccountReset
 from backend.execution.replay import WorkerReplay
 from backend.execution.replay_data import ReplayData
+from backend.execution.reports import PeriodReporter
 from backend.execution.worker import TradingWorker
 from tests.fixtures import frame_from_closes, start_for, store_frame
 
@@ -176,6 +182,101 @@ def test_replay_feeds_hide_incomplete_candles_and_preserve_delayed_availability(
                 .where(Instrument.symbol == "AAPL", PriceBar.ts == bar.ts)
             )
             assert stored.available_at == late.available_at
+
+
+def test_real_worker_hot_settings_preserve_account_stops_and_cycle_configuration(history):
+    with build(history) as replay:
+        at = replay.calendar.session(history.sessions[0]).open + timedelta(minutes=15)
+        replay.step(at)
+        broker, original = replay.broker, replay.worker.config_sha256
+        assert broker.get_positions()
+        frozen = replay.trader.watchlists.snapshot(history.sessions[0])
+        changed = replay.runtime.settings.save(
+            {"risk": {"max_risk_per_trade_pct": 0.0025, "max_open_positions": 3}},
+            0,
+            "admin:test",
+            "Use tighter paper risk from the next cycle",
+        )
+        replay.step(at + timedelta(minutes=15))
+        assert replay.broker is broker
+        assert replay.worker.config.risk.max_risk_per_trade_pct == 0.0025
+        assert replay.trader.watchlists.snapshot(history.sessions[0])["id"] == frozen["id"]
+        result = replay.run()
+        assert result["status"] == "passed", result
+        assert result["violations"] == []
+        assert result["final_config_sha256"] == changed["config_sha256"] != original
+        assert len(result["configuration_versions"]) == 1
+        with replay.db.session() as s:
+            hashes = set(
+                s.scalars(select(WorkerRun.config_sha256).where(WorkerRun.kind == "trading_cycle"))
+            )
+            assert hashes == {original, changed["config_sha256"]}
+
+
+def test_paper_reset_flattens_through_risk_and_separates_same_timestamp_runs(history):
+    with build(history) as replay:
+        day = history.sessions[0]
+        at = replay.calendar.session(day).open + timedelta(minutes=15)
+        replay.step(at)
+        assert replay.broker.get_positions()
+        reset = PaperAccountReset(replay.trader, replay.c.reports)
+        params = dict(
+            operation_id=str(uuid4()),
+            expected_run_id=0,
+            label="A fresh measured run",
+            actor="admin:test",
+            reason="Restart the paper validation program",
+            confirmation=CONFIRMATION,
+        )
+        response = reset.run(**params)
+        assert response["status"] == "completed"
+        assert not replay.broker.get_positions() and not replay.broker.list_orders(status="open")
+        with replay.db.session() as s:
+            runs = list(s.scalars(select(PaperRun).order_by(PaperRun.id)))
+            assert len(runs) == 2 and runs[0].ended_at == at and runs[1].started_at == at
+            assert (
+                s.scalar(
+                    select(func.count())
+                    .select_from(Trade)
+                    .where(
+                        Trade.paper_run_id == runs[0].id,
+                        Trade.exit_reason == "paper_reset",
+                    )
+                )
+                > 0
+            )
+            closed = list(
+                s.scalars(
+                    select(Order).where(
+                        Order.leg == "exit",
+                        Order.filled_qty > 0,
+                    )
+                )
+            )
+            assert closed and all(o.decision_id is not None for o in closed)
+            assert s.get(PaperResetRequest, params["operation_id"]).stage == "completed"
+        assert reset.run(**params) == response
+        assert replay.trader.autopilot.status()["state"] == "paused"
+        assert replay.c.records.trades() == []
+        assert replay.c.records.performance()["strategies"] == []
+        archived_count = len(replay.c.records.trades(run_id=runs[0].id))
+        assert archived_count > 0
+        assert replay.c.records.equity() and all(
+            point["ts"] == at.isoformat() for point in replay.c.records.equity()
+        )
+        before = replay.c.reports.get(day, run_id=runs[0].id)
+        current = replay.c.reports.generate(day)
+        assert before["trades"]["closed"]
+        assert current["trades"]["closed"] == current["trades"]["opened"] == []
+        assert PeriodReporter(replay.c.reports).build("weekly", day)["trades"]["closed"] == 0
+        status = replay.trader.performance.status()
+        assert all(not strategy["performance"] for strategy in status["strategies"])
+        replay.trader.autopilot.change("running", "admin:test", "Start the new paper run")
+        result = replay.trader.run_cycle(at, triggered_by="admin:test")
+        assert result.status.value == "succeeded", result.summary()
+        assert replay.c.records.trades(), result.summary()
+        assert replay.c.records.trades()[0]["paper_run_id"] == runs[1].id
+        assert len(replay.c.records.trades(run_id=runs[0].id)) == archived_count
 
 
 def down_redis_cache():

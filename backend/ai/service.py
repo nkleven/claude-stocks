@@ -252,6 +252,11 @@ class AIService:
         self._loaded: dict[int, tuple[str, TrainedModel]] = {}
         self._lock = threading.Lock()
 
+    def reconfigured(self, trading: LoadedTradingConfig) -> AIService:
+        return AIService(
+            self.db, trading, self.clock, self.calendar, self._key, self.key_persistent
+        )
+
     # -- planning ------------------------------------------------------------------------
 
     def plan(

@@ -129,6 +129,35 @@ process.
   have hard bounds (e.g. risk per trade ≤ 2%). The file's SHA-256 is recorded
   in the audit log at startup so any change to the rules is traceable.
 
+Paper mode adds an allowlisted DB overlay (`backend/settings.py`, migration
+0018), not a mutable YAML file. Saves use optimistic versions, actor/reason and
+append-only rollback history. Credentials, broker/mode changes, execution gates,
+strategy parameters and risk-control mutations are not editable here. A reviewed
+eight-position installation ceiling is separate from the five-position default;
+other maxima use the YAML defaults, all within `RiskConfig` hard bounds.
+`PaperRuntime` atomically replaces an immutable service bundle at request/tick
+boundaries, preserving broker/provider transports, vault and signing keys. Cycles retain their
+config hash. In-flight work finishes on its captured bundle. Live mode neither
+applies this overlay nor accepts its mutations.
+
+Migration 0019 adds paper-run labels, resumable reset requests and run IDs on
+financial/validation evidence. Reset holds the normal cycle lock, pauses entries,
+cancels orders and obtains ordinary sealed approvals for closes. Only after a
+clean flat account does one transaction archive the old run, start the next,
+rebase paper risk references and persist the resumable stage. Final reconciliation
+establishes the new baseline; resume is a separate operator action. Unfinished
+requests block entries/resume across process reconstruction. No external
+position gets a fabricated trade.
+
+Current financial reads are run-scoped, not timestamp-partitioned. Positive
+`paper_run_id` query parameters select an archived run on orders, trades,
+performance, equity and report APIs. Daily reports have per-run uniqueness;
+legacy reports retain namespace zero, including reports already in progress at
+rollover. Shared market/model/settings evidence and operational logs remain
+available. Before downgrading, back up/export these labels and histories:
+the older schema cannot represent multiple reports for the same date, and
+0019 refuses that downgrade rather than delete evidence.
+
 **Live-trading gate (enforced at config load):** `TRADING_MODE=live` is
 rejected unless `LIVE_TRADING_ENABLED=true` *and*
 `LIVE_TRADING_CONFIRMATION` equals the exact phrase

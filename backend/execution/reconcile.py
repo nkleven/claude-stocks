@@ -42,6 +42,7 @@ from backend.core.errors import TradingSystemError
 from backend.core.events import EventKind, EventSink, Severity, safe_emit
 from backend.core.logging import get_logger, redact
 from backend.database.models import Order, Trade
+from backend.database.repositories.paper_runs import active_run_id
 from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.trading import (
     OrderRepository,
@@ -362,6 +363,7 @@ class Reconciler:
         for entry in untracked:
             trade = trades.add(
                 mode=self.mode,
+                paper_run_id=entry.paper_run_id,
                 symbol=entry.symbol,
                 strategy=entry.strategy,
                 direction="long" if entry.side == "buy" else "short",
@@ -418,7 +420,12 @@ class Reconciler:
             entry_done = entry is None or OrderStatus(entry.status).is_final
             if trade.exit_qty >= trade.qty and entry_done:
                 last = max(fills, key=lambda o: (o.filled_at or now, o.id))
-                self._close(s, trade, last.leg, last.filled_at or now, now)
+                reason = (
+                    (last.details or {}).get("exit_reason", last.leg)
+                    if last.leg == OrderLeg.EXIT.value
+                    else last.leg
+                )
+                self._close(s, trade, reason, last.filled_at or now, now)
                 result.trades_closed += 1
 
     def _close(self, s: Any, trade: Trade, reason: str, exit_at: datetime, now: datetime) -> None:
@@ -556,6 +563,7 @@ class Reconciler:
             row = ReconciliationRepository(s).add(
                 mode=self.mode,
                 broker=self.broker.name,
+                paper_run_id=active_run_id(s, self.mode, self.broker.name),
                 status=result.status,
                 account=account_dict(result.account) if result.account else {},
                 positions=[position_dict(p) for p in result.positions],

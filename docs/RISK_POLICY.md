@@ -1,10 +1,19 @@
 # Risk Policy
 
 Applies to the paper account today and to any live account later. The limits
-live in `config/trading.yaml` (`risk:`). They are read once at start-up, frozen,
-and fingerprinted (`config_sha256`) on every decision, order and backtest.
-Changing a limit means editing the file, reviewing the change and restarting.
-That restart also voids any live-trading authorization (see `LiveGate`).
+live in `config/trading.yaml` (`risk:`). Each immutable service bundle is
+fingerprinted (`config_sha256`) on decisions, orders, backtests and cycle jobs.
+Paper administrators may save a versioned, audited settings overlay; the worker
+reloads it between ticks. Already-running work retains its original bundle.
+UI risk maxima cannot exceed installation ceilings or the unchanged hard bounds
+in `backend/core/config.py`; minimum liquidity can only increase. Trading hours
+can only narrow. The reviewed `paper_settings_ceilings.max_open_positions: 8`
+permits the Active preset without changing Balanced's five-position default.
+All other risk ceilings use the YAML defaults.
+
+Live mode ignores the overlay and refuses settings/reset writes. Its startup
+configuration and authorization gate are unchanged; changes still require the
+existing review/restart/authorization procedure.
 
 **Nothing that predicts can change a limit.** The risk engine
 (`backend/risk/engine.py`) is a pure function of the proposal, portfolio,
@@ -35,6 +44,13 @@ engine.
 
 Validators reject inconsistent configurations: for example, portfolio risk
 below per-trade risk, or a position cap above the gross cap.
+
+An explicitly confirmed administrator **paper-run reset** closes positions only
+with sealed risk approvals and requires a clean flat account before archival.
+It may rebase paper loss references and clear its halt as a separately audited
+human action. It cannot change limits or clear/bypass the kill switch. The new
+run has separate evidence and remains manually paused. This is distinct from
+automatic next-session daily-loss recovery, which never rebases drawdown.
 
 ### How open risk is counted
 For each holding: `(market price − active stop) × qty`. A holding or pending

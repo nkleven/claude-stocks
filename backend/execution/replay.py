@@ -29,6 +29,7 @@ from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database, run_migrations
 from backend.execution.recovery import PaperDataRecovery
 from backend.execution.replay_data import ReplayData
+from backend.execution.runtime import PaperRuntime
 from backend.execution.schedule import RETRY_AFTER, WorkerSchedule
 from backend.execution.worker import TradingWorker
 
@@ -54,6 +55,8 @@ class WorkerReplay:
         start: date,
         end: date,
         output: Path,
+        *,
+        source_config_sha256: str | None = None,
     ):
         if settings.trading_mode is not TradingMode.PAPER:
             raise ConfigurationError("Worker replay is paper-only; live mode is refused.")
@@ -62,7 +65,7 @@ class WorkerReplay:
         if not self.sessions:
             raise ConfigurationError("Choose an ordered date range containing trading sessions.")
         self.start, self.end = start, end
-        self.source_config_sha256 = trading.sha256
+        self.source_config_sha256 = source_config_sha256 or trading.sha256
         self.trading = trading.model_copy(
             update={"sha256": document_fingerprint(trading.config.model_dump(mode="json"))}
         )
@@ -98,6 +101,7 @@ class WorkerReplay:
         self.violations: list[dict[str, Any]] = []
         self.checkpoints = 0
         self.c = self._container()
+        self.runtime = PaperRuntime(self.c)
         self.worker = self._worker()
         self._audit(
             "replay.started",
@@ -162,6 +166,7 @@ class WorkerReplay:
             regime=self.c.regime,
             scanner=self.c.scanner,
             monitor=self.c.monitor,
+            reload_config=self.runtime.refresh,
             recovery=PaperDataRecovery(
                 self.db,
                 self.trading.config,
@@ -187,6 +192,7 @@ class WorkerReplay:
         self.worker.leader.release()
         self.c.close()
         self.c = self._container()
+        self.runtime = PaperRuntime(self.c)
         self.worker = self._worker()
         self._audit(
             "replay.restarted", "Rebuild worker and broker from persistent simulation records.", {}
@@ -245,6 +251,7 @@ class WorkerReplay:
         self.clock.set(at)
         self.broker.process()
         jobs = self.worker.tick()
+        self.c, self.trader = self.runtime.current, self.worker.trading
         self.jobs.extend({"at": at.isoformat(), **job} for job in jobs)
         self.check_invariants()
         return jobs
@@ -336,6 +343,8 @@ class WorkerReplay:
             "data_sha256": self.provider.sha256,
             "config_sha256": self.trading.sha256,
             "source_config_sha256": self.source_config_sha256,
+            "final_config_sha256": self.worker.config_sha256,
+            "configuration_versions": self.runtime.settings.history(500),
             "data_coverage": {
                 "bar_symbols": len(self.provider.bars),
                 "news_articles": len(self.provider.news),

@@ -106,3 +106,13 @@ footer { max-width: 1280px; margin: 0 auto; padding: 16px; color: var(--text-sec
 .chart svg { display: block; max-width: 100%; overflow: visible; }
 .chart .tooltip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.12); white-space: nowrap; }
 details summary { cursor: pointer; color: var(--text-secondary); font-size: 12px; margin-top: 8px; }
+
+.settings-fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.settings-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
+.settings-profiles { grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); }
+.settings-fields input, .settings-fields select { display: block; width: 100%; }
+.settings-fieldset input:not([type="checkbox"]) { max-width: 100%; }
+dialog { max-width: min(600px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); padding: 24px; color: var(--text-primary); background: var(--surface-1); }
+dialog::backdrop { background: rgb(0 0 0 / 55%); }
+dialog input { display: block; width: 100%; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }

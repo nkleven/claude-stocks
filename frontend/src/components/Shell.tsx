@@ -14,7 +14,7 @@ const NAV = [
   ["/activity", "Trading activity"],
   ["/strategies", "Strategies"],
   ["/risk", "Risk"],
-  ["/config", "Configuration"],
+  ["/config", "Settings"],
 ] as const;
 
 const SessionContext = createContext<Session | null>(null);

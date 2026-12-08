@@ -21,9 +21,11 @@ from backend.api.routers import (
     market_data,
     notifications,
     orgs,
+    paper_runs,
     regime,
     risk,
     scanner,
+    settings,
     signals,
     system,
     trading,
@@ -39,6 +41,7 @@ from backend.core.errors import (
     ProviderRateLimitError,
 )
 from backend.core.logging import get_logger, redact
+from backend.execution.runtime import PaperRuntime
 from backend.monitoring import Metrics, init_error_reporting
 
 log = get_logger("backend.api")
@@ -52,6 +55,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         owned = container is None
         c = container or AppContainer.build(get_settings())
         app.state.container = c
+        app.state.paper_runtime = PaperRuntime(c)
         app.state.metrics = Metrics(c)
         if owned:
             init_error_reporting(c.settings, "api")
@@ -73,6 +77,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     )
     if container is not None:
         app.state.container = container
+        app.state.paper_runtime = PaperRuntime(container)
         app.state.metrics = Metrics(container)
 
     origins = container.settings.cors_origins if container else get_settings().cors_origins
@@ -163,6 +168,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     app.include_router(notifications.router)
     app.include_router(regime.router)
     app.include_router(scanner.router)
+    app.include_router(settings.router)
+    app.include_router(paper_runs.router)
     app.include_router(orgs.router)
     return app
 

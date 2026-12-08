@@ -162,6 +162,8 @@ def test_only_the_execution_package_imports_broker_code():
         "backend.execution.performance",
         "backend.execution.watchlist",
         "backend.execution.replay_data",
+        "backend.settings",
+        "backend.database.repositories.paper_runs",
     ],
 )
 def test_autopilot_controls_cannot_reach_orders_or_modify_risk(module):
@@ -212,6 +214,49 @@ def test_replay_composes_only_the_simulator_and_never_submits_or_approves_direct
         "deactivate_kill_switch",
         "authorize",
     } & set(calls(module))
+
+
+def test_paper_runtime_only_composes_services_and_never_sends_or_approves_orders():
+    module = "backend.execution.runtime"
+    assert not {d for d in GRAPH[module] if in_package(d, "backend.brokerages")}
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
+        "authorize",
+    } & set(calls(module))
+
+
+def test_paper_reset_never_mints_approvals_or_changes_the_live_gate_or_kill_switch():
+    module = "backend.execution.paper_reset"
+    assert not {
+        "submit_order",
+        "approve",
+        "deactivate_kill_switch",
+        "authorize",
+        "RiskEngine",
+        "RiskState",
+        "reset_halt",
+    } & set(calls(module))
+    assert "backend.risk.approval" not in GRAPH[module]
+    assert "RiskState" not in {n.id for n in ast.walk(TREES[module]) if isinstance(n, ast.Name)}
+    assert {m for m in MODULES if "reset_paper_run" in set(calls(m))} == {module}
+
+
+def test_advisory_sources_cannot_request_settings_or_account_resets():
+    for module in MODULES:
+        if in_package(
+            module, "backend.ai", "backend.scanner", "backend.regime", "backend.strategies"
+        ):
+            assert not {
+                "rollover",
+                "reset_paper_run",
+                "PaperAccountReset",
+                "PaperSettings",
+                "deactivate_kill_switch",
+            } & set(calls(module)), module
 
 
 def test_ai_code_cannot_reach_risk_controls_strategies_or_the_api():

@@ -20,9 +20,20 @@ from backend.database.models import (
     Trade,
     WorkerRun,
 )
+from backend.database.repositories.paper_runs import RunScope
 
 FINAL = tuple(s.value for s in FINAL_ORDER_STATUSES)
 TOP_LEGS = ("entry", "exit")
+
+
+def _trade_scope(q, scope: RunScope | None):
+    if scope is not None:
+        q = q.where(scope.clause(Trade.paper_run_id))
+        if scope.broker is not None:
+            q = q.where(
+                Trade.entry_order_id.in_(select(Order.id).where(Order.broker == scope.broker))
+            )
+    return q
 
 
 class OrderRepository:
@@ -64,23 +75,36 @@ class OrderRepository:
     def for_trade(self, trade_id: int) -> list[Order]:
         return list(self.s.scalars(select(Order).where(Order.trade_id == trade_id)))
 
-    def acted_on_signal(self, mode: str, signal_ref: str) -> Order | None:
+    def acted_on_signal(
+        self, mode: str, signal_ref: str, *, paper_run_id: int | None = None
+    ) -> Order | None:
         """An order for this signal that is open or got (part of) a fill."""
         q = (
             select(Order)
             .where(Order.mode == mode, Order.signal_ref == signal_ref)
+            .where(Order.paper_run_id == paper_run_id)
             .where((Order.status.not_in(FINAL)) | (Order.filled_qty > 0))
             .limit(1)
         )
         return self.s.scalars(q).one_or_none()
 
-    def created_between(self, mode: str, start: datetime, end: datetime) -> list[Order]:
+    def created_between(
+        self,
+        mode: str,
+        start: datetime,
+        end: datetime,
+        scope: RunScope | None = None,
+    ) -> list[Order]:
         q = (
             select(Order)
             .where(Order.mode == mode, Order.created_at >= start, Order.created_at < end)
             .where(Order.leg.in_(TOP_LEGS))
             .order_by(Order.id)
         )
+        if scope is not None:
+            q = q.where(scope.clause(Order.paper_run_id))
+            if scope.broker is not None:
+                q = q.where(Order.broker == scope.broker)
         return list(self.s.scalars(q))
 
     def earliest_open_created(self, mode: str) -> datetime | None:
@@ -97,6 +121,7 @@ class OrderRepository:
         leg: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        scope: RunScope | None = None,
     ) -> list[Order]:
         q = select(Order)
         if mode is not None:
@@ -107,6 +132,10 @@ class OrderRepository:
             q = q.where(Order.status == status)
         if leg is not None:
             q = q.where(Order.leg == leg)
+        if scope is not None:
+            q = q.where(scope.clause(Order.paper_run_id))
+            if scope.broker is not None:
+                q = q.where(Order.broker == scope.broker)
         return list(self.s.scalars(q.order_by(Order.id.desc()).limit(limit).offset(offset)))
 
 
@@ -128,20 +157,31 @@ class TradeRepository:
             select(Trade).where(Trade.entry_order_id == entry_order_id)
         ).one_or_none()
 
-    def open(self, mode: str, symbol: str | None = None) -> list[Trade]:
+    def open(
+        self,
+        mode: str,
+        symbol: str | None = None,
+        scope: RunScope | None = None,
+    ) -> list[Trade]:
         q = select(Trade).where(Trade.mode == mode, Trade.status == "open")
         if symbol is not None:
             q = q.where(Trade.symbol == symbol)
-        return list(self.s.scalars(q.order_by(Trade.id)))
+        return list(self.s.scalars(_trade_scope(q, scope).order_by(Trade.id)))
 
-    def closed_between(self, mode: str, start: datetime, end: datetime) -> list[Trade]:
+    def closed_between(
+        self,
+        mode: str,
+        start: datetime,
+        end: datetime,
+        scope: RunScope | None = None,
+    ) -> list[Trade]:
         q = select(Trade).where(
             Trade.mode == mode,
             Trade.status == "closed",
             Trade.closed_at >= start,
             Trade.closed_at < end,
         )
-        return list(self.s.scalars(q.order_by(Trade.closed_at)))
+        return list(self.s.scalars(_trade_scope(q, scope).order_by(Trade.closed_at)))
 
     def closed_with_price(self, mode: str) -> list[Trade]:
         q = select(Trade).where(
@@ -158,6 +198,7 @@ class TradeRepository:
         strategy: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        scope: RunScope | None = None,
     ) -> list[Trade]:
         q = select(Trade)
         if mode is not None:
@@ -168,6 +209,7 @@ class TradeRepository:
             q = q.where(Trade.status == status)
         if strategy is not None:
             q = q.where(Trade.strategy == strategy)
+        q = _trade_scope(q, scope)
         return list(self.s.scalars(q.order_by(Trade.id.desc()).limit(limit).offset(offset)))
 
 
@@ -193,12 +235,22 @@ class ReconciliationRepository:
         )
         return self.s.scalars(q).one_or_none()
 
-    def between(self, mode: str, start: datetime, end: datetime) -> list[Reconciliation]:
+    def between(
+        self,
+        mode: str,
+        start: datetime,
+        end: datetime,
+        scope: RunScope | None = None,
+    ) -> list[Reconciliation]:
         q = select(Reconciliation).where(
             Reconciliation.mode == mode,
             Reconciliation.started_at >= start,
             Reconciliation.started_at < end,
         )
+        if scope is not None:
+            q = q.where(scope.clause(Reconciliation.paper_run_id))
+            if scope.broker is not None:
+                q = q.where(Reconciliation.broker == scope.broker)
         return list(self.s.scalars(q.order_by(Reconciliation.id)))
 
     def list(self, *, mode: str | None = None, limit: int = 50, offset: int = 0):
@@ -272,18 +324,32 @@ class DailyReportRepository:
     def __init__(self, session: Session):
         self.s = session
 
-    def get(self, mode: str, session_date: date) -> DailyReport | None:
+    def get(self, mode: str, session_date: date, paper_run_id: int = 0) -> DailyReport | None:
         return self.s.scalars(
             select(DailyReport).where(
-                DailyReport.mode == mode, DailyReport.session_date == session_date
+                DailyReport.mode == mode,
+                DailyReport.session_date == session_date,
+                DailyReport.paper_run_id == paper_run_id,
             )
         ).one_or_none()
 
-    def upsert(self, mode: str, session_date: date, report: dict[str, Any], now: datetime):
-        row = self.get(mode, session_date)
+    def upsert(
+        self,
+        mode: str,
+        session_date: date,
+        report: dict[str, Any],
+        now: datetime,
+        paper_run_id: int = 0,
+    ):
+        row = self.get(mode, session_date, paper_run_id)
         if row is None:
             row = DailyReport(
-                mode=mode, session_date=session_date, report=report, created_at=now, updated_at=now
+                mode=mode,
+                session_date=session_date,
+                report=report,
+                created_at=now,
+                updated_at=now,
+                paper_run_id=paper_run_id,
             )
             self.s.add(row)
         else:
@@ -292,8 +358,16 @@ class DailyReportRepository:
         self.s.flush()
         return row
 
-    def list(self, *, mode: str | None = None, limit: int = 30, offset: int = 0):
+    def list(
+        self,
+        *,
+        mode: str | None = None,
+        limit: int = 30,
+        offset: int = 0,
+        paper_run_id: int = 0,
+    ):
         q = select(DailyReport)
+        q = q.where(DailyReport.paper_run_id == paper_run_id)
         if mode is not None:
             q = q.where(DailyReport.mode == mode)
         q = q.order_by(DailyReport.session_date.desc()).limit(limit).offset(offset)

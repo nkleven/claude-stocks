@@ -1091,6 +1091,11 @@ class AutopilotConfig(_Strict):
     strategy_max_drawdown_pct: float = Field(default=0.08, gt=0, le=0.08)
 
 
+class PaperSettingsCeilings(_Strict):
+    # Optional reviewed UI ceiling, distinct from the Balanced position default.
+    max_open_positions: int | None = Field(default=None, ge=1)
+
+
 class TradingConfig(_Strict):
     universe: UniverseConfig
     data: DataConfig = Field(default_factory=DataConfig)
@@ -1106,6 +1111,16 @@ class TradingConfig(_Strict):
     exits: ExitPolicyConfig = Field(default_factory=ExitPolicyConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     autopilot: AutopilotConfig = Field(default_factory=AutopilotConfig)
+    paper_settings_ceilings: PaperSettingsCeilings = Field(default_factory=PaperSettingsCeilings)
+
+    @model_validator(mode="after")
+    def _paper_settings_ceiling(self) -> Self:
+        positions = self.paper_settings_ceilings.max_open_positions
+        if positions is not None:
+            RiskConfig.model_validate({**self.risk.model_dump(), "max_open_positions": positions})
+            if positions < self.risk.max_open_positions:
+                raise ValueError("risk.max_open_positions exceeds the installation ceiling.")
+        return self
 
 
 class LoadedTradingConfig(BaseModel):
