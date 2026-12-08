@@ -41,3 +41,8 @@ docker/monitoring/alertmanager.yml
 docker/secrets/
 docker/backups/
 docker/deploy-history.log
+
+# Local runtime files: the simulated broker's account state (SIMULATED_BROKER_STATE_PATH)
+# and the agent notes `next dev` writes into the frontend
+.simulated_broker.json*
+frontend/AGENTS.md
