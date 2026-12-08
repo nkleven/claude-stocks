@@ -229,7 +229,7 @@ Add a shortcut for the Compose command. Every later command in this guide uses
 
 ```bash
 cat >> ~/.bashrc <<'EOF'
-alias ats='docker compose --env-file ~/claude-stocks/.env -f ~/claude-stocks/docker/docker-compose.yml -f ~/claude-stocks/docker/docker-compose.prod.yml -f ~/claude-stocks/docker/docker-compose.nuc.yml --profile trading'
+alias ats='docker compose --env-file ~/claude-stocks/.env -f ~/claude-stocks/docker/docker-compose.yml -f ~/claude-stocks/docker/docker-compose.prod.yml -f ~/claude-stocks/docker/docker-compose.nuc.yml'
 EOF
 ```
 

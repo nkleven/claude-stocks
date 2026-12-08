@@ -1226,16 +1226,22 @@ def _typed(phrase: str, what: str) -> None:
 def worker_run(
     once: Annotated[bool, typer.Option("--once", help="Run what is due now, then exit")] = False,
     poll_seconds: Annotated[float, typer.Option(min=1.0, help="Seconds between passes")] = 15.0,
+    paper_only: Annotated[
+        bool, typer.Option("--paper-only", help="Refuse non-paper mode (default Docker worker)")
+    ] = False,
 ) -> None:
     """Run the schedule. One worker holds the leader lock (Redis); others wait."""
     import signal
     import threading
 
     from backend.core.cache import MemoryCache
-    from backend.core.enums import Environment
+    from backend.core.enums import Environment, TradingMode
     from backend.core.leader import LeaderLock
     from backend.execution.worker import TradingWorker
 
+    if paper_only and get_settings().trading_mode is not TradingMode.PAPER:
+        typer.secho("The autopilot worker runs only in paper mode.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(2)
     with _container() as c:
         trader = _trader_or_exit(c)
         if isinstance(c.cache, MemoryCache):

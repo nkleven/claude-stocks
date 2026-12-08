@@ -57,6 +57,10 @@ your username.
 | `trader` | Everything a viewer can, plus **run the daily scanner** and **turn the kill switch on**. |
 | `admin` | Everything a trader can, plus **turn the kill switch off**, **reset an automatic halt** and **send a test notification**. |
 
+Paper autopilot pause/resume is now available to traders and administrators
+through the authenticated API. The dashboard buttons and first-run wizard are
+still pending; the current sign-in and daily dashboard flow below is unchanged.
+
 Accounts are created by an administrator with
 `trading create-user NAME --role ROLE` or the API (see
 [SETUP.md, Users and roles](SETUP.md#users-and-roles)). The dashboard has no
@@ -133,6 +137,15 @@ On the right of the header:
 
 A suggested routine for checking the system once a day after the US market
 close:
+
+The paper worker now starts with the Docker stack automatically. An autopilot
+pause stops new entry submissions, not exits: the worker continues managing
+positions, reconciling and preparing reports. It survives worker restarts.
+The API's `running` state describes requested operation, not proof that the
+host is alive; check worker jobs and liveness too.
+`halted` means an existing risk halt or kill switch needs administrator review.
+Resume does not clear either. Already-submitted entry orders may still fill
+while paused; their protective stops stay active.
 
 1. **Overview.** Check the status badge at the top right. It should read
    **New entries allowed**. If it reads **Kill switch on** or **Trading halted**,

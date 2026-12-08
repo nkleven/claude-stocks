@@ -98,6 +98,23 @@ Nothing resets a halt automatically. After a reset, the reference equity is
 re-based so that the loss already taken does not re-trigger the halt at once.
 The limits themselves do not change.
 
+### Paper autopilot pause
+
+Autopilot pause is a separate, persistent **entry-only** control. Traders and
+administrators may pause or resume through `/api/v1/autopilot/pause` and
+`/resume`, with a reason. Resume cannot clear a halt or the kill switch.
+The worker keeps reconciling, generating exit decisions, ingesting data,
+analyzing the market and reporting while paused. Every submitted exit still
+needs the risk engine's sealed approval.
+
+Pause is checked before an entry proposal and immediately before submission.
+It does not cancel broker orders already submitted: in-flight/resting entries
+may fill, and their broker-side protective stops and targets remain active.
+Use the existing emergency procedure for an emergency, not autopilot pause.
+Risk halts always take precedence in the displayed state. Clearing a halt does
+not erase a previously requested pause. The autopilot controls refuse live
+mode; they never modify risk limits.
+
 ## 6. Emergency procedure
 
 This runs on every trading cycle and reconciliation while the system is halted or kill-switched,

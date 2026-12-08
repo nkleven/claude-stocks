@@ -152,6 +152,25 @@ def test_only_the_execution_package_imports_broker_code():
     assert "backend.risk.approval" in GRAPH["backend.execution.gateway"]
 
 
+@pytest.mark.parametrize("module", ["backend.execution.autopilot", "backend.execution.schedule"])
+def test_autopilot_controls_cannot_reach_orders_or_modify_risk(module):
+    forbidden = (
+        "backend.brokerages",
+        "backend.execution.gateway",
+        "backend.execution.live_gate",
+        "backend.risk",
+        "backend.database.repositories.risk",
+    )
+    assert not {d for d in closure(module) if in_package(d, *forbidden)}
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
+    } & set(calls(module))
+
+
 def test_strategy_code_cannot_reach_a_broker_or_the_risk_controls():
     """Transitively: no chain of imports from strategy (or future AI) code reaches
     the gateway, a broker, the approval minting or the risk service."""

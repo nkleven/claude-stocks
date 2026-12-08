@@ -30,6 +30,7 @@ from backend.data.service import MarketDataService
 from backend.data.universe import UniverseService
 from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database
+from backend.execution.autopilot import AutopilotService
 from backend.execution.brokers import build_broker
 from backend.execution.live_gate import LiveGate
 from backend.execution.records import TradingRecords
@@ -100,6 +101,19 @@ class AppContainer:
     orgs: OrganizationService
     broker: Any = None  # the broker adapter, or None with BROKER=none
     trader: TradingService | None = None
+
+    @property
+    def autopilot(self) -> AutopilotService:
+        if self.trader is not None:
+            return self.trader.autopilot
+        return AutopilotService(
+            self.db,
+            self.trading,
+            self.clock,
+            self.calendar,
+            self.settings.trading_mode.value,
+            enabled=False,
+        )
 
     @property
     def period_reports(self) -> PeriodReporter:

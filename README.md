@@ -57,6 +57,16 @@ Sign in as `admin` / `ChangeMe-Admin-1!` and choose a new password when asked
 ([first sign-in](docs/SETUP.md#first-sign-in-the-default-administrator)).
 Then follow the [dashboard user guide](docs/USER_GUIDE.md).
 
+The **paper worker starts by default**, with a private liveness probe and
+`restart: unless-stopped`; no Compose profile is needed. The example environment
+uses the simulated broker. To use an Alpaca paper account, configure its paper
+keys and `BROKER=alpaca` before starting. Stored, fresh market data is still
+required; starting the worker is not evidence of profitability.
+The authenticated `/api/v1/autopilot` API reports its schedule and supports
+trader pause/resume without changing risk halts or the kill switch.
+The setup wizard and dashboard controls are **not implemented yet**; this is
+the first backbone PR of the autopilot delivery sequence.
+
 Local development, configuration, the live-trading gate, API overview and operations:
 [docs/SETUP.md](docs/SETUP.md).
 

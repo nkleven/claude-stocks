@@ -24,6 +24,9 @@ rules**. No model has been trained on real data.
 
 ## 2. Test evidence (this environment)
 
+This table is the earlier assessment snapshot. The latest 2026-12-08 results
+are in [Paper autopilot backbone](#paper-autopilot-backbone-pr-1-of-13) below.
+
 | Suite | Result |
 |---|---|
 | Backend `pytest`, SQLite | 903 passed, 10 skipped (the skips need PostgreSQL or Redis) |
@@ -110,3 +113,60 @@ pass; migration 0012 upgrade/downgrade/upgrade matches ORM metadata.
 dataset, full-market production run, validated real-data model or SMTP delivery
 was available in this environment. No profitability or live-trading readiness
 claim is made. See [SCANNER_VALIDATION.md](SCANNER_VALIDATION.md).
+
+## Paper autopilot backbone (PR 1 of 13)
+
+Verified on 2026-12-08. **Only A1 is implemented in this increment**, not the
+fully automated app described in the new prompt.
+
+- Migration 0014: persisted paper autopilot state, operator intent, actor,
+  reason and timestamp. Initialization, pause/resume, observed halts and clean
+  leader shutdowns are audited. Restart preserves an operator's pause.
+- Authenticated `GET /api/v1/autopilot`: state/reason, next job and time, last
+  run per job, and NYSE clock. Trader `POST /pause` and `/resume`: paper-only,
+  reason required. Resume never clears risk halts or the kill switch.
+- Entry-only pause checks before risk proposals and immediately before entry
+  submission. Reconciliation, strategy/policy exits, protective broker stops,
+  ingestion, analysis and reporting continue. Already-submitted entries may
+  still fill. Every submitted order retains its sealed risk approval.
+- Shared schedule timing, retry/deduplication and ingestion dependencies.
+  Default Compose worker in local, production and NUC stacks, private health
+  probe on port 8081, restart on process exit. The default Docker command refuses
+  non-paper mode before constructing a broker. Example installs use the
+  simulated broker; application Settings still default to no broker.
+- New architecture rules prevent autopilot/schedule code from reaching
+  brokers, the gateway, live authorization or risk mutation/approval code.
+  The live gate, risk engine and hard-ceiling configuration are unchanged.
+
+### Latest verification
+
+| Check | Actual result |
+|---|---|
+| Full backend, SQLite | **1,028 passed, 11 skipped** (PostgreSQL/Redis/client-tool requirements and missing shellcheck) |
+| Full backend, isolated PostgreSQL 16 + Redis 7 | **1,038 passed, 1 skipped** (shellcheck not installed) |
+| New A1 regression cases | **27** across API, worker, architecture, migration and rendered Compose tests |
+| Final targeted A1 checks, SQLite | **78 passed** |
+| Migration 0014 upgrade/downgrade/upgrade + Alembic ORM check | passed on both SQLite and PostgreSQL |
+| Production/local/NUC Compose rendering | passed; worker is unprofiled, paper-only and health-probed in all three |
+| `ruff check .`, `ruff format --check .` | clean |
+| Frontend Vitest / `tsc --noEmit` / Next.js production build | **37 passed** / clean / passed |
+
+The PostgreSQL verification also exercised the existing plain/encrypted backup
+restore tests using that isolated server's PostgreSQL 16 client tools. It does
+not verify nightly backups on an actual deployed host.
+
+### Still outstanding
+
+PRs **2–13** have not been implemented: self-healing (including a mechanism to
+restart an unhealthy Docker container and external heartbeat), strategy
+defaults/performance/auto-bench, scanner trading bridge and session watchlists,
+60-session replay and chaos tests, hot settings/profiles/paper reset, S3–S6
+security fixes, setup wizard, home controls/SSE, remaining dashboard pages and
+UX, digest/webhooks, opt-in model maintenance and deployment/monitoring.
+
+The current dashboard flow is unchanged; pause/resume is API-only until its
+UI increment. Docker's restart policy restarts an exited process, **not** an
+unhealthy container. Real Alpaca order placement, continuously operating
+worker/host, SMTP delivery, setup-under-10-minutes and the 60-session acceptance
+criteria remain **unverified**. There are still **0 verified real paper trades**;
+synthetic/simulated tests are not paper-validation evidence or evidence of profit.

@@ -442,6 +442,32 @@ Details: [EXECUTION.md](EXECUTION.md).
   an admin authorization bound to the trading-config hash, granted only with
   the paper track-record minimums. Nothing changes the mode automatically.
 
+#### Paper autopilot backbone
+
+Migration 0014 adds the paper-only `autopilot_state` singleton. It records both
+operator intent (`running`, `paused`, `stopped`) and effective state (also
+`halted`), with actor, reason and timestamp. Initialization, pause/resume,
+observed halt transitions and clean leader shutdowns have transactional audit
+events. Risk halts are overlaid, never reset; a halt does not erase an operator's
+pause. A clean shutdown records stopped without erasing intent, so restart
+restores it. Crash detection remains a liveness concern, not inferred from a
+stored running state.
+
+`execution/autopilot.py` can read risk state but cannot reach brokers, the
+gateway, live authorization or risk mutation/approval code (architecture tests).
+The trading service checks pause before proposing each entry and again before
+entry submission. Exits retain their normal sealed risk-approval path.
+`execution/schedule.py` shares NYSE timing, job deduplication and retry rules
+between the worker and the read-only schedule API, including holidays and early
+closes. The market clock is the exchange calendar, not a new broker request.
+
+`GET /api/v1/autopilot` is authenticated/read-only, including in live mode;
+`POST /pause` and `/resume` require a trader and a reason and refuse non-paper
+mode or an absent paper broker. Resume cannot clear a risk halt/kill switch.
+Default Compose starts `paper-worker` with `--paper-only`, before any broker
+is constructed for non-paper mode. The existing explicit worker command and
+live gate are unchanged.
+
 ### 4.10 Dashboard and notifications (Phase 7) — implemented
 
 * Events (`core/events.py`): an `EventSink` protocol (`emit(kind, title, body,

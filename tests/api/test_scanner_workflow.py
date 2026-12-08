@@ -11,6 +11,7 @@ from backend.core.enums import Adjustment, Timeframe
 from backend.core.leader import LeaderLock
 from backend.data.models import Bar, EarningsRecord, InstrumentInfo, UniverseAsset
 from backend.database.models import Notification, Order
+from backend.execution.autopilot import AutopilotService
 from backend.execution.worker import TradingWorker
 from tests.api.conftest import token
 from tests.fixtures import frame_from_closes, start_for
@@ -117,6 +118,9 @@ def test_scheduled_completed_session_and_manual_request_share_persisted_scan(
     # This stub has no brokerage interface: any attempted execution fails the test.
     trading = SimpleNamespace(
         mode="paper",
+        autopilot=AutopilotService(
+            container.db, container.trading, container.clock, container.calendar, "paper"
+        ),
         slot=lambda now: None,
         reconcile=lambda actor: SimpleNamespace(id=1, status="succeeded"),
     )

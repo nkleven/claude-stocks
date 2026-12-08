@@ -3,8 +3,7 @@
 #   docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 # Dashboard: http://127.0.0.1:3000. Sign in as the default administrator (docs/SETUP.md,
 # "First sign-in") and choose a new password when asked.
-# The trading worker (paper trading; needs BROKER set in .env) is opt-in:
-#   docker compose --env-file .env -f docker/docker-compose.yml --profile trading up -d
+# The paper worker starts by default. Use BROKER=simulated or Alpaca paper keys.
 # (--env-file is needed because Compose otherwise looks for .env next to this file.)
 name: ai-trading-system
 
@@ -75,17 +74,24 @@ services:
 
   worker:
     <<: *backend
-    command: ["worker"]
-    profiles: ["trading"]
+    command: ["paper-worker"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://trading:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/trading
+      REDIS_URL: redis://redis:6379/0
+      SIMULATED_BROKER_STATE_PATH: /data/simulated_broker.json
+      WORKER_HEALTH_PORT: "8081"
+      WORKER_HEALTH_MAX_STALL_SECONDS: ${WORKER_HEALTH_MAX_STALL_SECONDS:-3600}
     depends_on:
       migrate:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
-    # The image's health check probes the API; the worker serves no HTTP. Its
-    # liveness is its job records (trading trade runs) and logs.
     healthcheck:
-      disable: true
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=5).read()"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     # SIGTERM stops it between passes; give an in-flight cycle time to finish.
     stop_grace_period: 2m
     restart: unless-stopped

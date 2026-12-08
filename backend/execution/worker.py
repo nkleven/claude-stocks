@@ -23,12 +23,11 @@ at once (the cycle's ``can_submit`` check).
 from __future__ import annotations
 
 import threading
-from datetime import date, datetime, timedelta
-from datetime import time as dtime
+from datetime import date, datetime
 from typing import Any
 
-from backend.core.calendar import NY, TradingCalendar
-from backend.core.clock import Clock, ensure_utc
+from backend.core.calendar import TradingCalendar
+from backend.core.clock import Clock
 from backend.core.config import LoadedTradingConfig
 from backend.core.enums import IngestionStatus, Timeframe
 from backend.core.errors import LockNotAcquiredError
@@ -36,7 +35,7 @@ from backend.core.events import EventKind, EventSink, safe_emit
 from backend.core.leader import LeaderLock
 from backend.core.logging import get_logger, redact
 from backend.data.ingestion import IngestionService
-from backend.database.repositories.trading import ReconciliationRepository, WorkerRunRepository
+from backend.database.repositories.trading import WorkerRunRepository
 from backend.database.session import Database
 from backend.execution.reports import (
     DailyReporter,
@@ -45,13 +44,10 @@ from backend.execution.reports import (
     period_summary_text,
     summary_text,
 )
+from backend.execution.schedule import RETRY_AFTER, WorkerSchedule
 from backend.execution.service import TradingService
 
 log = get_logger(__name__)
-
-RETRY_AFTER = timedelta(minutes=5)
-RECONCILE_BEFORE_OPEN = timedelta(minutes=30)
-RECONCILE_AFTER_CLOSE = timedelta(minutes=90)
 
 
 class TradingWorker:
@@ -82,6 +78,7 @@ class TradingWorker:
         self.reporter = reporter
         self.leader = leader
         self.mode = trading.mode
+        self.schedule = WorkerSchedule(db, self.config, calendar, self.mode)
         self.poll_seconds = poll_seconds
         self.events = events
         self.regime = regime
@@ -93,42 +90,13 @@ class TradingWorker:
     # -- schedule helpers ---------------------------------------------------------------
 
     def _at(self, d: date, hhmm: str) -> datetime:
-        h, m = (int(x) for x in hhmm.split(":"))
-        return ensure_utc(datetime.combine(d, dtime(h, m), tzinfo=NY))
+        return self.schedule.at(d, hhmm)
 
     def _due(self, kind: str, slot: datetime, now: datetime) -> bool:
-        with self.db.session() as s:
-            repo = WorkerRunRepository(s)
-            if repo.done(self.mode, kind, slot) is not None:
-                return False
-            last = repo.latest(self.mode, kind)
-            if (
-                kind == "market_analysis"
-                and last is not None
-                and last.slot == slot
-                and last.finished_at is not None
-                and last.summary.get("scanner_status") == "failed"
-            ):
-                return False
-            return not (
-                last is not None and last.slot == slot and now - last.started_at < RETRY_AFTER
-            )
+        return self.schedule.due(kind, slot, now)
 
     def _reconcile_due(self, now: datetime, d: date) -> bool:
-        if not self._started:
-            return True
-        if not self.calendar.is_session(d):
-            return False
-        session = self.calendar.session(d)
-        if not (
-            session.open - RECONCILE_BEFORE_OPEN <= now <= session.close + RECONCILE_AFTER_CLOSE
-        ):
-            return False
-        with self.db.session() as s:
-            last = ReconciliationRepository(s).latest(self.mode)
-            started = last.started_at if last is not None else None
-        interval = timedelta(minutes=self.config.execution.reconcile_interval_minutes)
-        return started is None or now - started >= interval
+        return self.schedule.reconcile_due(now, started=self._started)
 
     # -- one pass -----------------------------------------------------------------------
 
@@ -136,6 +104,8 @@ class TradingWorker:
         """Run whatever is due now. Returns a summary of each job run."""
         if not self.leader.acquire():
             return [{"job": "none", "reason": "another worker holds the leader lock"}]
+        if self.mode == "paper":
+            self.trading.autopilot.sync()
         ran: list[dict[str, Any]] = []
         now = self.clock.now()
         d = self.calendar.local_date(now)
@@ -160,6 +130,8 @@ class TradingWorker:
             report_at = self._at(d, self.config.schedule.daily_report_time)
             if now >= report_at and self._due("daily_report", report_at, now):
                 ran.append(self._job("daily_report", lambda: self._report(d, report_at)))
+        if self.mode == "paper":
+            self.trading.autopilot.sync()
         return ran
 
     def _job(self, name: str, fn) -> dict[str, Any]:
@@ -389,7 +361,11 @@ class TradingWorker:
         finally:
             if self.heartbeat is not None:
                 self.heartbeat.stopped()
-            self.leader.release()
+            try:
+                if self.mode == "paper" and self.leader.held:
+                    self.trading.autopilot.stopped()
+            finally:
+                self.leader.release()
             log.info("worker stopped")
 
     def _beat(self, finished_pass: bool = False, failed: bool = False) -> None:

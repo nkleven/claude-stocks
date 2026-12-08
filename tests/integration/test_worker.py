@@ -11,9 +11,13 @@ import pytest
 from backend.core.cache import MemoryCache
 from backend.core.config import load_trading_config
 from backend.core.enums import IngestionStatus, SignalAction
-from backend.core.errors import LiveTradingGateError, LiveTradingNotAuthorizedError
+from backend.core.errors import (
+    LiveTradingGateError,
+    LiveTradingNotAuthorizedError,
+    RiskControlStateError,
+)
 from backend.core.leader import LeaderLock
-from backend.database.models import AccountSnapshot, Order, Trade, WorkerRun
+from backend.database.models import AccountSnapshot, AutopilotState, Order, Trade, WorkerRun
 from backend.database.repositories.system import AuditRepository
 from backend.execution.reports import (
     DailyReporter,
@@ -147,6 +151,22 @@ def test_failed_jobs_are_retried_after_a_pause(setup, db):
     assert "ingestion" in jobs and len(setup.ingestion.calls) == 2
 
 
+def test_next_job_waits_for_ingestion_before_analysis(setup):
+    setup.ingestion.status = IngestionStatus.FAILED
+    setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))
+    scanner = SimpleNamespace(
+        run=lambda **_: {"id": 1, "candidate_count": 0, "status": "succeeded"}
+    )
+    worker = setup.worker(scanner=scanner)
+    worker.tick()
+    next_job = worker.schedule.preview(setup.clock.now())["next_job"]
+    assert next_job["kind"] == "reconciliation"
+    assert next_job["scheduled_at"] == setup.clock.now() + timedelta(minutes=5)
+    setup.ingestion.status = IngestionStatus.SUCCEEDED
+    setup.clock.advance(timedelta(minutes=6))
+    assert [j["job"] for j in worker.tick()] == ["reconciliation", "ingestion", "market_analysis"]
+
+
 def test_the_run_loop_stops_and_releases_the_lock(setup):
     import threading
 
@@ -155,6 +175,118 @@ def test_the_run_loop_stops_and_releases_the_lock(setup):
     stop.set()
     w.run(stop)
     assert not w.leader.held
+
+
+def test_pause_survives_worker_restart_and_preserves_exits(setup, db, calendar, market):
+    setup.signals.signals = [sig(calendar, market, "AAA")]
+    worker = setup.worker()
+    assert worker.tick()[0]["submitted"] == 1
+    autopilot = setup.env.svc.autopilot
+    autopilot.change("paused", "trader", "Review tomorrow's entries")
+    assert not autopilot.status()["entries_allowed"]
+    assert autopilot.status()["exits_allowed"]
+    assert setup.env.risk.controls().halted is False
+    assert setup.env.risk.controls().kill_switch is False
+    setup.signals.signals = [
+        sig(calendar, market, "AAA", action=SignalAction.SELL),
+        sig(calendar, market, "BBB"),
+    ]
+    setup.clock.advance(timedelta(minutes=15))
+    worker.leader.release()
+    restarted = setup.worker()
+    assert restarted.tick()[0]["submitted"] == 1  # the exit only, still risk-approved
+    assert rows(db, Trade)[0].status == "closed"
+    assert not rows(db, Trade, symbol="BBB")
+    assert rows(db, AutopilotState)[0].state == "paused"
+    assert all(o.symbol == "AAA" for o in rows(db, Order))
+    autopilot.change("running", "trader", "Finished reviewing entries")
+    setup.clock.advance(timedelta(minutes=15))
+    assert restarted.tick()[0]["submitted"] == 1
+    assert rows(db, Trade, symbol="BBB")[0].status == "open"
+
+
+def test_pause_does_not_stop_ingestion_analysis_reports_or_protective_stops(
+    setup, db, calendar, market
+):
+    setup.signals.signals = [sig(calendar, market, "AAA")]
+    w = setup.worker()
+    w.tick()
+    setup.env.svc.autopilot.change("paused", "trader", "Review entries")
+    setup.prices["AAA"] = market["AAA"] * 0.95
+    setup.clock.advance(timedelta(minutes=5))
+    assert w.tick()[0]["job"] == "reconciliation"
+    assert rows(db, Trade)[0].exit_reason == "stop_loss"
+    setup.clock.set(datetime(2024, 7, 10, 21, 35, tzinfo=UTC))
+    assert {j["job"] for j in w.tick()} == {"ingestion", "daily_report"}
+    assert rows(db, AutopilotState)[0].state == "paused"
+
+
+def test_halted_state_is_persisted_without_losing_operator_pause(setup, db):
+    svc = setup.env.svc
+    svc.autopilot.change("paused", "trader", "Review entries")
+    setup.env.risk.activate_kill_switch("trader", "Investigate an unexpected order")
+    svc.autopilot.sync()
+    row = rows(db, AutopilotState)[0]
+    assert row.state == "halted" and row.desired_state == "paused"
+    with pytest.raises(RiskControlStateError, match="cannot clear"):
+        svc.autopilot.change("running", "trader", "Try to clear the kill switch")
+    setup.env.risk.deactivate_kill_switch("admin", "Investigated and safe")
+    svc.autopilot.sync()
+    assert rows(db, AutopilotState)[0].state == "paused"
+
+
+def test_pause_between_risk_approval_and_submit_sends_no_entry(setup, calendar, market):
+    svc = setup.env.svc
+    setup.signals.signals = [sig(calendar, market, "AAA")]
+    original = svc._decide
+
+    def pause_after_approval(*args):
+        decision = original(*args)
+        svc.autopilot.change("paused", "trader", "Pause before the next submission")
+        return decision
+
+    svc._decide = pause_after_approval
+    result = svc.run_cycle()
+    assert result.count("submitted") == 0
+    assert "Autopilot is paused" in result.proposals[0]["reason"]
+    assert setup.broker.submissions == 0
+
+
+def test_clean_shutdown_is_audited_and_restart_restores_requested_pause(setup, db):
+    import threading
+
+    worker = setup.worker()
+    worker.tick()
+    setup.env.svc.autopilot.change("paused", "trader", "Review entries")
+    stop = threading.Event()
+    stop.set()
+    worker.run(stop)
+    assert rows(db, AutopilotState)[0].state == "stopped"
+    assert setup.env.svc.autopilot.status()["state"] == "stopped"
+    setup.worker().tick()
+    assert rows(db, AutopilotState)[0].state == "paused"
+    with db.session() as s:
+        event = AuditRepository(s).list(action="autopilot.stopped")[0]
+        assert event.actor == "system" and event.details["reason"]
+
+
+@pytest.mark.parametrize("mode", ["live", "backtest"])
+def test_default_docker_worker_refuses_nonpaper_before_building_a_container(monkeypatch, mode):
+    from typer.testing import CliRunner
+
+    from backend import cli
+    from backend.core.enums import TradingMode
+
+    monkeypatch.setattr(
+        cli, "get_settings", lambda: SimpleNamespace(trading_mode=TradingMode(mode))
+    )
+
+    def unexpected_container():
+        pytest.fail("A non-paper autopilot must refuse before constructing a broker.")
+
+    monkeypatch.setattr(cli, "_container", unexpected_container)
+    out = CliRunner().invoke(cli.app, ["worker", "run", "--paper-only", "--once"])
+    assert out.exit_code == 2 and "only in paper mode" in out.stderr
 
 
 # -- daily report --------------------------------------------------------------------------

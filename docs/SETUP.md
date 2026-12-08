@@ -123,11 +123,26 @@ Set `BROKER=simulated` (no keys; set `SIMULATED_BROKER_STATE_PATH` to keep the
 account across restarts) or `BROKER=alpaca` with paper keys
 ([EXECUTION.md](EXECUTION.md#connecting-an-alpaca-paper-account)). Then:
 
+Compose starts the paper worker automatically (no `--profile trading` needed).
+It probes `/health` on internal port 8081 and restarts on process exit.
+Docker marks a stalled worker unhealthy but **does not restart unhealthy
+containers itself**; a health-triggered restart mechanism is still outstanding.
+With `BROKER=none`, start only the analysis/dashboard services instead:
+`docker compose --env-file .env -f docker/docker-compose.yml up -d api frontend`.
+The fresh-install example uses `BROKER=simulated`; application Settings still
+default to `none`. No market data is bundled.
+
+Authenticated viewer API: `GET /api/v1/autopilot` (state/reason, next scheduled
+job, last run per job, NYSE clock). Traders may `POST /api/v1/autopilot/pause`
+or `/resume` with `{"reason": "your explanation"}`. These are paper-only,
+entry-only controls; exits and protective stops continue and resume never
+clears a halt or kill switch. Dashboard buttons arrive in a later PR.
+
 ```bash
 trading trade account          # the broker account (read-only)
 trading trade reconcile        # compare the journal with the broker; places nothing
 trading worker run --once      # run what is due now
-trading worker run             # the schedule (Docker: --profile trading)
+trading worker run --paper-only # the paper schedule (Docker starts this by default)
 trading trade status | orders | trades | runs | report --generate
 ```
 

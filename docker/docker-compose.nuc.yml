@@ -1,7 +1,7 @@
 # Overlay for a home server (e.g. an Intel NUC) reached privately over Tailscale.
 # Use on top of the base and production files:
 #   docker compose --env-file .env -f docker/docker-compose.yml \
-#     -f docker/docker-compose.prod.yml -f docker/docker-compose.nuc.yml --profile trading up -d
+#     -f docker/docker-compose.prod.yml -f docker/docker-compose.nuc.yml up -d
 # scripts/deploy-nuc.sh adds this file automatically when NUC_ACCESS=tailscale (the default).
 #
 # Changes from the production overlay:

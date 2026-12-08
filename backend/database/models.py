@@ -941,6 +941,27 @@ class Reconciliation(Base):
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
+class AutopilotState(Base):
+    """Paper-only singleton; risk halts overlay, never replace, the operator's intent."""
+
+    __tablename__ = "autopilot_state"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="singleton"),
+        CheckConstraint("state IN ('running', 'paused', 'halted', 'stopped')", name="valid_state"),
+        CheckConstraint(
+            "desired_state IN ('running', 'paused', 'stopped')", name="valid_desired_state"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    state: Mapped[str] = mapped_column(String(16))
+    desired_state: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str] = mapped_column(Text)
+    desired_reason: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    updated_by: Mapped[str] = mapped_column(String(64))
+
+
 class WorkerRun(Base):
     """One scheduled (or manually started) job: a trading cycle, daily ingestion
     or a daily report. ``slot`` is the decision time or session the job is for."""

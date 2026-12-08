@@ -85,10 +85,12 @@ from backend.database.repositories.trading import (
     WorkerRunRepository,
 )
 from backend.database.session import Database
+from backend.execution.autopilot import AutopilotService
 from backend.execution.gateway import OrderGateway
 from backend.execution.journal import OrderContext, OrderJournal
 from backend.execution.live_gate import LiveGate
 from backend.execution.reconcile import Reconciler, ReconcileResult
+from backend.execution.schedule import WorkerSchedule
 from backend.risk.models import Holding, OrderProposal, PendingOrder, PortfolioState, PriceSnapshot
 from backend.risk.service import RiskService, json_safe
 from backend.strategies.base import Signal
@@ -211,6 +213,15 @@ class TradingService:
         self.mode = risk.account_mode
         self.sleep = sleep
         self.events = events
+        self.schedule = WorkerSchedule(db, self.config, calendar, self.mode)
+        self.autopilot = AutopilotService(
+            db,
+            trading,
+            clock,
+            calendar,
+            live_gate.settings.trading_mode.value,
+            enabled=broker.paper,
+        )
         # RegimeService (or None: no regime policy). Duck-typed: current_action().
         self.regime = regime
         self.journal = OrderJournal(db, clock, self.mode, broker.name)
@@ -234,26 +245,10 @@ class TradingService:
         ``schedule.signal_interval_minutes`` since the trading-window start, or
         None outside the window (or on a day without a session)."""
         now = ensure_utc(now or self.clock.now())
-        start, end = self._window(self.calendar.local_date(now))
-        if start is None or end is None or not (start <= now <= end):
-            return None
-        step = timedelta(minutes=self.config.schedule.signal_interval_minutes)
-        return start + ((now - start) // step) * step
+        return self.schedule.slot(now)
 
     def _window(self, d: date) -> tuple[datetime | None, datetime | None]:
-        if not self.calendar.is_session(d):
-            return None, None
-        sched = self.config.schedule
-        session = self.calendar.session(d)
-
-        def at(hhmm: str) -> datetime:
-            h, m = (int(x) for x in hhmm.split(":"))
-            return ensure_utc(datetime.combine(d, dtime(h, m), tzinfo=NY))
-
-        return (
-            max(at(sched.trading_window_start), session.open),
-            min(at(sched.trading_window_end), session.close),
-        )
+        return self.schedule.window(d)
 
     # -- reconciliation ----------------------------------------------------------------
 
@@ -503,6 +498,8 @@ class TradingService:
     def _cycle(
         self, result: CycleResult, triggered_by: str, can_submit: Callable[[], bool]
     ) -> None:
+        if self.mode == "paper":
+            self.autopilot.sync()
         if self.mode == "live":
             try:
                 self.live_gate.require()
@@ -806,6 +803,10 @@ class TradingService:
         can_submit: Callable[[], bool],
     ) -> dict[str, Any]:
         key = approval.idempotency_key
+        if self.mode == "paper" and approval.intent is OrderIntent.OPEN:
+            reason = self.autopilot.entry_block_reason()
+            if reason is not None:
+                return self._outcome(sig, "skipped", reason, key=key)
         if not can_submit():
             return self._outcome(sig, "skipped", "this process lost the worker lock", key=key)
         try:
@@ -861,6 +862,10 @@ class TradingService:
         result: CycleResult,
         can_submit: Callable[[], bool],
     ) -> dict[str, Any]:
+        if self.mode == "paper":
+            reason = self.autopilot.entry_block_reason()
+            if reason is not None:
+                return self._outcome(sig, "skipped", reason)
         ref = signal_ref(sig)
         if self._already_acted(ref) is not None:
             return self._outcome(sig, "skipped", "an order was already placed for this signal")

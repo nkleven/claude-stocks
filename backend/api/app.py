@@ -15,6 +15,7 @@ from backend import __version__
 from backend.api.routers import (
     ai,
     auth,
+    autopilot,
     backtests,
     ingestion,
     market_data,
@@ -151,6 +152,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
     app.include_router(system.router)
     app.include_router(auth.router)
+    app.include_router(autopilot.router)
     app.include_router(market_data.router)
     app.include_router(ingestion.router)
     app.include_router(signals.router)
