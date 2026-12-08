@@ -75,6 +75,64 @@ app.add_typer(notify_app, name="notify")
 RESUME_PHRASE = "RESUME TRADING"
 
 
+@app.command("replay")
+def replay_worker(
+    start: Annotated[str, typer.Option(help="First historical date (YYYY-MM-DD)")],
+    end: Annotated[str, typer.Option(help="Last historical date (YYYY-MM-DD)")],
+    output: Annotated[
+        str | None, typer.Option(help="New directory for isolated replay records")
+    ] = None,
+) -> None:
+    """Replay the real paper worker over stored sessions; never contact a broker."""
+    import uuid
+    from pathlib import Path
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from backend.core.enums import TradingMode
+    from backend.database.session import Database
+    from backend.execution.replay import WorkerReplay
+
+    settings = get_settings()
+    if settings.trading_mode is not TradingMode.PAPER:
+        typer.secho(
+            "Worker replay is paper-only; live mode is refused.", fg=typer.colors.RED, err=True
+        )
+        raise typer.Exit(2)
+    try:
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+    except ValueError as exc:
+        raise typer.BadParameter("Dates must use YYYY-MM-DD.") from exc
+    destination = Path(output) if output else Path("data/replays") / uuid.uuid4().hex
+    source = Database(settings.database_url)
+    try:
+        with WorkerReplay(
+            source,
+            load_trading_config(settings.trading_config_path),
+            settings,
+            first,
+            last,
+            destination,
+        ) as replay:
+            result = replay.run()
+    except (TradingSystemError, FileExistsError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(2) from None
+    except SQLAlchemyError as exc:
+        typer.secho(
+            f"Replay database operation failed ({type(exc).__name__}); "
+            "check the source connection/schema and the replay directory.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(2) from None
+    finally:
+        source.dispose()
+    _echo({"output": str(destination.resolve()), **result})
+    if result["status"] != "passed":
+        raise typer.Exit(1)
+
+
 def _container():
     from backend.container import AppContainer
 

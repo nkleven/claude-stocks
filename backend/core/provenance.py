@@ -6,6 +6,7 @@ JSON-safe conversion of results.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from collections.abc import Mapping
 from datetime import date, datetime
@@ -67,3 +68,11 @@ def json_document(value: Any) -> Any:
     if isinstance(value, datetime | date):
         return value.isoformat()
     return value
+
+
+def document_fingerprint(value: Any) -> str:
+    """Canonical hash of a JSON-compatible configuration or evidence snapshot."""
+    encoded = json.dumps(
+        json_document(value), sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()

@@ -723,3 +723,21 @@ cannot be rewritten by intraday scans or configuration changes.
 Integration is covered by automated synthetic-data workflows, not independently
 validated market results. See [DAILY_SCANNER.md](DAILY_SCANNER.md) and
 [SCANNER_VALIDATION.md](SCANNER_VALIDATION.md).
+
+## Isolated worker replay
+
+`execution/replay.py` composes the actual application services, `TradingWorker`
+and `SimulatedBroker` in a newly migrated database and durable account file.
+It refuses configured live mode before creating records, reads only source
+market tables, disables external delivery/heartbeats and never constructs an
+external broker. `execution/replay_data.py` is a network-free feed adapter with
+no broker or risk-control dependencies (architecture-tested). Existing
+scanner/AI/regime boundaries and gateway-only sealed submission remain intact.
+
+The injected clock runs scheduled jobs across exchange sessions; simulated
+protective stops process independently of API reachability. Oracle checks
+inspect local exchange state rather than treating an unavailable API as proof
+of protection. Effective configuration and input fingerprints, audit records,
+job completeness, protection/duplicate/approval checks and final reconciliation
+are persisted. Replay is always categorized as simulated, never real paper
+validation. See [REPLAY.md](REPLAY.md) for precise fidelity limits.

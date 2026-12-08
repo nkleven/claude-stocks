@@ -307,6 +307,8 @@ class NewsRepository:
             # A story is never treated as available before it was ingested if the
             # provider reports a publication time in the future.
             available_at = item.published_at if item.published_at <= now else now
+            if item.available_at is not None:
+                available_at = max(available_at, item.available_at)
             article = NewsArticle(
                 provider=item.provider,
                 provider_id=item.provider_id,

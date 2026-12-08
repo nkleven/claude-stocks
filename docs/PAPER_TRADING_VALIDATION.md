@@ -9,6 +9,10 @@ environment cannot host. Every trade the test suite produces runs against the in
 `SimulatedBroker` on synthetic bars. Those results are reported in their own
 `simulated` category, which this program never counts.
 
+The [historical worker replay](REPLAY.md) checks automation in an isolated
+simulated account, including transient outages and crash recovery. Even a
+passing 60-session replay contributes **zero** real paper days or trades here.
+
 Passing this program would not guarantee or predict live profitability. It does
 **not** enable live trading. Live trading needs all of the following:
 - the environment gates: `TRADING_MODE=live`, `LIVE_TRADING_ENABLED=true` and the

@@ -280,3 +280,76 @@ PRs **5–13** remain outstanding: replay/chaos, settings/reset, security, setup
 dashboard/SSE and remaining UX, digests/webhooks, model lifecycle and operations.
 There are still **0 verified real paper trades**; synthetic workflow fills are
 not paper-validation evidence.
+
+## Real-worker replay and chaos (PR 5 of 13)
+
+`trading replay --start YYYY-MM-DD --end YYYY-MM-DD` drives the actual
+`TradingWorker` against a read-only snapshot of stored market data, a separate
+migrated SQLite journal and a durable simulated account. Configured live mode
+is refused before target creation. External broker/provider construction,
+SMTP and heartbeat delivery are disabled. Original data availability is
+preserved, including delayed provider-supplied bars/news. These domain fields
+reuse existing database columns, so this layer needs no schema migration.
+
+Evidence includes input/effective-configuration fingerprints, source coverage,
+persisted audit/order/job records and a JSON verdict. Every checkpoint checks
+stop coverage against the local exchange oracle. Duplicate/unjournaled orders,
+missing approvals, missing mandatory jobs, unresolved failures and unsettled
+final reconciliation fail acceptance. Zero order-path coverage is explicitly
+`inconclusive`, not a pass. A negative oracle test detects removed protection;
+a success-shaped job response cannot hide missing persisted reports.
+
+### Verified 60-session scope
+
+Two actual-worker runs cover **2024-01-16 through 2024-04-10** (60 NYSE
+sessions, crossing DST and holidays). The explicitly synthetic fixture has
+600 warm-up sessions, one trading symbol plus 15 benchmark/sector references,
+one news item and one known future earnings record. It uses real configured
+strategies/risk/regime/scanner services but a tightened **09:45–10:00 ET**
+trading window. It does **not** prove all-day intraday execution realism.
+
+| Observed evidence | Clean run | Combined transient-failure run |
+|---|---|---|
+| Protection checkpoints | 6,267 | 6,267 |
+| Trading cycles / ingestion attempts | 120 / 60 | 121 / 61 |
+| Analysis jobs / daily reports | 60 / 60 | 60 / 60 |
+| Parent orders / closed round trips | 5 / 2 | 5 / 2 |
+| Observed failed jobs | 0 | 2, both recovered |
+| Missing jobs / unresolved failures / invariant violations | 0 / 0 / 0 | 0 / 0 / 0 |
+| Final reconciliation | `ok` | `ok` |
+
+The combined run injects broker/provider outages, Redis leader-transport loss
+and cold reconstruction of the worker/container/broker. Focused cases also
+exercise a lost submit acknowledgment, Redis loss **between sealed approval
+and submission**, and an actual Linux child-process **SIGKILL after durable
+submission**. Restart reconciles without resubmitting. Clock-driven halt tests
+prove daily-loss recovery after clean pre-open/open checks, while drawdown and
+the kill switch remain blocked. Replay architecture rules retain advisory-only
+AI/scanner/regime boundaries and simulator-only composition.
+
+The final focused replay/ingestion/architecture selection passed **69 tests**
+(the two long acceptance cases were run separately and both passed).
+See [REPLAY.md](REPLAY.md) for reproduction and exact fidelity limits.
+
+| Check | Actual result |
+|---|---|
+| Full backend, SQLite | **1,108 passed, 11 skipped** (PostgreSQL/Redis and shellcheck prerequisites) |
+| Full backend, isolated PostgreSQL 16 + Redis 7 | **1,118 passed, 1 skipped** (shellcheck unavailable) |
+| New regression cases relative to PR 4 | **24** |
+| Frontend Vitest / TypeScript | **37 passed** / clean |
+| Ruff check/format and diff checks | clean |
+
+Both full runs included one Python warning about forking a multithreaded
+test process. The crash helper was subsequently changed to **spawn** a fresh
+process, and that replacement passed separately on SQLite and PostgreSQL
+without that warning. The full suites were not rerun after this test-only
+mechanism change.
+
+PRs **6–13** remain outstanding: settings/profiles/paper reset, S3–S6 security,
+setup, home/SSE and remaining dashboard UX, digests/webhooks, model lifecycle
+and deployment/monitoring. Browser wizard/control-center/forced-cycle/journal/
+kill-switch acceptance and its Playwright CI coverage remain pending until
+the UI layers. No external host, SMTP delivery, real Alpaca order placement or
+setup-under-10-minutes acceptance was verified. There are still **0 verified
+real paper trades**; these two simulated trades per run do not advance the
+90-day program and do not demonstrate profitability.

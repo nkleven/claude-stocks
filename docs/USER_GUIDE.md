@@ -69,6 +69,10 @@ An earlier session's daily-loss halt may clear at the next open after clean
 pre-open and current account checks. **Drawdown halts and the kill switch still
 need an administrator.** Each recovery is recorded and notified.
 
+Engineering [replay and chaos checks](REPLAY.md) exercise this automation
+without touching the operator's account. They are not a daily operator task
+and do not advance the real paper-validation clock.
+
 Accounts are created by an administrator with
 `trading create-user NAME --role ROLE` or the API (see
 [SETUP.md, Users and roles](SETUP.md#users-and-roles)). The dashboard has no

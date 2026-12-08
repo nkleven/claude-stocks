@@ -161,6 +161,7 @@ def test_only_the_execution_package_imports_broker_code():
         "backend.execution.worker_health",
         "backend.execution.performance",
         "backend.execution.watchlist",
+        "backend.execution.replay_data",
     ],
 )
 def test_autopilot_controls_cannot_reach_orders_or_modify_risk(module):
@@ -196,6 +197,21 @@ def test_strategy_code_cannot_reach_a_broker_or_the_risk_controls():
     for module in sources:
         bad = {d for d in closure(module) if in_package(d, *forbidden)}
         assert not bad, f"{module} can reach {bad}"
+
+
+def test_replay_composes_only_the_simulator_and_never_submits_or_approves_directly():
+    module = "backend.execution.replay"
+    assert {
+        dependency for dependency in GRAPH[module] if in_package(dependency, "backend.brokerages")
+    } == {"backend.brokerages.simulated"}
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
+        "authorize",
+    } & set(calls(module))
 
 
 def test_ai_code_cannot_reach_risk_controls_strategies_or_the_api():

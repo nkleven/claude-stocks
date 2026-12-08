@@ -79,6 +79,11 @@ Every entry remains independently risk-approved; exits are not restricted by
 the new watchlist.
 The setup wizard and dashboard controls are **not implemented yet**; this is
 the backend backbone, recovery, strategy-evidence and watchlist portion of the series.
+For engineering acceptance without waiting for market sessions, the isolated
+`trading replay --start YYYY-MM-DD --end YYYY-MM-DD` command drives the real
+worker against stored history and a simulated account. See
+[replay evidence and limitations](docs/REPLAY.md); it never counts as real paper
+validation.
 
 Local development, configuration, the live-trading gate, API overview and operations:
 [docs/SETUP.md](docs/SETUP.md).

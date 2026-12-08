@@ -77,6 +77,20 @@ def test_reingestion_inserts_nothing(service):
     assert again.rows_inserted == 0 and again.status is IngestionStatus.SUCCEEDED
 
 
+def test_explicit_availability_cannot_be_moved_before_close_or_backdated(
+    db, service, provider, calendar
+):
+    bars = provider.bars["AAPL"][:2]
+    close = calendar.bar_available_at(bars[0].ts, Timeframe.DAY_1)
+    later = calendar.bar_available_at(bars[1].ts, Timeframe.DAY_1) + timedelta(hours=1)
+    provider.bars["AAPL"] = [
+        dataclasses.replace(bars[0], available_at=close - timedelta(hours=1)),
+        dataclasses.replace(bars[1], available_at=later),
+    ]
+    assert service.ingest_bars(["AAPL"], start=START).rows_inserted == 2
+    assert [row.available_at for row in stored(db, "AAPL")] == [close, later]
+
+
 def test_incremental_fetches_from_last_bar(db, service, provider, clock):
     service.ingest_bars(["AAPL"], start=START, end=datetime(2024, 7, 1, 23, tzinfo=UTC))
     provider.calls.clear()
@@ -189,6 +203,27 @@ def test_ingest_news(db, service, provider, clock):
     with db.session() as s:
         article = NewsRepository(s).list(symbol="AAPL")[0]
         assert article.symbols == ["AAPL"]  # invalid ticker dropped
+
+
+def test_news_preserves_a_later_observed_availability(db, service, provider, clock):
+    now = clock.now()
+    published = now - timedelta(hours=3)
+    available = now - timedelta(hours=1)
+    provider.news = [
+        NewsItem(
+            provider="fake",
+            provider_id="late-story",
+            headline="Late availability",
+            published_at=published,
+            available_at=available,
+            symbols=("AAPL",),
+        )
+    ]
+    assert service.ingest_news(["AAPL"], start=published).rows_inserted == 1
+    with db.session() as s:
+        repo = NewsRepository(s)
+        assert repo.list(symbol="AAPL", as_of=published + timedelta(hours=1)) == []
+        assert repo.list(symbol="AAPL", as_of=now)[0].available_at == available
 
 
 def test_ingest_earnings_financials_economic_instruments(db, service, provider, clock):
