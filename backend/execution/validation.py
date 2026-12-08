@@ -43,6 +43,7 @@ from typing import Any
 
 from sqlalchemy import func, select
 
+from backend.backtesting.costs import modeled_round_trip_cost
 from backend.core.clock import Clock
 from backend.core.config import LoadedTradingConfig
 from backend.core.provenance import json_safe
@@ -62,7 +63,6 @@ DISCLAIMER = (
     "trading: an administrator must authorize live trading explicitly."
 )
 SIMULATED_BROKERS = {"simulated"}
-BPS = 1e-4
 
 
 def _drawdown(values: list[float]) -> float | None:
@@ -85,17 +85,9 @@ class PaperValidation:
         self.clock = clock
 
     def _modeled_cost(self, t: Trade) -> float:
-        c = self.costs
-        qty = abs(t.qty)
-        cost = 0.0
-        for price in (t.entry_price, t.exit_price or t.entry_price):
-            notional = qty * price
-            cost += max(
-                c.commission_min_per_order,
-                c.commission_per_share * qty + c.commission_pct * notional,
-            )
-            cost += notional * (c.half_spread_bps + c.slippage_bps) * BPS
-        return cost
+        return modeled_round_trip_cost(
+            self.costs, t.qty, t.entry_price, t.exit_price or t.entry_price
+        )
 
     def _trade_stats(self, trades: list[Trade]) -> dict[str, Any]:
         gross = [t.realized_pnl for t in trades if t.realized_pnl is not None]

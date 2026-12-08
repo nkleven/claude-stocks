@@ -98,7 +98,11 @@ def test_real_engine_ingestion_ranking_api_dashboard_contract_and_no_orders(
         assert sum(c["points"] for c in detail["scoring"].values()) == pytest.approx(
             detail["score"]
         )
-        assert len(detail["signals"]) == 4  # All four real strategy evaluators ran.
+        assert {signal["strategy"] for signal in detail["signals"]} == {
+            "momentum",
+            "breakout",
+            "trend_following",
+        }
         assert detail["chart"] and detail["history"][0]["run_id"] == scan["id"]
     assert container.scanner.replay(scan["id"])["verified"]
     with container.db.session() as s:

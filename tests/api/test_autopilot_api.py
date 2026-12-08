@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from backend.api.app import create_app
 from backend.core.errors import RiskControlStateError
-from backend.database.models import AutopilotState, RiskState
+from backend.database.models import AutopilotState, PaperStrategyControl, RiskState
 from backend.database.repositories.system import AuditRepository
 from backend.execution.autopilot import AutopilotService
 from tests.api.conftest import token
@@ -52,6 +52,41 @@ def test_status_requires_login_and_is_read_only(sim, db):
     assert body["state"] == "running"
     assert body["last_runs"]["trading_cycle"]["status"] == "succeeded"
     assert body["next_job"]["scheduled_at"] >= body["market_clock"]["timestamp"]
+
+
+def test_paper_strategy_evidence_is_read_only_and_resume_requires_a_trader(sim, db):
+    client, c, clock, *_ = sim
+    path = f"{PATH}/strategies"
+    assert client.get(path).status_code == 401
+    viewer, trader = token(client, "viewer"), token(client, "trader")
+    response = client.get(path, headers=viewer)
+    assert response.status_code == 200
+    assert response.json()["results_mode"] == "paper"
+    assert all(not s["performance"] for s in response.json()["strategies"])
+    with db.session() as s:
+        assert s.get(PaperStrategyControl, "trend_following") is None
+        s.add(
+            PaperStrategyControl(
+                strategy="trend_following",
+                disabled=True,
+                reason="Synthetic negative expectancy",
+                updated_by="system",
+                updated_at=clock.now(),
+                metrics={"trade_count": 20},
+            )
+        )
+    action = f"{path}/trend_following/resume"
+    assert client.post(action, headers=viewer, json=REASON).status_code == 403
+    assert client.post(action, headers=trader, json={"reason": "  "}).status_code == 422
+    response = client.post(action, headers=trader, json=REASON)
+    assert response.status_code == 200, response.text
+    with db.session() as s:
+        row = s.get(PaperStrategyControl, "trend_following")
+        assert not row.disabled and row.updated_by == "trader"
+        assert row.review_since == clock.now()
+    c.strategy_performance.mode = "live"
+    response = client.post(action, headers=trader, json=REASON)
+    assert response.status_code == 409 and "paper-only" in response.json()["detail"]
 
 
 def test_traders_pause_and_resume_with_audit_and_no_risk_mutations(sim, db):

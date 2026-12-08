@@ -59,8 +59,43 @@ Phase 5 models with a calibration step on held-out data may be labelled
 
 ## Strategies
 
+The paper defaults keep `trend_following`, `breakout`, `relative_strength`,
+`momentum` and `volume` enabled; `pullback`, `ma_crossover` and `mean_reversion`
+are disabled. **None passed walk-forward**; see [BACKTEST_RESULTS.md](BACKTEST_RESULTS.md).
+Paper results gather new evidence rather than demonstrate an expected profit.
+
 All parameters live in `config/trading.yaml` under `strategies:`. Unknown keys
 or out-of-range values stop the process at startup.
+
+### Paper performance and optional auto-bench
+
+Authenticated `GET /api/v1/autopilot/strategies` reports closed-trade expectancy
+after modeled commission/spread/slippage, win rate, profit factor, realized
+drawdown and sample size. Results are separated by broker; simulated results
+do not count as actual paper-validation evidence. Trades without a known exit
+price are shown separately and do not satisfy the evidence minimum. Drawdown
+is the realized strategy P&L curve relative to account equity before its first
+measured entry, not intratrade mark-to-market. Without that equity snapshot the
+percentage is null. A profit factor without losing trades is also null rather
+than a fabricated large number. Fees/impact are not verified execution costs.
+
+`autopilot.auto_disable_strategy` is opt-in (default false). After at least
+`strategy_min_closed_trades` priced closed trades (default/minimum 20), it benches
+strategies with negative after-cost expectancy or drawdown at/above the smaller
+of `strategy_max_drawdown_pct` (default/ceiling 8%) and the account risk limit.
+It only blocks entries, checks again immediately before submission, and never
+changes risk allocations. Strategy/policy exits and broker stops continue.
+Every review has an audit record; each bench transition is notified once.
+Already-submitted entry orders are not canceled and may still fill.
+
+A trader can explicitly clear a bench with a reason at
+`POST /api/v1/autopilot/strategies/{strategy}/resume`. This starts a new evidence
+sample for automatic reviews without erasing the full historical performance.
+It does not enable a strategy disabled by configuration or clear any other
+control. All strategy-control mutations refuse live mode. Dashboard controls
+arrive in the UI layer of the series; this increment is backend-only.
+
+### Signal rules
 
 | Strategy | BUY when (SELL is the mirror image) | Stop / target | Confidence |
 |---|---|---|---|

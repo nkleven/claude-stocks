@@ -914,6 +914,20 @@ class Trade(Base):
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
 
 
+class PaperStrategyControl(Base):
+    """Disable-only automatic strategy controls; human resume starts a new sample."""
+
+    __tablename__ = "paper_strategy_controls"
+
+    strategy: Mapped[str] = mapped_column(String(64), primary_key=True)
+    disabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    reason: Mapped[str] = mapped_column(Text)
+    updated_by: Mapped[str] = mapped_column(String(64))
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    review_since: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+
+
 class Reconciliation(Base):
     """One comparison of the broker's account, positions and orders with the
     journal. Discrepancies are reported, never silently corrected."""

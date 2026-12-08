@@ -62,6 +62,30 @@ def autopilot_status(
     return container.autopilot.status()
 
 
+@router.get("/strategies")
+def strategy_performance(
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+):
+    return container.strategy_performance.status()
+
+
+@router.post("/strategies/{strategy}/resume")
+def resume_strategy(
+    strategy: str,
+    body: ReasonRequest,
+    user: CurrentUser = Depends(require_trader),
+    container: AppContainer = Depends(get_container),
+):
+    try:
+        container.strategy_performance.resume(strategy, user.username, body.reason)
+    except RiskControlStateError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+    return container.strategy_performance.status()
+
+
 def _change(container: AppContainer, user: CurrentUser, body: ReasonRequest, *, pause: bool):
     try:
         container.autopilot.change("paused" if pause else "running", user.username, body.reason)

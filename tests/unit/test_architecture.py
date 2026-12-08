@@ -159,6 +159,7 @@ def test_only_the_execution_package_imports_broker_code():
         "backend.execution.schedule",
         "backend.execution.recovery",
         "backend.execution.worker_health",
+        "backend.execution.performance",
     ],
 )
 def test_autopilot_controls_cannot_reach_orders_or_modify_risk(module):

@@ -491,6 +491,15 @@ separate progress watchdog that exits a stalled process for supervisor restart,
 and optionally sends empty, bounded HTTPS heartbeat pings. Neither mechanism
 retries an uncertain order submission.
 
+`execution/performance.py` derives per-strategy, per-broker evidence from the
+closed paper ledger using the same modeled round-trip costs as validation.
+Migration 0016 persists disable-only paper strategy controls. Optional review
+at each paper cycle audits its decision and can only disable entries after a
+minimum sample; manual resume starts a new sample. Entry gating rechecks the
+persisted control after sealed approval but before submission. No risk limits
+or allocations change, and exits retain sealed approvals. Architecture tests
+forbid this module from reaching brokers, the gateway or risk-control code.
+
 ### 4.10 Dashboard and notifications (Phase 7) — implemented
 
 * Events (`core/events.py`): an `EventSink` protocol (`emit(kind, title, body,

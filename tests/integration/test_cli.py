@@ -108,7 +108,7 @@ def test_cli_strategies_and_signals(env):
     assert r.exit_code == 0, r.output
 
     check = json.loads(runner.invoke(app, ["config-check"]).stdout)
-    assert len(check["strategies_enabled"]) == 8
+    assert len(check["strategies_enabled"]) == 5
 
     r = runner.invoke(app, ["strategies"])
     assert r.exit_code == 0 and len(json.loads(r.stdout)) == 8
@@ -117,14 +117,14 @@ def test_cli_strategies_and_signals(env):
     assert r.exit_code == 0, r.output
     out = json.loads(r.stdout)
     # Four synthetic bars are far too few for any strategy: every signal is a HOLD.
-    assert out["signals"] == 8 and out["by_action"] == {"hold": 8} and out["actionable"] == []
+    assert out["signals"] == 5 and out["by_action"] == {"hold": 5} and out["actionable"] == []
     assert out["as_of"].startswith("2024-07-05T20:00:00")
 
     rows = json.loads(runner.invoke(app, ["signals", "list", "--symbol", "AAPL"]).stdout)
-    assert len(rows) == 8 and all(row["action"] == "hold" for row in rows)
+    assert len(rows) == 5 and all(row["action"] == "hold" for row in rows)
     assert any("insufficient history" in row["reason"] for row in rows)
     runs = json.loads(runner.invoke(app, ["signals", "runs"]).stdout)
-    assert runs[0]["signals"] == 8 and runs[0]["triggered_by"] == "cli"
+    assert runs[0]["signals"] == 5 and runs[0]["triggered_by"] == "cli"
 
     r = runner.invoke(app, ["indicators", "AAPL", "--as-of", "2024-07-05T20:00:00Z"])
     assert r.exit_code == 0, r.output

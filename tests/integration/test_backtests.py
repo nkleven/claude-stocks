@@ -110,7 +110,12 @@ def test_results_are_reproducible(service, seeded):
 def test_backtest_signals_equal_live_signals(service, seeded, loaded, clock, calendar, cache):
     """The backtest replays the live code path: same window, same inputs, same signals."""
     live_service = SignalService(
-        seeded, loaded, build_strategies(loaded.config.strategies), clock, calendar, cache
+        seeded,
+        loaded,
+        build_strategies(loaded.config.strategies, include_disabled=True),
+        clock,
+        calendar,
+        cache,
     )
     for name in ("momentum", "mean_reversion", "relative_strength"):
         strategy = service.build_strategy(name)

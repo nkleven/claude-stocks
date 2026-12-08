@@ -355,6 +355,14 @@ and `suppressed` (duplicate or rate limit). See
 
 ## 9. Strategies: results and backtests
 
+The new paper-performance API also reports modeled after-cost expectancy,
+profit factor and realized drawdown with an honest sample count. Optional
+auto-bench (off by default) blocks new entries after at least 20 priced closed
+trades show negative expectancy or excessive drawdown; exits/stops continue.
+Only a trader can clear a bench, with an audited reason and a fresh review
+sample. These controls are not yet on this dashboard. See
+[STRATEGIES.md](STRATEGIES.md#paper-performance-and-optional-auto-bench).
+
 - **Realized results** shows, per strategy, the number of trades, open and closed
   trades, win rate (with sample size), total and average P&L, and how trades
   exited. The panel title says whether the results are from paper or live trading.

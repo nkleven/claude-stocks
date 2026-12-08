@@ -1048,6 +1048,7 @@ NotificationKindName = Literal[
     "risk_breach",
     "emergency_shutdown",
     "broker_failure",
+    "autopilot",
     "provider_failure",
     "reconciliation",
     "job_failure",
@@ -1083,6 +1084,9 @@ class AutopilotConfig(_Strict):
     auto_clear_daily_loss_halt: bool = True
     gap_backfill_attempts: int = Field(default=2, ge=0, le=3)
     gap_lookback_sessions: int = Field(default=60, ge=1, le=252)
+    auto_disable_strategy: bool = False
+    strategy_min_closed_trades: int = Field(default=20, ge=20, le=10000)
+    strategy_max_drawdown_pct: float = Field(default=0.08, gt=0, le=0.08)
 
 
 class TradingConfig(_Strict):

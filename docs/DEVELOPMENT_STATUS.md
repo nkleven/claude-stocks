@@ -200,7 +200,42 @@ checks; frontend **37 passed** and TypeScript clean. Ruff check/format are clean
 Migration 0015 upgrade/downgrade/upgrade and ORM consistency are exercised by
 the recovery suite.
 
-PRs **3–13** remain outstanding. The dashboard/setup flow is still unchanged.
+At the end of PR 2, PRs **3–13** remained outstanding. The dashboard/setup flow was unchanged.
 No actual host stall, Alpaca outage/order, external heartbeat service or e-mail
 delivery was injected against a deployed host. There remain **0 verified real
 paper trades** and no completed 60-session acceptance replay.
+
+## Paper strategy evidence (PR 3 of 13)
+
+Migration 0016 persists disable-only paper strategy controls. Defaults now
+disable `pullback`, `ma_crossover` and `mean_reversion`, retain the three requested
+research candidates and the existing `momentum`/`volume` settings, and explicitly
+warn that none passed walk-forward.
+
+The authenticated strategy-evidence API separates broker histories and reports
+modeled after-cost expectancy, win rate, profit factor, realized drawdown and
+priced/unpriced sample counts. Costs reuse validation's conservative model;
+no actual fees/impact or missing equity baselines are invented. Optional
+auto-bench (off by default) needs at least 20 priced closed trades. It only
+disables entries, with a second check immediately before sealed submission;
+exits/stops continue. Reviews and transitions are audited, bench transitions
+notified. Explicit trader resume starts a new review sample without deleting
+historical results. Every mutation refuses live mode; architecture tests
+forbid access to brokers and risk-control code.
+
+| Check | Actual result |
+|---|---|
+| Full backend, SQLite | **1,060 passed, 11 skipped** (PostgreSQL/Redis and shellcheck prerequisites) |
+| Full backend, isolated PostgreSQL 16 + Redis 7 | **1,070 passed, 1 skipped** (shellcheck unavailable) |
+| New strategy-evidence cases | **10**, including cost-sensitive bench, sample/broker isolation, drawdown with positive expectancy, human sample restart, live refusal, entry-only exits, approval race, API roles and migration |
+| Final targeted PostgreSQL suite | **83 passed** |
+| Migration 0016 downgrade/upgrade/ORM comparison | passed on SQLite and PostgreSQL |
+| Frontend Vitest / TypeScript | **37 passed** / clean |
+| Ruff check/format and diff checks | clean |
+
+Default-contract fixtures were updated for the intentional five-enabled/three-
+disabled configuration; standalone backtest/signal parity still explicitly
+exercises a disabled research strategy. No paper track record or profitability
+claim is made. PRs **4–13** remain outstanding, including the scanner bridge,
+replay, hot settings, security and dashboard flows. The new controls are API-only
+until those UI layers, and there are still **0 verified real paper trades**.

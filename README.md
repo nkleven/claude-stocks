@@ -69,8 +69,11 @@ entries during broker outages, and requires clean reconciliation to recover.
 The paper worker watchdog exits a stalled process so Docker can restart it;
 optional `HEARTBEAT_URL` pings can detect a dead host. Guarded next-session
 daily-loss recovery never resets drawdown or the kill switch.
+Paper strategy evidence now includes modeled after-cost performance and an
+opt-in, disable-only auto-bench rule. None of the default strategies passed
+walk-forward; paper trading gathers evidence, not a promise of profit.
 The setup wizard and dashboard controls are **not implemented yet**; this is
-the backbone and recovery portion of the autopilot delivery sequence.
+the backend backbone, recovery and strategy-evidence portion of the series.
 
 Local development, configuration, the live-trading gate, API overview and operations:
 [docs/SETUP.md](docs/SETUP.md).

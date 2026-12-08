@@ -33,6 +33,7 @@ from backend.database.session import Database
 from backend.execution.autopilot import AutopilotService
 from backend.execution.brokers import build_broker
 from backend.execution.live_gate import LiveGate
+from backend.execution.performance import PaperStrategyPerformance
 from backend.execution.records import TradingRecords
 from backend.execution.reports import DailyReporter, PeriodReporter
 from backend.execution.service import TradingService
@@ -118,6 +119,14 @@ class AppContainer:
     @property
     def period_reports(self) -> PeriodReporter:
         return PeriodReporter(self.reports)
+
+    @property
+    def strategy_performance(self) -> PaperStrategyPerformance:
+        if self.trader is not None:
+            return self.trader.performance
+        return PaperStrategyPerformance(
+            self.db, self.trading, self.clock, self.settings.trading_mode.value
+        )
 
     @classmethod
     def build(

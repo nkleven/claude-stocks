@@ -16,6 +16,18 @@ from backend.core.config import CostConfig
 BPS = 1e-4
 
 
+def modeled_round_trip_cost(
+    config: CostConfig, qty: int, entry_price: float, exit_price: float
+) -> float:
+    """Conservative paper-ledger estimate; no additional impact without known ADV."""
+    model = CostModel(config)
+    return sum(
+        model.commission(abs(qty), price)
+        + abs(qty) * price * (config.half_spread_bps + config.slippage_bps) * BPS
+        for price in (entry_price, exit_price)
+    )
+
+
 @dataclass(frozen=True)
 class Fill:
     """A simulated execution: price per share and commission for the order."""

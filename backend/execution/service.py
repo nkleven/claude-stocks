@@ -89,6 +89,7 @@ from backend.execution.autopilot import AutopilotService
 from backend.execution.gateway import OrderGateway
 from backend.execution.journal import OrderContext, OrderJournal
 from backend.execution.live_gate import LiveGate
+from backend.execution.performance import PaperStrategyPerformance
 from backend.execution.reconcile import Reconciler, ReconcileResult
 from backend.execution.schedule import WorkerSchedule
 from backend.risk.models import Holding, OrderProposal, PendingOrder, PortfolioState, PriceSnapshot
@@ -221,6 +222,14 @@ class TradingService:
             calendar,
             live_gate.settings.trading_mode.value,
             enabled=broker.paper,
+            events=events,
+        )
+        self.performance = PaperStrategyPerformance(
+            db,
+            trading,
+            clock,
+            live_gate.settings.trading_mode.value,
+            broker=broker.name,
             events=events,
         )
         # RegimeService (or None: no regime policy). Duck-typed: current_action().
@@ -558,6 +567,8 @@ class TradingService:
         account = rec.account
         if not account.can_trade:
             return self._skip(result, f"the broker account cannot trade ({account.status})")
+        if self.mode == "paper":
+            self.performance.review()
 
         run = self.signals.generate(as_of=result.as_of, triggered_by=triggered_by)
         result.signals_run_id = run.run_id
@@ -841,7 +852,9 @@ class TradingService:
     ) -> dict[str, Any]:
         key = approval.idempotency_key
         if self.mode == "paper" and approval.intent is OrderIntent.OPEN:
-            reason = self.autopilot.entry_block_reason()
+            reason = self.autopilot.entry_block_reason() or self.performance.entry_block_reason(
+                sig.strategy
+            )
             if reason is not None:
                 return self._outcome(sig, "skipped", reason, key=key)
         if not can_submit():
@@ -900,7 +913,9 @@ class TradingService:
         can_submit: Callable[[], bool],
     ) -> dict[str, Any]:
         if self.mode == "paper":
-            reason = self.autopilot.entry_block_reason()
+            reason = self.autopilot.entry_block_reason() or self.performance.entry_block_reason(
+                sig.strategy
+            )
             if reason is not None:
                 return self._outcome(sig, "skipped", reason)
             with self.db.session() as s:
