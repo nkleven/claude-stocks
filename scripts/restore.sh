@@ -39,6 +39,8 @@ trap 'rm -rf "$work"' EXIT
 tarball="$archive"
 if [[ "$archive" == *.gpg ]]; then
   [[ -r "${BACKUP_PASSPHRASE_FILE:-}" ]] || die "encrypted archive: set BACKUP_PASSPHRASE_FILE"
+  # gpg does not create a GNUPGHOME that is missing (e.g. /tmp/gnupg on a fresh tmpfs); umask 077 makes it private.
+  if [[ -n "${GNUPGHOME:-}" ]]; then mkdir -p "$GNUPGHOME"; fi
   gpg --batch --quiet --pinentry-mode loopback --passphrase-file "$BACKUP_PASSPHRASE_FILE" \
       --decrypt --output "$work/archive.tar" "$archive" || die "decryption failed"
   tarball="$work/archive.tar"

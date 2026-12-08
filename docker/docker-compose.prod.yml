@@ -28,6 +28,10 @@ services:
 
   redis:
     <<: *hardened
+    # Start as the image's redis user. With cap_drop ALL, the image's entrypoint
+    # cannot switch users from root itself (setpriv needs CAP_SETUID/SETGID) and
+    # the container would restart in a loop.
+    user: redis
     deploy: {resources: {limits: {memory: 512m}}}
 
   migrate:

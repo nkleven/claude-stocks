@@ -55,8 +55,14 @@ archive="$dest/${name}.tar"
 tar -C "$work" -cf "$archive" .
 if [[ -n "${BACKUP_PASSPHRASE_FILE:-}" ]]; then
   [[ -r "$BACKUP_PASSPHRASE_FILE" ]] || die "cannot read BACKUP_PASSPHRASE_FILE"
-  gpg --batch --yes --quiet --pinentry-mode loopback --passphrase-file "$BACKUP_PASSPHRASE_FILE" \
-      --symmetric --cipher-algo AES256 --output "${archive}.gpg" "$archive"
+  # gpg does not create a GNUPGHOME that is missing (e.g. /tmp/gnupg on a fresh tmpfs); umask 077 makes it private.
+  if [[ -n "${GNUPGHOME:-}" ]]; then mkdir -p "$GNUPGHOME"; fi
+  if ! gpg --batch --yes --quiet --pinentry-mode loopback --passphrase-file "$BACKUP_PASSPHRASE_FILE" \
+      --symmetric --cipher-algo AES256 --output "${archive}.gpg" "$archive"; then
+    # Never leave an unencrypted dump behind when encryption was asked for.
+    rm -f "$archive" "${archive}.gpg"
+    die "encrypting the archive failed"
+  fi
   rm -f "$archive"
   archive="${archive}.gpg"
 fi
