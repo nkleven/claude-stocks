@@ -159,7 +159,8 @@ def test_cycle_fill_stop_and_summary(world, db, calendar, market, loaded, notifi
     env, svc, _ = notified
     world.signals.signals = [sig(calendar, market, "AAA")]
     env.svc.run_cycle()
-    assert kinds(svc) == ["order_executed", "opportunity"]  # fill seen by the post-trade rec
+    assert kinds(svc) == ["autopilot", "order_executed", "opportunity"]
+    assert "no stale scan" in svc.list(kind="autopilot")[0]["body"]
     opp = svc.list(kind="opportunity")[0]
     assert "AAA buy (s1): submitted" in opp["body"] and opp["status"] == "sent"
     assert svc.list(kind="order_executed")[0]["title"].startswith("Bought ")

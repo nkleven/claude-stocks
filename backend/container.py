@@ -38,6 +38,7 @@ from backend.execution.records import TradingRecords
 from backend.execution.reports import DailyReporter, PeriodReporter
 from backend.execution.service import TradingService
 from backend.execution.validation import PaperValidation
+from backend.execution.watchlist import PaperWatchlists
 from backend.notifications.channels import EmailChannel
 from backend.notifications.service import NotificationService
 from backend.regime.service import RegimeService
@@ -126,6 +127,14 @@ class AppContainer:
             return self.trader.performance
         return PaperStrategyPerformance(
             self.db, self.trading, self.clock, self.settings.trading_mode.value
+        )
+
+    @property
+    def watchlists(self) -> PaperWatchlists:
+        if self.trader is not None:
+            return self.trader.watchlists
+        return PaperWatchlists(
+            self.db, self.trading, self.clock, self.calendar, self.settings.trading_mode.value
         )
 
     @classmethod

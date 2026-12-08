@@ -1,6 +1,6 @@
 """Authenticated paper autopilot status and entry-only pause/resume."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -68,6 +68,20 @@ def strategy_performance(
     container: AppContainer = Depends(get_container),
 ):
     return container.strategy_performance.status()
+
+
+@router.get("/watchlist")
+def session_watchlist(
+    session_date: date | None = None,
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+):
+    day = session_date or container.calendar.local_date(container.clock.now())
+    return {
+        "watchlist": container.watchlists.get(day),
+        "message": "The watchlist freezes at the first paper cycle of the session; "
+        "it does not change until the next session.",
+    }
 
 
 @router.post("/strategies/{strategy}/resume")

@@ -44,6 +44,8 @@ def order_dict(row: Order) -> dict[str, Any]:
             "decision_id": row.decision_id,
             "signal_id": row.signal_id,
             "signal_ref": row.signal_ref,
+            "watchlist_id": row.watchlist_id,
+            "scanner_candidate_id": row.scanner_candidate_id,
             "trade_id": row.trade_id,
             "strategy": row.strategy,
             "symbol": row.symbol,

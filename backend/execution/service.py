@@ -92,6 +92,7 @@ from backend.execution.live_gate import LiveGate
 from backend.execution.performance import PaperStrategyPerformance
 from backend.execution.reconcile import Reconciler, ReconcileResult
 from backend.execution.schedule import WorkerSchedule
+from backend.execution.watchlist import PaperWatchlists
 from backend.risk.models import Holding, OrderProposal, PendingOrder, PortfolioState, PriceSnapshot
 from backend.risk.service import RiskService, json_safe
 from backend.strategies.base import Signal
@@ -136,6 +137,7 @@ class CycleResult:
     skipped_reason: str | None = None
     regime: dict[str, Any] | None = None
     emergency: dict[str, Any] | None = None
+    watchlist: dict[str, Any] | None = None
 
     def count(self, outcome: str) -> int:
         return sum(1 for p in self.proposals if p["outcome"] == outcome)
@@ -160,6 +162,7 @@ class CycleResult:
                 "reconciliations": self.reconciliations,
                 "errors": self.errors,
                 "regime": self.regime,
+                "watchlist": self.watchlist,
             }
         )
 
@@ -231,6 +234,9 @@ class TradingService:
             live_gate.settings.trading_mode.value,
             broker=broker.name,
             events=events,
+        )
+        self.watchlists = PaperWatchlists(
+            db, trading, clock, calendar, live_gate.settings.trading_mode.value, events=events
         )
         # RegimeService (or None: no regime policy). Duck-typed: current_action().
         self.regime = regime
@@ -569,8 +575,18 @@ class TradingService:
             return self._skip(result, f"the broker account cannot trade ({account.status})")
         if self.mode == "paper":
             self.performance.review()
+        symbols = None
+        if self.mode == "paper":
+            result.watchlist = self.watchlists.snapshot(self.calendar.local_date(result.as_of))
+            with self.db.session() as s:
+                held = [t.symbol for t in TradeRepository(s).open("paper")]
+            symbols = list(dict.fromkeys([e["symbol"] for e in result.watchlist["entries"]] + held))
+            if not symbols:
+                result.status = RunStatus.SUCCEEDED
+                self._post_reconcile(result, triggered_by)
+                return
 
-        run = self.signals.generate(as_of=result.as_of, triggered_by=triggered_by)
+        run = self.signals.generate(as_of=result.as_of, triggered_by=triggered_by, symbols=symbols)
         result.signals_run_id = run.run_id
         result.signals = len(run.signals)
         actionable = [s for s in run.signals if s.is_actionable]
@@ -912,12 +928,26 @@ class TradingService:
         result: CycleResult,
         can_submit: Callable[[], bool],
     ) -> dict[str, Any]:
+        source = None
         if self.mode == "paper":
             reason = self.autopilot.entry_block_reason() or self.performance.entry_block_reason(
                 sig.strategy
             )
             if reason is not None:
                 return self._outcome(sig, "skipped", reason)
+            if result.watchlist is not None:
+                source = next(
+                    (
+                        entry
+                        for entry in result.watchlist["entries"]
+                        if entry["symbol"] == sig.symbol
+                    ),
+                    None,
+                )
+            if source is None:
+                return self._outcome(
+                    sig, "skipped", "Symbol is not on this session's frozen watchlist."
+                )
             with self.db.session() as s:
                 latest = WorkerRunRepository(s).latest_gap_check("paper")
                 if latest is not None and sig.symbol in latest.summary.get("data_gaps", {}):
@@ -953,6 +983,11 @@ class TradingService:
             signal_id=signal_id,
             signal_ref=ref,
             note=sig.reason[:500],
+            watchlist_id=result.watchlist["id"] if result.watchlist else None,
+            scanner_candidate_id=source.get("scanner_candidate_id") if source else None,
+            watchlist_source={"session_date": result.watchlist["session_date"], **source}
+            if result.watchlist and source
+            else None,
         )
         return self._submit(sig, approval, context, decision, can_submit)
 

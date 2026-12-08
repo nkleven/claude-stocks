@@ -559,8 +559,8 @@ database backups, health/readiness endpoints, error monitoring hook.
   common stock, exchange, price, liquidity, history, volatility, gaps, spread,
   earnings proximity), then a ranking score. The AI component counts only with
   a calibrated forecast. Runs, candidates and the logged predictions are
-  persisted. Scanner and regime code cannot import execution, brokers or risk
-  (architecture tests).
+  persisted. Scanner and regime code cannot import execution, brokers or
+  risk-control services (architecture tests).
 * **Exit policy** (`strategies/exits.py`, shared by the backtester and the
   trading loop): trailing, time, trend, regime and earnings exits on completed
   daily candles. A policy exit is a CLOSE order through the risk engine and the
@@ -672,8 +672,8 @@ records retain scanner-only configuration revisions.
 
 `UniverseService` discovers current provider assets, enriches listing/tradability
 facts, optionally ingests completed bars and events, and reports scope/coverage.
-`ScannerService` screens validated history, runs the four existing swing
-strategies with scanner-only quality gates, calls the independent pure risk
+`ScannerService` screens validated history, runs enabled swing strategies
+with scanner-only quality gates, calls the independent pure risk
 engine, and objectively ranks qualifying setups. AI forecasts cannot change
 objective scores or bypass sizing. Missing forecasts remain unavailable.
 
@@ -688,6 +688,37 @@ jobs, configuration and audit history. The existing worker performs ingestion
 and analysis after close; scanner exceptions remain retryable and terminal
 partial/failed results remain visible. Notification events use existing delivery
 and deduplication. No scanner dependency can submit orders or mint approvals.
+
+### Paper next-session bridge
+
+Migration 0017 adds immutable `session_watchlists` and nullable order foreign
+keys to the snapshot and scanner candidate. Legacy orders keep null IDs.
+`execution/watchlist.py` reads persisted scanner evidence, not scanner execution
+callbacks; architecture tests prohibit broker, gateway and risk-control access.
+Snapshot creation is paper-only and audited with actor/reason. Authenticated
+`GET /api/v1/autopilot/watchlist` is read-only, including in live mode, and
+does not create an empty snapshot.
+
+`autopilot.universe_mode` selects `static`, `scanner` or the default `both`;
+`max_scanner_symbols` defaults to 20. At the first cycle's news refresh (or the
+first direct cycle), selection is frozen for the exchange session. The latest
+completed or partial scan must be for exactly the previous exchange session,
+use that session's completed bar and have completed before the current open.
+The current versioned scanner minimum score, explicit published/tradable/not-
+halted evidence, active instrument and point-in-time earnings exclusions are
+checked before rank-order capping. Both-mode overlap retains candidate provenance.
+Snapshot details retain exclusions, scanner settings version and config hash.
+No eligible prior scan means a static fallback with one audit/notification;
+a valid scan with zero eligible candidates does not trigger fallback.
+
+Paper signal generation uses selected symbols plus held positions. An empty
+selection with no holdings skips signal generation rather than invoking its
+static-default behavior. Entry membership is checked before risk evaluation;
+every actual order still needs a sealed risk approval. The write-ahead entry
+journal and bracket legs retain watchlist/candidate IDs; exits remain linked
+through their trade's entry order. Daily ingestion, gap recovery and ancillary
+feeds include selected and held symbols outside the static universe. Snapshots
+cannot be rewritten by intraday scans or configuration changes.
 
 Integration is covered by automated synthetic-data workflows, not independently
 validated market results. See [DAILY_SCANNER.md](DAILY_SCANNER.md) and

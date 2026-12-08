@@ -843,6 +843,12 @@ class Order(Base):
         ForeignKey("signals.id", ondelete="SET NULL"), index=True
     )
     signal_ref: Mapped[str | None] = mapped_column(String(200), index=True)
+    watchlist_id: Mapped[int | None] = mapped_column(
+        ForeignKey("session_watchlists.id"), index=True
+    )
+    scanner_candidate_id: Mapped[int | None] = mapped_column(
+        ForeignKey("scanner_candidates.id"), index=True
+    )
     # The trade an exit or a leg belongs to (no foreign key: trades reference their
     # entry order, and SQLite cannot add the second half of a cycle later).
     trade_id: Mapped[int | None] = mapped_column(BigIntPK, index=True)
@@ -912,6 +918,27 @@ class Trade(Base):
     realized_pnl: Mapped[float | None] = mapped_column(Float)
     closed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), index=True)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class SessionWatchlist(Base):
+    """Immutable paper-session selection; scanner inputs are from the prior session."""
+
+    __tablename__ = "session_watchlists"
+    __table_args__ = (
+        UniqueConstraint("session_date"),
+        CheckConstraint(
+            "universe_mode IN ('static', 'scanner', 'both')", name="valid_universe_mode"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    session_date: Mapped[date] = mapped_column(Date)
+    universe_mode: Mapped[str] = mapped_column(String(8))
+    scanner_run_id: Mapped[int | None] = mapped_column(ForeignKey("scanner_runs.id"))
+    entries: Mapped[list[dict[str, Any]]] = mapped_column(JSONType)
+    config_sha256: Mapped[str] = mapped_column(String(64))
+    details: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
 
 
 class PaperStrategyControl(Base):

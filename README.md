@@ -72,8 +72,13 @@ daily-loss recovery never resets drawdown or the kill switch.
 Paper strategy evidence now includes modeled after-cost performance and an
 opt-in, disable-only auto-bench rule. None of the default strategies passed
 walk-forward; paper trading gathers evidence, not a promise of profit.
+Each paper session now freezes its watchlist from the static universe and
+eligible prior-session scanner candidates (default `both`, up to 20 scanner
+symbols). Missing or stale scans trigger an audited, notified static fallback.
+Every entry remains independently risk-approved; exits are not restricted by
+the new watchlist.
 The setup wizard and dashboard controls are **not implemented yet**; this is
-the backend backbone, recovery and strategy-evidence portion of the series.
+the backend backbone, recovery, strategy-evidence and watchlist portion of the series.
 
 Local development, configuration, the live-trading gate, API overview and operations:
 [docs/SETUP.md](docs/SETUP.md).
@@ -139,6 +144,10 @@ The analysis-only `/scanner` dashboard publishes up to 20 objectively ranked
 setups with technicals, strategy explanations, reference-account sizing, events,
 forecast availability and historical audits. Manual and scheduled runs share
 completed-session validation and duplicate protection. Scanning never places orders.
+The separate paper execution worker may use those candidates in the next
+session's frozen watchlist, but only from a prior-session scan completed before
+the next open. Intraday scans cannot alter that session's selection. Entry and
+protective orders retain the watchlist/candidate IDs for explanation and audit.
 
 Provider-wide discovery must be configured; the default stored universe is
 explicitly reported as partial market coverage. Real-market/provider acceptance

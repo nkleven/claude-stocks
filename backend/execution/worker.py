@@ -115,6 +115,7 @@ class TradingWorker:
         d = self.calendar.local_date(now)
         slot = self.trading.slot(now)
         if self.mode == "paper" and self.recovery is not None and slot is not None:
+            self.trading.watchlists.snapshot(d)
             if self._due("news", slot, now):
                 ran.append(self._job("news", lambda: self._feed("news", slot)))
         if slot is not None and self._due("trading_cycle", slot, now):
@@ -239,7 +240,11 @@ class TradingWorker:
         }
 
     def _ingest(self, d: date, slot: datetime) -> dict[str, Any]:
-        symbols = self.config.universe.all_symbols()
+        symbols = (
+            self.recovery.symbols()
+            if self.mode == "paper" and self.recovery is not None
+            else self.config.universe.all_symbols()
+        )
 
         def work() -> tuple[str, dict[str, Any]]:
             result = self.ingestion.ingest_bars(

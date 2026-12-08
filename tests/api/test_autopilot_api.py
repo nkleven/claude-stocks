@@ -9,7 +9,12 @@ from fastapi.testclient import TestClient
 
 from backend.api.app import create_app
 from backend.core.errors import RiskControlStateError
-from backend.database.models import AutopilotState, PaperStrategyControl, RiskState
+from backend.database.models import (
+    AutopilotState,
+    PaperStrategyControl,
+    RiskState,
+    SessionWatchlist,
+)
 from backend.database.repositories.system import AuditRepository
 from backend.execution.autopilot import AutopilotService
 from tests.api.conftest import token
@@ -52,6 +57,22 @@ def test_status_requires_login_and_is_read_only(sim, db):
     assert body["state"] == "running"
     assert body["last_runs"]["trading_cycle"]["status"] == "succeeded"
     assert body["next_job"]["scheduled_at"] >= body["market_clock"]["timestamp"]
+
+
+def test_watchlist_reads_do_not_create_snapshots_and_orders_link_to_the_frozen_selection(sim, db):
+    client, c, *_ = sim
+    path = f"{PATH}/watchlist"
+    assert client.get(path).status_code == 401
+    viewer = token(client, "viewer")
+    assert client.get(path, headers=viewer).json()["watchlist"] is None
+    assert rows(db, SessionWatchlist) == []
+    assert c.trader.run_cycle().count("submitted") == 1
+    snapshot = client.get(path, headers=viewer).json()["watchlist"]
+    assert snapshot["id"] and snapshot["entries"]
+    orders = client.get("/api/v1/trading/orders", headers=viewer).json()
+    assert all(order["watchlist_id"] == snapshot["id"] for order in orders)
+    assert all(order["scanner_candidate_id"] is None for order in orders)
+    assert client.get(path, params={"session_date": "bad"}, headers=viewer).status_code == 422
 
 
 def test_paper_strategy_evidence_is_read_only_and_resume_requires_a_trader(sim, db):

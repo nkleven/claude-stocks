@@ -236,6 +236,47 @@ forbid access to brokers and risk-control code.
 Default-contract fixtures were updated for the intentional five-enabled/three-
 disabled configuration; standalone backtest/signal parity still explicitly
 exercises a disabled research strategy. No paper track record or profitability
-claim is made. PRs **4–13** remain outstanding, including the scanner bridge,
+claim is made. At this layer, PRs **4–13** remained outstanding, including the scanner bridge,
 replay, hot settings, security and dashboard flows. The new controls are API-only
 until those UI layers, and there are still **0 verified real paper trades**.
+
+## Paper scanner watchlists (PR 4 of 13)
+
+Migration 0017 freezes one immutable watchlist per paper exchange session and
+links entry/protective orders to its snapshot and scanner candidate. Default
+`both` combines static symbols with up to 20 score-qualified, explicitly
+tradable candidates without earnings exclusions. Only the exact prior session's
+completed scan, finished before the current open, is eligible. Missing, failed,
+old or late scans cause an audited/notified static fallback; a valid empty scan
+does not. Frozen selections cannot be changed by intraday scans/settings.
+
+Signals and data feeds include selected/held symbols outside the static
+universe. Empty scanner selections never silently invoke the signal generator's
+static default, and exits for previously opened positions remain managed.
+The scanner still cannot submit or approve orders. The execution-side bridge
+has no broker/risk-control access; every entry retains sealed risk approval.
+Read-only authenticated watchlist inspection is available without creating
+snapshots; mutations refuse live mode. The live gate and risk engine are unchanged.
+
+There are **24 new cases**, including all three universe modes, stale/late scan
+fallback and deduplication, eligibility/earnings exclusions, rank/cap/overlap,
+versioned scanner thresholds, empty-list exits, dynamic recovery symbols,
+API authorization/provenance, live refusal, architecture boundaries, populated
+migration round trip, and the actual ingestion/scanner/strategy/risk/simulated-
+broker path across sessions. A focused SQLite workflow/API/notification/Compose
+selection passed **54 tests**. Full-suite results are recorded below after the
+final verification run:
+
+| Check | Actual result |
+|---|---|
+| Full backend, SQLite | **1,084 passed, 11 skipped** (PostgreSQL/Redis and shellcheck prerequisites) |
+| Full backend, isolated PostgreSQL 16 + Redis 7 | **1,094 passed, 1 skipped** (shellcheck unavailable) |
+| Migration 0017 populated downgrade/upgrade/ORM comparison | passed on SQLite and PostgreSQL |
+| All three default-worker Compose configurations | passed |
+| Frontend Vitest / TypeScript | **37 passed** / clean |
+| Ruff check/format and diff checks | clean |
+
+PRs **5–13** remain outstanding: replay/chaos, settings/reset, security, setup,
+dashboard/SSE and remaining UX, digests/webhooks, model lifecycle and operations.
+There are still **0 verified real paper trades**; synthetic workflow fills are
+not paper-validation evidence.

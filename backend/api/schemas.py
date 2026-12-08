@@ -1038,6 +1038,8 @@ class OrderOut(BaseModel):
     decision_id: int | None
     signal_id: int | None
     signal_ref: str | None
+    watchlist_id: int | None
+    scanner_candidate_id: int | None
     trade_id: int | None
     strategy: str | None
     symbol: str

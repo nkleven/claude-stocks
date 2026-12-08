@@ -51,6 +51,17 @@ def build(db, calendar, cache, *, broker_factory=None, regime=False):
         broker="simulated" if broker is not None else "none",
     )
     trading = load_trading_config(DEFAULT_TRADING_CONFIG)
+    trading = trading.model_copy(
+        update={
+            "config": trading.config.model_copy(
+                update={
+                    "universe": trading.config.universe.model_copy(
+                        update={"symbols": ["AAA", "BBB"]}
+                    )
+                }
+            )
+        }
+    )
     if not regime:
         # These tests exercise execution, not the regime policy: no index data is
         # stored, which (correctly) makes the regime unknown and blocks entries.

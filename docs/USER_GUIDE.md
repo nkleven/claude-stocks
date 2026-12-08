@@ -9,7 +9,7 @@ starting the system, see [SETUP.md](SETUP.md). For how the dashboard is built an
 secured, see [DASHBOARD.md](DASHBOARD.md).
 
 > Nothing on the dashboard is investment advice. Paper results use simulated
-> fills, model outputs are estimates, and the scanner is analysis only. The
+> fills, model outputs are estimates, and the scanner never places orders itself. The
 > dashboard has no buy or sell buttons.
 
 ## Contents
@@ -206,8 +206,27 @@ ran.
 ## 6. Daily scanner: ranked setups
 
 The scanner ranks up to 20 US stocks each day from completed daily bars. It is
-**analysis only**: it never places orders, and its suggestions are not trade
-recommendations.
+**analysis only**: it never places orders itself, and its suggestions are not
+trade recommendations.
+
+The separate paper autopilot now uses eligible scanner candidates in the
+**next session's watchlist**. The default combines them with the static universe,
+with at most 20 scanner symbols. Candidates must meet the scanner's minimum
+score, have explicit tradability evidence and no earnings exclusion. The risk
+engine still decides whether any new signal can become an order.
+
+The watchlist freezes once per session, before the first cycle's news refresh.
+Only a scan for the previous trading session completed before this session
+opened is eligible. A missing, failed, old or late scan causes a notification
+and a static-universe fallback; it never reuses a stale scan. A current scan
+with no eligible candidates leaves scanner-only mode empty. Existing positions,
+exits and protective stops are still managed, including symbols no longer on
+the watchlist. Intraday scans and universe setting changes cannot rewrite it.
+
+The read-only `/api/v1/autopilot/watchlist` endpoint exposes the frozen selection
+and reasons; entry orders and their protective legs include its ID and, when
+applicable, the scanner candidate ID. A dedicated dashboard control is still
+pending in this delivery series.
 
 ### Check that the scan is current
 

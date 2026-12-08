@@ -1081,6 +1081,8 @@ class NotificationsConfig(_Strict):
 
 
 class AutopilotConfig(_Strict):
+    universe_mode: Literal["static", "scanner", "both"] = "both"
+    max_scanner_symbols: int = Field(default=20, ge=1, le=100)
     auto_clear_daily_loss_halt: bool = True
     gap_backfill_attempts: int = Field(default=2, ge=0, le=3)
     gap_lookback_sessions: int = Field(default=60, ge=1, le=252)

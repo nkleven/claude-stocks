@@ -110,6 +110,16 @@ scoring, events, forecasts, rank history and exclusions. Historical/synthetic/
 delayed data and backtest simulations are distinguished from live brokerage
 and paper execution. There are no buy/sell/order controls.
 
+The paper execution-side bridge can consume these published results for the
+next session. It freezes score-qualified, explicitly tradable candidates with
+no earnings exclusion, never a scan from an older session or one completed
+after the next open. Missing eligible scans notify and fall back to the static
+universe; a valid empty scan is not a failure. The default combines static and
+scanner symbols, capped at 20 scanner additions. Every entry still requires a
+fresh signal and independent sealed risk approval; scanner previews grant none.
+Watchlist and candidate IDs are retained on entry/protective orders. See
+[the bridge architecture](ARCHITECTURE.md#paper-next-session-bridge).
+
 ## Auditing, AI and operations
 
 Runs have `running`, `succeeded`, `partial` or `failed` status. `succeeded` means

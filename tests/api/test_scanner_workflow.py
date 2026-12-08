@@ -7,6 +7,8 @@ import numpy as np
 import pytest
 from sqlalchemy import func, select
 
+from backend.brokerages.simulated import SimulatedBroker
+from backend.container import AppContainer
 from backend.core.enums import Adjustment, Timeframe
 from backend.core.leader import LeaderLock
 from backend.data.models import Bar, EarningsRecord, InstrumentInfo, UniverseAsset
@@ -156,6 +158,56 @@ def test_scheduled_completed_session_and_manual_request_share_persisted_scan(
     assert container.scanner.status()["data_freshness"] == "stale"
     with container.db.session() as s:
         assert s.scalar(select(func.count()).select_from(Order)) == 0
+
+
+def test_next_session_executes_real_signals_from_frozen_scanner_evidence(
+    client, container, provider
+):
+    prepare_market(container, provider, client)
+    scan = container.scanner.run()
+    assert scan["status"] == "succeeded" and scan["candidates"]
+    next_day = container.calendar.next_session(scan["session_date"])
+    container.clock.set(container.calendar.session(next_day).open + timedelta(minutes=30))
+    config = container.trading.config
+    trading = container.trading.model_copy(
+        update={
+            "config": config.model_copy(
+                update={
+                    "autopilot": config.autopilot.model_copy(update={"universe_mode": "scanner"}),
+                    "execution": config.execution.model_copy(update={"use_quotes": False}),
+                }
+            )
+        }
+    )
+    prices = {candidate["symbol"]: candidate["price"] for candidate in scan["candidates"]}
+    broker = SimulatedBroker(
+        clock=container.clock, calendar=container.calendar, price_of=prices.get
+    )
+    app = AppContainer.build(
+        settings=container.settings,
+        trading=trading,
+        clock=container.clock,
+        db=container.db,
+        cache=container.cache,
+        registry=container.registry,
+        jobs=container.jobs,
+        broker=broker,
+        configure_logs=False,
+    )
+    result = app.trader.run_cycle()
+    assert result.count("submitted") > 0, result.summary()
+    with container.db.session() as s:
+        orders = list(s.scalars(select(Order)))
+        assert orders and {order.symbol for order in orders} <= set(prices)
+        assert all(
+            order.watchlist_id == result.watchlist["id"] and order.scanner_candidate_id
+            for order in orders
+        )
+        assert all(
+            order.details["approval"]["decision_id"] == order.decision_id
+            for order in orders
+            if order.leg == "entry"
+        )
 
 
 @pytest.mark.parametrize("historical_cutoff", [False, True])

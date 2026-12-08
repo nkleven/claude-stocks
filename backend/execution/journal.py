@@ -43,6 +43,9 @@ class OrderContext:
     signal_ref: str | None = None
     trade_id: int | None = None
     note: str | None = None
+    watchlist_id: int | None = None
+    scanner_candidate_id: int | None = None
+    watchlist_source: dict[str, Any] | None = None
 
 
 def leg_of(order: BrokerOrder) -> OrderLeg:
@@ -78,6 +81,8 @@ class OrderJournal:
                     decision_id=approval.decision_id,
                     signal_id=context.signal_id,
                     signal_ref=context.signal_ref,
+                    watchlist_id=context.watchlist_id,
+                    scanner_candidate_id=context.scanner_candidate_id,
                     trade_id=context.trade_id,
                     strategy=context.strategy,
                     symbol=request.symbol,
@@ -99,6 +104,11 @@ class OrderJournal:
                             "expires_at": approval.expires_at.isoformat(),
                         },
                         **({"note": context.note} if context.note else {}),
+                        **(
+                            {"watchlist": context.watchlist_source}
+                            if context.watchlist_source
+                            else {}
+                        ),
                     },
                     created_at=now,
                     updated_at=now,
@@ -209,6 +219,8 @@ class OrderJournal:
                 leg=leg_of(leg).value,
                 decision_id=parent.decision_id,
                 signal_ref=parent.signal_ref,
+                watchlist_id=parent.watchlist_id,
+                scanner_candidate_id=parent.scanner_candidate_id,
                 trade_id=parent.trade_id,
                 strategy=parent.strategy,
                 symbol=leg.symbol,

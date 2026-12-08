@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Any
 
+from sqlalchemy import select
+
 from backend.core.calendar import TradingCalendar
 from backend.core.clock import Clock
 from backend.core.config import TradingConfig
@@ -14,6 +16,7 @@ from backend.core.events import EventKind, EventSink, safe_emit
 from backend.core.logging import get_logger, redact
 from backend.data.ingestion import IngestionService
 from backend.data.service import MarketDataService
+from backend.database.models import SessionWatchlist, Trade
 from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database
 
@@ -44,6 +47,16 @@ class PaperDataRecovery:
         if self.mode != "paper":
             raise RiskControlStateError("Automatic data recovery is paper-only.")
 
+    def symbols(self) -> list[str]:
+        day = self.calendar.local_date(self.clock.now())
+        with self.db.session() as s:
+            row = s.scalar(select(SessionWatchlist).where(SessionWatchlist.session_date == day))
+            held = list(
+                s.scalars(select(Trade.symbol).where(Trade.mode == "paper", Trade.status == "open"))
+            )
+            selected = [entry["symbol"] for entry in row.entries] if row else []
+        return list(dict.fromkeys([*self.config.universe.all_symbols(), *selected, *held]))
+
     def repair(self, day: date) -> dict[str, Any]:
         self.require_paper()
         start = day
@@ -53,7 +66,7 @@ class PaperDataRecovery:
         end = min(day, self.calendar.last_completed_session(self.clock.now()))
         gaps: dict[str, list[str]] = {}
         attempts: dict[str, int] = {}
-        for symbol in self.config.universe.all_symbols():
+        for symbol in self.symbols():
             missing: list[str] = []
             try:
                 for attempt in range(self.config.autopilot.gap_backfill_attempts + 1):
@@ -126,7 +139,7 @@ class PaperDataRecovery:
                 dedup_key=f"feed-unavailable:{kind}",
             )
             return "partial", {"reason": reason, "provider_configured": False}
-        symbols = self.config.universe.all_symbols()
+        symbols = self.symbols()
         now = self.clock.now()
         if kind == "news":
             result = self.ingestion.ingest_news(
