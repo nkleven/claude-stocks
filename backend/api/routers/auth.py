@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 
+from backend.api.browser_session import (
+    SESSION_COOKIE,
+    clear_cookies,
+    require_login_origin,
+    set_cookies,
+)
 from backend.api.deps import (
     CurrentUser,
     get_container,
@@ -13,17 +19,20 @@ from backend.api.deps import (
     require_admin,
 )
 from backend.api.schemas import (
+    BrowserSession,
     MfaCode,
     MfaDisable,
+    MfaEnabledOut,
     MfaSetupOut,
     PasswordChange,
+    RecoveryCodesOut,
     TokenResponse,
     UserCreate,
     UserOut,
 )
 from backend.api.throttle import LoginThrottle
 from backend.container import AppContainer
-from backend.core import totp
+from backend.core import recovery_codes, totp
 from backend.core.enums import Role
 from backend.core.security import (
     DEFAULT_ADMIN_PASSWORD,
@@ -43,15 +52,23 @@ MAX_FAILED_LOGINS = 10
 _DUMMY_HASH = hash_password("dummy-password-for-timing-1A!")
 
 
+@router.post("/auth/session", response_model=BrowserSession)
 @router.post("/auth/token", response_model=TokenResponse)
 def login(
     request: Request,
+    response: Response,
     form: OAuth2PasswordRequestForm = Depends(),
     otp: str | None = Form(default=None, max_length=8),
+    recovery_code: str | None = Form(default=None, max_length=64),
     container: AppContainer = Depends(get_container),
-) -> TokenResponse:
-    """Password login; a user with MFA enabled also sends ``otp`` (the current
-    authenticator code). Without it the answer is 401 ``mfa_required``."""
+) -> TokenResponse | BrowserSession:
+    """MFA login accepts a current ``otp`` or one-use ``recovery_code``.
+    Browser sessions receive secure cookies and metadata, not a bearer token."""
+    browser = request.url.path.endswith("/auth/session")
+    if browser:
+        require_login_origin(request)
+    if otp and recovery_code:
+        raise HTTPException(422, "Use an authenticator code or a recovery code, not both.")
     now = container.clock.now()
     settings = container.settings
     throttle = LoginThrottle(
@@ -95,8 +112,26 @@ def login(
         elif not verify_password(form.password, user.password_hash):
             user.failed_login_count += 1
             reason = "bad_password"
-        elif user.mfa_enabled and not otp:
+        elif user.mfa_enabled and not (otp or recovery_code):
             reason = "mfa_required"
+        elif user.mfa_enabled and recovery_code:
+            if recovery_codes.consume(s, user.id, recovery_code, now):
+                user.token_version += 1
+                reason = None
+                audit.record(
+                    user.username,
+                    "auth.mfa_recovery_used",
+                    now,
+                    "user",
+                    user.username,
+                    {
+                        "reason": "Sign in with a one-use recovery code.",
+                        "remaining": recovery_codes.remaining(s, user.id),
+                    },
+                )
+            else:
+                user.failed_login_count += 1
+                reason = "bad_recovery_code"
         elif user.mfa_enabled:
             try:
                 seed = _mfa_secret(container, user)
@@ -156,7 +191,43 @@ def login(
             {"mfa": mfa, "password_change_required": must_change},
         )
     throttle.succeeded(form.username)
-    return _issue_token(container, user.username, role, version, mfa, must_change)
+    issued = _issue_token(container, user.username, role, version, mfa, must_change)
+    return _browser_response(response, issued, user.username, container) if browser else issued
+
+
+def _browser_response(
+    response: Response, issued: TokenResponse, username: str, container: AppContainer
+) -> BrowserSession:
+    set_cookies(response, issued.access_token, container.settings.effective_jwt_secret())
+    return BrowserSession(
+        username=username,
+        expires_at=issued.expires_at,
+        role=issued.role,
+        mfa=issued.mfa,
+        password_change_required=issued.password_change_required,
+    )
+
+
+@router.get("/auth/session", response_model=BrowserSession)
+def browser_session(
+    request: Request,
+    response: Response,
+    user: CurrentUser = Depends(get_user_pending_password_change),
+    container: AppContainer = Depends(get_container),
+):
+    if request.state.cookie_authenticated:
+        set_cookies(
+            response, request.cookies[SESSION_COOKIE], container.settings.effective_jwt_secret()
+        )
+    with container.db.session() as s:
+        row = UserRepository(s).get(user.username)
+        return BrowserSession(
+            username=user.username,
+            role=user.role,
+            mfa=user.mfa,
+            expires_at=user.expires_at,
+            password_change_required=row.must_change_password,
+        )
 
 
 def _issue_token(
@@ -181,14 +252,16 @@ def _issue_token(
     )
 
 
-@router.post("/auth/password", response_model=TokenResponse)
+@router.post("/auth/password", response_model=TokenResponse | BrowserSession)
 def change_password(
     body: PasswordChange,
+    request: Request,
+    response: Response,
     user: CurrentUser = Depends(get_user_pending_password_change),
     container: AppContainer = Depends(get_container),
-) -> TokenResponse:
+) -> TokenResponse | BrowserSession:
     """Change your own password (required after signing in with the default one).
-    Every token issued before is revoked; the answer carries a new one."""
+    Old sessions are revoked; browser cookies renew without returning a JWT."""
     now = container.clock.now()
     with container.db.session() as s:
         row = UserRepository(s).get(user.username)
@@ -226,7 +299,12 @@ def change_password(
         row.token_version += 1
         role, version = Role(row.role), row.token_version
         audit.record(user.username, "auth.password_changed", now, "user", user.username)
-    return _issue_token(container, user.username, role, version, user.mfa, False)
+    issued = _issue_token(container, user.username, role, version, user.mfa, False)
+    return (
+        _browser_response(response, issued, user.username, container)
+        if request.state.cookie_authenticated
+        else issued
+    )
 
 
 MFA_PURPOSE = "mfa:{username}"
@@ -264,14 +342,15 @@ def mfa_setup(
     )
 
 
-@router.post("/auth/mfa/enable", response_model=UserOut)
+@router.post("/auth/mfa/enable", response_model=MfaEnabledOut)
 def mfa_enable(
     body: MfaCode,
+    request: Request,
+    response: Response,
     user: CurrentUser = Depends(get_current_user),
     container: AppContainer = Depends(get_container),
 ):
-    """Confirm enrolment with a current code. Existing tokens are revoked: log in
-    again with the code to get an MFA session."""
+    """Confirm enrolment, revoke old sessions, renew browser cookies and show recovery codes."""
     now = container.clock.now()
     with container.db.session() as s:
         row = UserRepository(s).get(user.username)
@@ -284,13 +363,36 @@ def mfa_enable(
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid code")
         row.mfa_enabled, row.mfa_last_step = True, step
         row.token_version += 1
+        codes = recovery_codes.rotate(s, row.id, now)
         AuditRepository(s).record(user.username, "auth.mfa_enabled", now, "user", user.username)
-        return UserOut.model_validate(row)
+        AuditRepository(s).record(
+            user.username,
+            "auth.mfa_recovery_rotated",
+            now,
+            "user",
+            user.username,
+            {
+                "reason": "Generate one-use recovery codes during MFA enrollment.",
+                "count": len(codes),
+            },
+        )
+        if request.state.cookie_authenticated:
+            _browser_response(
+                response,
+                _issue_token(
+                    container, user.username, Role(row.role), row.token_version, True, False
+                ),
+                user.username,
+                container,
+            )
+        return MfaEnabledOut(**UserOut.model_validate(row).model_dump(), recovery_codes=codes)
 
 
 @router.post("/auth/mfa/disable", response_model=UserOut)
 def mfa_disable(
     body: MfaDisable,
+    request: Request,
+    response: Response,
     user: CurrentUser = Depends(get_current_user),
     container: AppContainer = Depends(get_container),
 ):
@@ -300,27 +402,54 @@ def mfa_disable(
         row = UserRepository(s).get(user.username)
         if not row.mfa_enabled:
             raise HTTPException(status.HTTP_409_CONFLICT, "MFA is not enabled")
-        ok = (
-            verify_password(body.password, row.password_hash)
-            and totp.verify(
-                _mfa_secret(container, row), body.code, now, last_step=row.mfa_last_step
-            )
-            is not None
-        )
-        if not ok:
+        if row.failed_login_count >= MAX_FAILED_LOGINS:
+            raise HTTPException(403, "account is locked")
+        password_ok = verify_password(body.password, row.password_hash)
+        code_ok = False
+        if password_ok:
+            try:
+                code_ok = (
+                    totp.verify(
+                        _mfa_secret(container, row), body.code, now, last_step=row.mfa_last_step
+                    )
+                    is not None
+                )
+            except VaultError:
+                code_ok = False
+            if not code_ok:
+                code_ok = recovery_codes.consume(s, row.id, body.code, now)
+        if not code_ok:
+            row.failed_login_count += 1
             AuditRepository(s).record(
-                user.username, "auth.mfa_disable_refused", now, "user", user.username
+                user.username,
+                "auth.mfa_disable_refused",
+                now,
+                "user",
+                user.username,
+                {"reason": "The current password and second factor were not verified."},
             )
             s.commit()
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid password or code")
         row.mfa_enabled, row.mfa_secret_enc, row.mfa_last_step = False, None, None
+        row.failed_login_count = 0
         row.token_version += 1
+        recovery_codes.discard(s, row.id)
         AuditRepository(s).record(user.username, "auth.mfa_disabled", now, "user", user.username)
+        if request.state.cookie_authenticated:
+            _browser_response(
+                response,
+                _issue_token(
+                    container, user.username, Role(row.role), row.token_version, False, False
+                ),
+                user.username,
+                container,
+            )
         return UserOut.model_validate(row)
 
 
 @router.post("/auth/logout-all", status_code=status.HTTP_204_NO_CONTENT)
 def logout_all(
+    response: Response,
     user: CurrentUser = Depends(get_user_pending_password_change),
     container: AppContainer = Depends(get_container),
 ) -> None:
@@ -329,6 +458,7 @@ def logout_all(
     with container.db.session() as s:
         UserRepository(s).get(user.username).token_version += 1
         AuditRepository(s).record(user.username, "auth.logout_all", now, "user", user.username)
+    clear_cookies(response)
 
 
 @router.get("/auth/me", response_model=UserOut)
@@ -401,5 +531,74 @@ def reset_user_mfa(
             raise HTTPException(status.HTTP_404_NOT_FOUND, "user not found")
         user.mfa_enabled, user.mfa_secret_enc, user.mfa_last_step = False, None, None
         user.token_version += 1
+        recovery_codes.discard(s, user.id)
         AuditRepository(s).record(admin.username, "user.mfa_reset", now, "user", username)
         return UserOut.model_validate(user)
+
+
+@router.post("/auth/mfa/recovery-codes", response_model=RecoveryCodesOut)
+def regenerate_recovery_codes(
+    body: MfaDisable,
+    user: CurrentUser = Depends(get_current_user),
+    container: AppContainer = Depends(get_container),
+):
+    now = container.clock.now()
+    with container.db.session() as s:
+        row = UserRepository(s).get(user.username)
+        if row.failed_login_count >= MAX_FAILED_LOGINS:
+            raise HTTPException(403, "account is locked")
+        if not row.mfa_enabled or not verify_password(body.password, row.password_hash):
+            row.failed_login_count += 1
+            AuditRepository(s).record(
+                user.username,
+                "auth.mfa_recovery_rotation_refused",
+                now,
+                "user",
+                user.username,
+                {"reason": "MFA is unavailable or the current password was not verified."},
+            )
+            s.commit()
+            raise HTTPException(
+                400, "MFA, the current password and an authenticator code are required."
+            )
+        try:
+            step = totp.verify(
+                _mfa_secret(container, row), body.code, now, last_step=row.mfa_last_step
+            )
+        except VaultError:
+            AuditRepository(s).record(
+                user.username,
+                "auth.mfa_recovery_rotation_refused",
+                now,
+                "user",
+                user.username,
+                {"reason": "The encrypted authenticator seed is unavailable."},
+            )
+            s.commit()
+            raise HTTPException(
+                409, "Authenticator unavailable. Use saved recovery codes or ask an administrator."
+            ) from None
+        if step is None:
+            row.failed_login_count += 1
+            AuditRepository(s).record(
+                user.username,
+                "auth.mfa_recovery_rotation_refused",
+                now,
+                "user",
+                user.username,
+                {"reason": "A fresh authenticator code was not verified."},
+            )
+            s.commit()
+            raise HTTPException(400, "A fresh authenticator code is required.")
+        row.mfa_last_step = step
+        row.failed_login_count = 0
+        codes = recovery_codes.rotate(s, row.id, now)
+        AuditRepository(s).record(
+            user.username,
+            "auth.mfa_recovery_rotated",
+            now,
+            "user",
+            user.username,
+            {"reason": "Operator replaced the one-use recovery codes.", "count": len(codes)},
+        )
+        return RecoveryCodesOut(recovery_codes=codes)

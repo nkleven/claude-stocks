@@ -15,7 +15,7 @@ export default function LoginPage() {
     setBusy(true);
     setError(undefined);
     try {
-      const s = await login(String(f.get("username")), String(f.get("password")));
+      const s = await login(String(f.get("username")), String(f.get("password")), String(f.get("code") ?? ""));
       router.replace(s.mustChangePassword ? "/change-password" : "/");
     } catch (err) {
       setError((err as Error).message);
@@ -36,6 +36,10 @@ export default function LoginPage() {
         <div>
           <label htmlFor="password">Password</label>
           <input id="password" name="password" type="password" autoComplete="current-password" required style={{ width: "100%" }} />
+        </div>
+        <div>
+          <label htmlFor="code">Authenticator or recovery code (if enabled)</label>
+          <input id="code" name="code" autoComplete="one-time-code" maxLength={64} style={{ width: "100%" }} />
         </div>
         {error && <p className="error" role="alert">{error}</p>}
         <button className="primary" type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>

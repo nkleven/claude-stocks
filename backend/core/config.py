@@ -121,6 +121,9 @@ class Settings(BaseSettings):
     login_attempts_per_ip: int = Field(default=20, ge=1, le=10_000)
     login_failures_per_user: int = Field(default=5, ge=1, le=1000)
     login_window_seconds: int = Field(default=900, ge=10, le=86_400)
+    api_requests_per_ip: int = Field(default=600, ge=1, le=100_000)
+    api_requests_per_user: int = Field(default=300, ge=1, le=100_000)
+    api_rate_window_seconds: int = Field(default=60, ge=1, le=3600)
 
     # Monitoring. /metrics is served only when METRICS_TOKEN is set, and only to
     # requests that send it as a bearer token. SENTRY_DSN turns on error reporting.

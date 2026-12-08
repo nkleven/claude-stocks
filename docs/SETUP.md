@@ -70,7 +70,7 @@ creates one administrator with a fixed, documented password:
 
 The first sign-in with it must choose a new password: the dashboard opens
 **Choose a new password**, and the API answers every request except
-`POST /api/v1/auth/password`, `GET /api/v1/auth/me` and
+`POST /api/v1/auth/password`, `GET /api/v1/auth/me`, `GET /api/v1/auth/session` and
 `POST /api/v1/auth/logout-all` with 403 `password_change_required` until it is
 changed. The new password follows the usual rules (below) and can never be the
 default again; changing it signs out every other session of the account.
@@ -178,6 +178,14 @@ step, with upgrades, restores and incident procedures: [RUNBOOKS.md](RUNBOOKS.md
   peer is trusted (`FORWARDED_ALLOW_IPS`); without a TLS proxy that overwrites
   the header, a client can choose its own address and evade the per-address
   limit (the per-username limit and the account lock still apply).
+* API-wide quotas: `API_REQUESTS_PER_IP` (600) and `API_REQUESTS_PER_USER` (300)
+  per `API_RATE_WINDOW_SECONDS` (60), including read-only requests. Health,
+  readiness and token-protected metrics are excluded. Redis counters are atomic
+  and shared. On cache outage, logged, stricter **per-process aggregate** budgets
+  replace shared counters (`X-RateLimit-Backend: degraded-local`); they are not
+  shared across replicas. Emergency kill-switch activation has independent
+  bounded quotas so normal traffic cannot exhaust its allowance. Worker
+  leadership still fails closed; this fallback does not authorize trading.
 
 ## Users and roles
 
@@ -198,6 +206,12 @@ Argon2id hashes. Ten consecutive failed logins lock an account until an admin ca
 Interactive documentation: `/docs` (OpenAPI). Authenticate with
 `POST /api/v1/auth/token` (form fields `username`, `password`) and send
 `Authorization: Bearer <token>`.
+
+The browser instead uses `POST /api/v1/auth/session`, same-origin secure cookies
+and session-bound CSRF headers. `GET /api/v1/auth/session` restores only metadata.
+Serve remote dashboard access over HTTPS; cookies never have an insecure mode.
+Both login forms accept `otp` or `recovery_code` for an MFA-enabled user, but not
+both. Migration 0020 invalidates existing tokens; sign in again after upgrading.
 
 | Endpoint | Role | Purpose |
 |---|---|---|

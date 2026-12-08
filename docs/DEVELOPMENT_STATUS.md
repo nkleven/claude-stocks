@@ -45,7 +45,7 @@ Baseline at the start of this work: 750 passed (SQLite).
 | 9 Scanner, strategies, exits | Eligibility screen and ranking scanner (persisted runs and candidates); pullback strategy (8 strategies in total); one exit policy (trailing, time, trend, regime, earnings) shared by the backtester and the trading loop; worker `market_analysis` job | No point-in-time universe source and no delisted-symbol data (survivorship bias in backtests) |
 | 10 Risk | Spec limits; aggregate open risk; sector and correlation caps; idempotent emergency procedure (cancel entries, then hold or flatten only when safe); notifications for rejected orders, partial fills, market-data failures and drift | Trailing stop enforced on daily closes, not at the broker |
 | 11 Paper validation and learning | Validation evaluator with separate result categories (backtested / simulated / paper / live); prediction logging and outcome resolution; calibration and PSI drift monitor; manual retraining, versioning and rollback | 0 paper trades. Retraining is manual by design (no unattended promotion) |
-| 12 Security | TOTP MFA (required for admins in staging and production); token revocation; encrypted credential vault; least-privilege DB role; secret scan; SECURITY_REVIEW.md | Open: JWT in browser storage, API-wide rate limiting, MFA recovery codes, dependency scanning, penetration test |
+| 12 Security | TOTP MFA (required for admins in staging and production); hashed one-use recovery codes; cookie/CSRF browser sessions; API-wide rate limits; dependency scanning CI; token revocation; encrypted vault; least-privilege DB role; secret scan | External penetration test and hosted CI execution unverified; see SECURITY_REVIEW.md |
 | 13 Cloud | Staging environment (hardened, paper-only in code); environment templates and Azure Container Apps templates validated by tests; worker liveness endpoint; DEPLOYMENT_AZURE.md | Not deployed; no Bicep; `verify-full` TLS to PostgreSQL not verified |
 | 14 SaaS foundation | Organizations, memberships, per-org encrypted broker connections (paper and live separate), tighten-only risk overrides, usage events, RLS | Trading engine not tenant-aware; no billing (not requested) |
 | 15 Assessment | This document; RUNBOOK.md; weekly and monthly reports (API, CLI, worker e-mail) | Dashboard has no scanner, regime, monitoring, audit or report pages |
@@ -63,7 +63,7 @@ Baseline at the start of this work: 750 passed (SQLite).
 | Emergency procedure | Implemented (RISK_POLICY §6) |
 | Notifications (§15) | Opportunities, orders, partial fills, rejections, stops, halts, data failures, broker failures, drift, downtime (Prometheus rules), emergency, daily/weekly/monthly summaries. E-mail only |
 | Dashboard | 6 pages. Missing: scanner, stock analysis, regime, monitoring, audit, reports |
-| Security (§12) | See SECURITY_REVIEW.md. Findings S3–S6 and S8 are open |
+| Security (§12) | S3-S6 implemented and locally checked; S8 external penetration test remains open. See SECURITY_REVIEW.md |
 | Cloud (§13) | Design and validated templates. Not deployed |
 | SaaS (§14) | Foundation only |
 
@@ -85,7 +85,7 @@ only.
    walk-forward before relying on any of them.
 2. Start the 90-day paper-validation program (PAPER_TRADING_VALIDATION.md).
    Review it weekly; fix execution bugs before counting further days.
-3. Close security findings S3 (cookie sessions), S4 (API rate limits) and S6
+3. Verify deployed security controls S3 (cookie sessions), S4 (API rate limits) and S6
    (dependency scanning) before exposing the dashboard beyond a private network.
 4. Add the missing dashboard pages (scanner, regime, monitoring, reports, audit).
 5. Only after the program reports `criteria_met`, and only by a deliberate
@@ -426,8 +426,53 @@ connection changes, including separation of pre-tracking legacy report namespace
 zero across broker changes, must be implemented in the setup layer. Do not
 repoint an existing history at another broker/account as a substitute.
 
-PRs **7–13** remain: cookie/CSRF/rate-limit/MFA/dependency security, setup wizard,
+PRs **8–13** remain: setup wizard,
 home/SSE and remaining dashboard UX, digests/webhooks, model lifecycle and
 operations. Hosted CI, browser wizard acceptance, deployed host/SMTP delivery,
 real Alpaca orders and setup-under-ten-minutes remain unverified. There are still
 **0 verified real paper trades**.
+
+### Browser security and recovery (delivery layer 7)
+
+The browser now receives only account metadata, never a JWT. Host-only,
+`Secure`, httpOnly, `SameSite=Strict` session cookies carry authentication;
+mutations require an HMAC session-bound CSRF header and browser login requires
+the public same origin. Reload restores a server-verified session. Password/MFA
+changes renew browser cookies; sign-out revokes all sessions and reports
+connectivity failure honestly. Explicit bearer clients remain supported.
+Migration 0020 adds hashed, user-bound 96-bit recovery codes and revokes older
+tokens; downgrading does not undo that revocation.
+
+API-wide atomic fixed-window limits cover client IPs and authenticated users.
+On cache outage a logged/header-marked, stricter **per-process aggregate** budget
+keeps authentication and emergency controls available, with independent bounded
+kill-switch activation quotas. It is not a shared replica budget or a worker-lock
+fallback. TOTP enrollment generates ten codes once; password-verified recovery
+consumes one atomically, rotation invalidates old codes, and disable/admin reset
+remove hashes. Failed MFA credential changes audit and lock after ten attempts.
+
+Full backend suites passed: **1,183 passed, 11 skipped on SQLite** and
+**1,193 passed, 1 skipped on PostgreSQL 16/Redis 7**. Both included the clean
+and combined-chaos 60-session replays and Compose renders. SQLite skips need
+PostgreSQL/Redis or shellcheck; PostgreSQL's sole skip is unavailable shellcheck.
+This layer adds **22 backend cases** and **6 frontend cases**. After the full
+runs, session restoration was extended to repair an altered/missing CSRF cookie;
+the final **47-case authentication selection passed on each database**.
+
+The PostgreSQL/Redis API, security, architecture and migration selection passed
+**217 cases**, including concurrent one-use recovery, populated schema
+down/up/ORM matching, password-pending browser sessions and token revocation.
+Frontend **50 tests**, TypeScript and the production build passed. Chromium
+checks through the actual Next proxy verified loopback login/reload/sign-out,
+and production-build HTTPS login/reload/CSRF refusal/sign-out with an **owned,
+self-signed test proxy and an explicit certificate exception**, not deployed
+certificate trust. Browser storage stayed empty and JavaScript could not read
+the authentication cookie. Disposable services were stopped afterward.
+
+Local `pip-audit --skip-editable --progress-spinner off` found no known
+vulnerabilities (only this local editable project excluded); `npm audit
+--audit-level=high` reported zero vulnerabilities. CI now runs both, and weekly
+Dependabot covers pip/npm/actions. Hosted CI and external penetration testing
+are not claimed. S3-S6 status is updated in SECURITY_REVIEW.md; setup/MFA
+enrollment UI, broader dashboard work and the remaining delivery layers are
+still pending. No new code changes the live gate or risk engine.

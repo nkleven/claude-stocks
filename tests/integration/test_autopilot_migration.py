@@ -79,4 +79,5 @@ def test_downgrade_refuses_overlapping_run_reports_without_losing_evidence(db, c
             0: {"run_evidence": 0},
             2: {"run_evidence": 2},
         }
+    command.upgrade(cfg, "head")
     command.check(cfg)

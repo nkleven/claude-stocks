@@ -41,6 +41,8 @@ dev = [
     "fakeredis[lua]>=2.23",
     "httpx2>=2.0",
     "ruff>=0.5",
+    "pip-audit>=2.7",
+    "pip>=26.2",
 ]
 
 [project.scripts]

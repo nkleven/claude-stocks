@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { useSession } from "@/components/Shell";
-import { changePassword, clearSession } from "@/lib/api";
+import { changePassword, logout } from "@/lib/api";
 
 const MIN_LENGTH = 12;
 
@@ -69,7 +69,12 @@ export default function ChangePasswordPage() {
         {error && <p className="error" role="alert">{error}</p>}
         <button className="primary" type="submit" disabled={busy}>{busy ? "Saving…" : "Change password"}</button>
         {required ? (
-          <button type="button" onClick={() => { clearSession(); router.replace("/login"); }}>
+          <button type="button" disabled={busy} onClick={async () => {
+            setBusy(true); setError(undefined);
+            try { await logout(); router.replace("/login"); }
+            catch (e) { setError((e as Error).message); }
+            finally { setBusy(false); }
+          }}>
             Sign out
           </button>
         ) : (

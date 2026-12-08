@@ -22,6 +22,14 @@ class TokenResponse(BaseModel):
     password_change_required: bool = False
 
 
+class BrowserSession(BaseModel):
+    username: str
+    expires_at: datetime
+    role: Role
+    mfa: bool = False
+    password_change_required: bool = False
+
+
 class PasswordChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
     current_password: str = Field(min_length=1, max_length=256)
@@ -43,7 +51,7 @@ class MfaCode(BaseModel):
 class MfaDisable(BaseModel):
     model_config = ConfigDict(extra="forbid")
     password: str = Field(min_length=1, max_length=256)
-    code: str = Field(min_length=6, max_length=8, pattern=r"^[0-9 ]+$")
+    code: str = Field(min_length=6, max_length=64)
 
 
 class UserOut(BaseModel):
@@ -57,6 +65,14 @@ class UserOut(BaseModel):
     last_login_at: datetime | None
     mfa_enabled: bool = False
     must_change_password: bool = False
+
+
+class MfaEnabledOut(UserOut):
+    recovery_codes: list[str]
+
+
+class RecoveryCodesOut(BaseModel):
+    recovery_codes: list[str]
 
 
 class UserCreate(BaseModel):

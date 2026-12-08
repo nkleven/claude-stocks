@@ -107,12 +107,22 @@ password.
 
 ### Staying signed in
 
-- Your session lasts for the tab only. Closing the tab signs you out.
+- Your session uses a secure browser session cookie, shared across tabs.
+  Reloading the page does not sign you out. Closing a tab is not a sign-out;
+  browser session-restore settings may also preserve cookies after a restart.
 - Sessions also expire after a set time (`ACCESS_TOKEN_MINUTES`, 60 minutes by
   default). When yours expires, the next request sends you back to the sign-in
   page.
-- **Sign out** in the header ends the session now.
+- **Sign out** in the header ends all of your signed-in sessions now. If the
+  server cannot be reached, an error is shown rather than claiming sign-out.
 - **Change password** in the header changes your own password at any time.
+
+With MFA enabled, enter an authenticator code in the optional sign-in field.
+If you lose the device, a saved recovery code works there instead. Each recovery
+code works once; keep the ten codes shown during enrollment somewhere safe,
+outside this browser. An administrator can reset MFA if no recovery codes remain
+([recovery procedure](RUNBOOK.md#6-lost-mfa-device)). Always use HTTPS for remote
+access; plain-HTTP LAN addresses cannot carry these secure session cookies.
 
 ## 3. Finding your way around
 
@@ -537,7 +547,7 @@ The following are not part of the current dashboard:
 | Symptom | What to check |
 |---|---|
 | Page loads, every panel shows an error | The API is not reachable. Check that the `api` service is running (`docker compose ... ps`). For a local build, `BACKEND_URL` must be set when the frontend is **built**, not only when started. |
-| Sent back to the sign-in page | Your session expired, or you closed the tab. Sign in again. |
+| Sent back to the sign-in page | Your session expired or was revoked. Sign in again. |
 | "account is locked" on sign-in | Ten failed attempts. Ask an administrator to unlock the account. |
 | Stuck on **Choose a new password** | The account has a default or one-time password. Change it to continue, or click **Sign out**. |
 | Lots of "—" on the Overview | No reconciliation has run yet, so there is no account snapshot. Check **Trading activity → Worker runs**. |

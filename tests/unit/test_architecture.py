@@ -164,6 +164,8 @@ def test_only_the_execution_package_imports_broker_code():
         "backend.execution.replay_data",
         "backend.settings",
         "backend.database.repositories.paper_runs",
+        "backend.api.browser_session",
+        "backend.core.recovery_codes",
     ],
 )
 def test_autopilot_controls_cannot_reach_orders_or_modify_risk(module):

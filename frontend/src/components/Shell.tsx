@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { clearSession, getSession, type Session } from "@/lib/api";
+import { ApiError, getSession, logout, restoreSession, type Session } from "@/lib/api";
 import { useApi } from "@/lib/useApi";
 import { Badge } from "./ui";
 
@@ -39,16 +39,29 @@ export function Shell({ children }: { children: ReactNode }) {
   const router = useRouter();
   const [session, setSession] = useState<Session | null>(null);
   const [ready, setReady] = useState(false);
+  const [error, setError] = useState<string>();
+  const [signingOut, setSigningOut] = useState(false);
   const isLogin = path === "/login";
   const isChangePassword = path === "/change-password";
 
   useEffect(() => {
-    const s = getSession();
-    setSession(s);
-    setReady(true);
-    if (!s && !isLogin) router.replace("/login");
-    // A default/one-time password must be replaced before anything else.
-    else if (s?.mustChangePassword && !isLogin && !isChangePassword) router.replace("/change-password");
+    let active = true;
+    async function load() {
+      if (isLogin) { setSession(getSession()); setReady(true); return; }
+      setReady(false); setError(undefined);
+      try {
+        const s = await restoreSession();
+        if (!active) return;
+        setSession(s); setReady(true);
+        if (s.mustChangePassword && !isChangePassword) router.replace("/change-password");
+      } catch (e) {
+        if (!active) return;
+        setReady(true);
+        if (e instanceof ApiError && e.status === 401) router.replace("/login");
+        else setError((e as Error).message);
+      }
+    }
+    void load();
     const out = () => {
       setSession(null);
       router.replace("/login");
@@ -57,13 +70,14 @@ export function Shell({ children }: { children: ReactNode }) {
     window.addEventListener("ats:signed-out", out);
     window.addEventListener("ats:password-change-required", mustChange);
     return () => {
+      active = false;
       window.removeEventListener("ats:signed-out", out);
       window.removeEventListener("ats:password-change-required", mustChange);
     };
   }, [isLogin, isChangePassword, router]);
 
   if (isLogin) return <main>{children}</main>;
-  if (!ready || !session) return <main><p className="muted">Loading…</p></main>;
+  if (!ready || !session) return <main>{error ? <><p className="error" role="alert">{error}</p><button onClick={() => window.location.reload()}>Reload and try again</button></> : <p className="muted">Loading…</p>}</main>;
   if (isChangePassword || session.mustChangePassword) {
     return (
       <SessionContext.Provider value={session}>
@@ -90,10 +104,13 @@ export function Shell({ children }: { children: ReactNode }) {
             <span className="muted small">{session.username} · {session.role}</span>
             <Link href="/change-password" className="small">Change password</Link>
             <button
-              onClick={() => {
-                clearSession();
-                setSession(null);
-                router.replace("/login");
+              disabled={signingOut}
+              onClick={async () => {
+                setSigningOut(true); setError(undefined);
+                try {
+                  await logout(); setSession(null); router.replace("/login");
+                } catch (e) { setError((e as Error).message); }
+                finally { setSigningOut(false); }
               }}
             >
               Sign out
@@ -101,7 +118,7 @@ export function Shell({ children }: { children: ReactNode }) {
           </div>
         </div>
       </header>
-      <main>{children}</main>
+      <main>{error && <p className="error" role="alert">{error}</p>}{children}</main>
       <footer>
         Paper results use simulated fills and do not predict live results. Model outputs are
         estimates, not certainties. Nothing on this dashboard is investment advice or a promise of

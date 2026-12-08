@@ -64,6 +64,12 @@ keys and `BROKER=alpaca` before starting. Stored, fresh market data is still
 required; starting the worker is not evidence of profitability.
 The authenticated `/api/v1/autopilot` API reports its schedule and supports
 trader pause/resume without changing risk halts or the kill switch.
+Browser sign-in uses Secure httpOnly cookies and session-bound CSRF checks,
+not browser-stored tokens. Use HTTPS for remote access (plain-HTTP LAN
+addresses cannot carry these cookies). MFA supports one-use recovery codes;
+API-wide quotas and dependency-audit CI are described in the
+[security review](docs/SECURITY_REVIEW.md). Upgrading through migration 0020
+requires signing in again.
 Paper recovery repairs bounded data gaps, skips affected symbols, suspends
 entries during broker outages, and requires clean reconciliation to recover.
 The paper worker watchdog exits a stalled process so Docker can restart it;

@@ -106,11 +106,22 @@ before counting further days. On `criteria_met`, archive the report with
 `config_sha256`. Live trading still needs the separate procedure (§10).
 
 ## 6. Lost MFA device
+First try a saved one-use recovery code in the sign-in form, with the password.
+Using a recovery code revokes older sessions and is audited without recording the
+code. Enrollment shows ten codes only once. The database holds only user-bound
+hashes; neither an administrator nor a database restore can recover their plaintext.
+To replace a lost authenticator, disabling MFA requires the password and another
+unused recovery code; then enroll again. Regenerating codes instead requires the
+password and a fresh authenticator code (`POST /api/v1/auth/mfa/recovery-codes`),
+revokes old codes and sessions, and shows the new codes once.
+
+If no codes are available:
+
 1. The user asks an administrator, who verifies the user's identity outside the
    system.
 2. The administrator (with their own MFA session) calls
    `POST /api/v1/users/{username}/mfa/reset`. This disables MFA, clears the
-   seed, revokes all the user's tokens, and is audited.
+   seed and recovery hashes, revokes all the user's tokens, and is audited.
 3. The user signs in with the password and enrols again.
 
 If the **only** administrator lost their device: from the host, run

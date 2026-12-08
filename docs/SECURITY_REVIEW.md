@@ -12,7 +12,7 @@ Items marked *open* are known gaps, not oversights.
 | Authentication | Argon2id password hashing; strength rules; constant-time unknown-user path; account lock after 10 failures; per-IP and per-user login throttling | `api/routers/auth.py`, `core/security.py`, `api/throttle.py` | `tests/api/test_api.py` |
 | Tokens | Short-lived HS256 JWT (60 min default), issuer and required claims checked; role read from the DB on every request | `core/security.py`, `api/deps.py` | existing auth tests |
 | Token revocation | Per-user `token_version` in every token: `POST /auth/logout-all`, enabling or disabling MFA, and an admin MFA reset revoke all of a user's tokens | `api/deps.py`, `api/routers/auth.py` | `tests/api/test_mfa_api.py` |
-| MFA | TOTP (RFC 6238; tested against the RFC vectors); seed encrypted at rest; replay of a used code refused; ±1 step skew; an unreadable seed fails closed; admin reset is audited | `core/totp.py`, `api/routers/auth.py` | `tests/unit/test_security_phase12.py`, `tests/api/test_mfa_api.py` |
+| MFA | TOTP (RFC 6238; tested against the RFC vectors); encrypted seed; used codes refused; ±1 step skew; unreadable seed fails closed; ten random 96-bit, user-bound hashed recovery codes, atomically consumed once; audited rotation and admin reset | `core/totp.py`, `core/recovery_codes.py`, `api/routers/auth.py` | `tests/unit/test_security_phase12.py`, `tests/api/test_mfa_api.py`, `tests/api/test_browser_security.py` |
 | Admin MFA | `REQUIRE_ADMIN_MFA=true` (mandatory in production) makes every admin endpoint require an MFA session: halt reset, kill-switch release, model approval and promotion, live authorization, user administration | `api/deps.py` | `test_admin_actions_require_an_mfa_session_when_configured` |
 | RBAC | viewer < trader < admin; per-organization roles owner/admin/trader/viewer | `core/enums.py`, `tenancy/service.py` | API role tests, `tests/integration/test_tenancy.py` |
 | Secret storage | Fernet vault with key rotation (MultiFernet). Each ciphertext is bound to a purpose (org, broker, environment, field), so a value copied to another row or tenant does not decrypt | `core/vault.py` | `test_vault_round_trip_purpose_binding_and_rotation`, `test_credentials_are_encrypted_write_only_and_separated` |
@@ -34,10 +34,10 @@ Items marked *open* are known gaps, not oversights.
 |---|---|---|---|
 | S1 | High | The compose stack connected to PostgreSQL as the user the `postgres` image creates, which is a **superuser** and therefore **bypasses row-level security**. | **Fixed in configuration.** `trading grant-app-role` (`backend/database/roles.py`) creates a role without SUPERUSER or BYPASSRLS that has row access only. The `migrate` service runs it as the owner, and `docker-compose.prod.yml` connects api and worker as that role (`APP_DATABASE_PASSWORD` is required). `tests/integration/test_app_role.py` proves RLS applies and DDL is refused. The local development compose still uses the owner. Existing deployments must set `APP_DATABASE_PASSWORD` and rerun `migrate`. |
 | S2 | Medium | Only the new tenant tables carry `org_id`. Trading tables (orders, trades, decisions, signals, snapshots, risk state) are still **single-account**. A multi-customer deployment would share them. | **Open.** Tracked in `SAAS_READINESS.md` §3. Do not onboard a second customer before this is done. |
-| S3 | Medium | JWT in browser storage (dashboard) is exposed to XSS, although the CSP reduces the risk. | Open. Option: httpOnly, SameSite cookie with CSRF token. |
-| S4 | Medium | Rate limiting covers login only; other endpoints rely on authentication and the small user base. | Open. Add a per-user token bucket (Redis) before public exposure. |
-| S5 | Low | MFA recovery codes are not implemented; a lost authenticator needs an administrator reset (audited). | Open. |
-| S6 | Low | No dependency vulnerability scanning in CI (`pip-audit`, `npm audit`). | Open. Network access is needed; add it to CI. |
+| S3 | Medium | JWT in browser storage (dashboard) is exposed to XSS, although the CSP reduces the risk. | **Fixed in the browser client/API.** Host-only, Secure, httpOnly, SameSite=Strict session cookies; HMAC session-bound CSRF headers on mutations; same-origin login; JavaScript sees metadata only. Programmatic bearer clients remain supported. Migration 0020 revokes old tokens. Cookies do not make an XSS-compromised page safe. |
+| S4 | Medium | Rate limiting covers login only; other endpoints rely on authentication and the small user base. | **Fixed.** Atomic shared fixed-window limits per client IP and authenticated user; 429/Retry-After; health/readiness/metrics excluded. Cache failure is logged and marked and uses stricter per-process aggregate budgets, not unlimited access. Kill-switch activation has separate bounded quotas. See SETUP.md for proxy trust and replica limitations. |
+| S5 | Low | MFA recovery codes are not implemented; a lost authenticator needs an administrator reset (audited). | **Fixed.** Ten one-use codes shown once, only user-bound hashes stored; password required; concurrent use has one winner. Rotation, disable and admin reset invalidate previous codes; credential failures are audited and lock after ten. Browser enrollment is part of the next setup layer. |
+| S6 | Low | No dependency vulnerability scanning in CI (`pip-audit`, `npm audit`). | **Implemented.** CI runs pip-audit (excluding the local editable project) and npm audit at high severity; weekly Dependabot covers pip/npm/actions. Both scans ran clean locally. Hosted CI execution is not claimed. |
 | S7 | Low | Development defaults (ephemeral JWT, model and vault keys) were refused only in production. | **Fixed.** `ENVIRONMENT=staging` applies the same key and admin-MFA checks and also refuses `TRADING_MODE=live` (`test_staging_is_hardened_like_production_and_paper_only`). |
 | S8 | Info | No external penetration test or threat-model workshop. | Open; required before commercial use. |
 
@@ -48,6 +48,9 @@ Fixed in this review:
 - Halts not cancelling resting entries. Fixed; see `RISK_POLICY.md`.
 - Application connecting as a database superuser (S1). Fixed in the production configuration.
 - Staging accepting development keys (S7).
+- Browser credential exposure, API-wide throttling, MFA recovery and automated
+  dependency checks (S3-S6), in the paper-autopilot security layer. Migration
+  0020 deliberately preserves token revocation when downgraded.
 
 ## 3. Secret inventory
 
