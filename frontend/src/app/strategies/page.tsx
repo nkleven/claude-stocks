@@ -46,7 +46,7 @@ export default function Strategies() {
       </Panel>
       <Panel title="Backtests">
         <Loading error={backtests.error} loading={backtests.loading && !backtests.data} />
-        <DataTable rows={backtests.data} rowKey={(x) => x.backtest_id} empty="No backtests yet (ats backtest run)." columns={[
+        <DataTable rows={backtests.data} rowKey={(x) => x.backtest_id} empty="No backtests yet (trading backtest run)." columns={[
           { key: "id", label: "#", num: true, render: (x) => x.backtest_id },
           { key: "s", label: "Strategy", render: (x) => <strong>{x.strategy}</strong> },
           { key: "k", label: "Kind", render: (x) => x.kind.replaceAll("_", " ") },

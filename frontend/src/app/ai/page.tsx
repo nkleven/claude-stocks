@@ -118,7 +118,7 @@ export default function AiAnalysis() {
       <Lookup />
       <Panel title="Models">
         <Loading error={models.error} loading={models.loading && !models.data} />
-        <DataTable rows={models.data} rowKey={(x) => x.id} empty="No models trained yet (ats ai train)." columns={modelColumns} />
+        <DataTable rows={models.data} rowKey={(x) => x.id} empty="No models trained yet (trading ai train)." columns={modelColumns} />
       </Panel>
       <Panel title="Detected events">
         <Loading error={events.error} />
