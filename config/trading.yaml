@@ -3,6 +3,12 @@
 # audit log on every load so any change to these rules is traceable.
 # Risk limits can be tightened freely; ceilings are enforced in backend/core/config.py.
 
+autopilot:
+  # Paper only. Drawdown halts and the kill switch always need an administrator.
+  auto_clear_daily_loss_halt: true
+  gap_backfill_attempts: 2       # bounded repair after ingestion; hard maximum 3
+  gap_lookback_sessions: 60      # bounded recent history; hard maximum 252
+
 universe:
   name: us_large_cap_core
   # Static list => backtests over it carry survivorship bias. See docs/DATA_PROVIDERS.md.

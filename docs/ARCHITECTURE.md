@@ -468,6 +468,29 @@ Default Compose starts `paper-worker` with `--paper-only`, before any broker
 is constructed for non-paper mode. The existing explicit worker command and
 live gate are unchanged.
 
+#### Paper self-healing
+
+Migration 0015 persists a broker suspension separately from manual intent and
+adds news, earnings and instrument worker-run kinds. Paper execution observes
+broker failures, suspends entries transactionally, and releases only after
+healthy broker clock reads and discrepancy-free reconciliation. Transitions
+are audited and notified without erasing any manual/risk controls.
+
+`execution/recovery.py` reuses gap reporting and bounded full-range ingestion
+to repair interior gaps after daily ingestion. Residual gaps gate entries per
+symbol. It has no broker or risk-control dependencies (architecture-tested).
+News runs each cycle; earnings and instruments weekly. Missing optional
+providers produce explicit partial records. All these mutation paths refuse
+non-paper mode.
+
+The risk service alone can clear a prior-session paper daily-loss halt after
+clean pre-open and current reconciliations, at session open and only while
+both loss limits are safe. Peak equity is retained; drawdown and kill-switch
+controls cannot be cleared automatically. The paper Docker command runs a
+separate progress watchdog that exits a stalled process for supervisor restart,
+and optionally sends empty, bounded HTTPS heartbeat pings. Neither mechanism
+retries an uncertain order submission.
+
 ### 4.10 Dashboard and notifications (Phase 7) — implemented
 
 * Events (`core/events.py`): an `EventSink` protocol (`emit(kind, title, body,

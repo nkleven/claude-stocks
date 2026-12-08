@@ -35,20 +35,23 @@ def test_status_requires_login_and_is_read_only(sim, db):
     body = out.json()
     assert body["state"] == "stopped" and "not started" in body["reason"]
     assert body["market_clock"]["is_open"]
-    assert body["next_job"]["kind"] == "trading_cycle"
+    assert body["next_job"]["kind"] == "news"
     assert set(body["last_runs"]) == {
         "trading_cycle",
         "reconciliation",
         "ingestion",
         "market_analysis",
         "daily_report",
+        "news",
+        "earnings",
+        "instruments",
     }
     assert rows(db, AutopilotState) == []
     c.trader.run_cycle()
     body = client.get(PATH, headers=token(client, "viewer")).json()
     assert body["state"] == "running"
     assert body["last_runs"]["trading_cycle"]["status"] == "succeeded"
-    assert body["next_job"]["scheduled_at"] > body["market_clock"]["timestamp"]
+    assert body["next_job"]["scheduled_at"] >= body["market_clock"]["timestamp"]
 
 
 def test_traders_pause_and_resume_with_audit_and_no_risk_mutations(sim, db):

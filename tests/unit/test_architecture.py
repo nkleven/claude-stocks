@@ -152,7 +152,15 @@ def test_only_the_execution_package_imports_broker_code():
     assert "backend.risk.approval" in GRAPH["backend.execution.gateway"]
 
 
-@pytest.mark.parametrize("module", ["backend.execution.autopilot", "backend.execution.schedule"])
+@pytest.mark.parametrize(
+    "module",
+    [
+        "backend.execution.autopilot",
+        "backend.execution.schedule",
+        "backend.execution.recovery",
+        "backend.execution.worker_health",
+    ],
+)
 def test_autopilot_controls_cannot_reach_orders_or_modify_risk(module):
     forbidden = (
         "backend.brokerages",

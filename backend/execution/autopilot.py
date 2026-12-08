@@ -12,6 +12,7 @@ from backend.core.calendar import TradingCalendar
 from backend.core.clock import Clock
 from backend.core.config import LoadedTradingConfig
 from backend.core.errors import RiskControlStateError
+from backend.core.events import EventKind, EventSink, Severity, safe_emit
 from backend.core.logging import redact
 from backend.database.models import AutopilotState, RiskState
 from backend.database.repositories.system import AuditRepository
@@ -30,9 +31,11 @@ class AutopilotService:
         mode: str,
         *,
         enabled: bool = True,
+        events: EventSink | None = None,
     ):
         self.db, self.clock, self.calendar, self.mode = db, clock, calendar, mode
         self.enabled = enabled
+        self.events = events
         self.schedule = WorkerSchedule(db, trading.config, calendar, mode)
 
     def require_paper(self) -> None:
@@ -63,6 +66,8 @@ class AutopilotService:
                     "desired_state": "running",
                     "reason": reason,
                     "desired_reason": reason,
+                    "broker_paused": False,
+                    "broker_reason": None,
                     "updated_at": now,
                     "updated_by": "system",
                 }
@@ -80,6 +85,8 @@ class AutopilotService:
     def _sync(self, s: Session, row: AutopilotState, actor: str) -> None:
         halt = self._halt_reason(s)
         state, reason = ("halted", halt) if halt else (row.desired_state, row.desired_reason)
+        if not halt and row.broker_paused and row.desired_state == "running":
+            state, reason = "paused", row.broker_reason
         if (row.state, row.reason) != (state, reason):
             before = row.state
             row.state, row.reason = state, reason
@@ -97,6 +104,38 @@ class AutopilotService:
         self.require_paper()
         with self.db.session() as s:
             self._sync(s, self._ensure(s), "system")
+
+    def broker_health(self, *, clean: bool, failed: bool, reason: str) -> None:
+        """Only a clean reconciliation releases an automatic broker suspension."""
+        self.require_paper()
+        reason = redact(reason)[:500]
+        if not clean and not failed:
+            return
+        with self.db.session() as s:
+            row = self._ensure(s)
+            paused = not clean
+            if row.broker_paused == paused:
+                return
+            row.broker_paused = paused
+            row.broker_reason = redact(reason)[:500] if paused else None
+            action = "autopilot.broker_paused" if paused else "autopilot.broker_recovered"
+            AuditRepository(s).record(
+                "system", action, self.clock.now(), "autopilot", 1, {"reason": reason}
+            )
+            self._sync(s, row, "system")
+        safe_emit(
+            self.events,
+            EventKind.AUTOPILOT,
+            "Paper entries paused: broker unavailable" if paused else "Paper broker recovered",
+            reason
+            + (
+                " Existing broker stops remain. Entries resume only after a clean reconciliation."
+                if paused
+                else " A requested manual pause, risk halt or kill switch still applies."
+            ),
+            severity=Severity.WARNING if paused else Severity.INFO,
+            dedup_key=action,
+        )
 
     def stopped(self) -> None:
         """Record a clean leader shutdown without changing the requested state."""
@@ -144,6 +183,8 @@ class AutopilotService:
         self.require_paper()
         with self.db.session() as s:
             row = s.get(AutopilotState, 1)
+            if row is not None and row.broker_paused:
+                return f"Broker recovery pause: {row.broker_reason}"
             if row is not None and row.desired_state != "running":
                 return f"Autopilot is {row.desired_state}: {row.desired_reason}"
         return None
@@ -167,6 +208,8 @@ class AutopilotService:
                     if row.state == "stopped"
                     else (row.desired_state, row.desired_reason)
                 )
+                if state == "running" and row.broker_paused:
+                    state, reason = "paused", row.broker_reason
             out = {
                 "mode": self.mode,
                 "state": state,

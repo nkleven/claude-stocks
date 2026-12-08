@@ -15,6 +15,15 @@ from backend.database.session import Database
 RETRY_AFTER = timedelta(minutes=5)
 RECONCILE_BEFORE_OPEN = timedelta(minutes=30)
 RECONCILE_AFTER_CLOSE = timedelta(minutes=90)
+JOB_KINDS = (
+    "trading_cycle",
+    "ingestion",
+    "market_analysis",
+    "daily_report",
+    "news",
+    "earnings",
+    "instruments",
+)
 
 
 class WorkerSchedule:
@@ -84,13 +93,15 @@ class WorkerSchedule:
             interval = timedelta(minutes=self.config.execution.reconcile_interval_minutes)
             return last is None or now - last.started_at >= interval
 
-    def preview(self, now: datetime, *, analysis_enabled: bool = True) -> dict[str, Any]:
+    def preview(
+        self, now: datetime, *, analysis_enabled: bool = True, feeds_enabled: bool = True
+    ) -> dict[str, Any]:
         """The next scheduled job, not a guarantee that dependencies will be healthy."""
         now = ensure_utc(now)
         with self.db.session() as s:
             repo = WorkerRunRepository(s)
             last_runs = {}
-            for kind in ("trading_cycle", "ingestion", "market_analysis", "daily_report"):
+            for kind in JOB_KINDS:
                 row = repo.latest(self.mode, kind)
                 last_runs[kind] = (
                     {
@@ -130,6 +141,21 @@ class WorkerSchedule:
         candidates: list[tuple[datetime, int, str]] = [(rec_at, 1, "reconciliation")]
         d = self.calendar.local_date(now)
         step = timedelta(minutes=self.config.schedule.signal_interval_minutes)
+        if self.mode == "paper" and feeds_enabled:
+            current_slot = self.slot(now)
+            if current_slot is not None:
+                ready = self.ready_at("news", current_slot)
+                if ready is not None:
+                    candidates.append((max(now, ready), -1, "news"))
+            week = d - timedelta(days=d.weekday())
+            weekly_slot = self.at(self.calendar.next_session(week, inclusive=True), "09:00")
+            for kind in ("earnings", "instruments"):
+                ready = self.ready_at(kind, weekly_slot)
+                if ready is not None and self.calendar.is_session(d):
+                    candidates.append((max(now, ready), 2, kind))
+                elif ready is None:
+                    nxt = self.calendar.next_session(week + timedelta(days=7), inclusive=True)
+                    candidates.append((self.at(nxt, "09:00"), 2, kind))
         for session_date in (d, self.calendar.next_session(d)):
             if not self.calendar.is_session(session_date):
                 continue

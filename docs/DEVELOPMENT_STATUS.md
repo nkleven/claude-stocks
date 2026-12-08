@@ -25,7 +25,7 @@ rules**. No model has been trained on real data.
 ## 2. Test evidence (this environment)
 
 This table is the earlier assessment snapshot. The latest 2026-12-08 results
-are in [Paper autopilot backbone](#paper-autopilot-backbone-pr-1-of-13) below.
+are in the paper autopilot increments below.
 
 | Suite | Result |
 |---|---|
@@ -157,7 +157,7 @@ not verify nightly backups on an actual deployed host.
 
 ### Still outstanding
 
-PRs **2–13** have not been implemented: self-healing (including a mechanism to
+At the end of PR 1, PRs **2–13** were outstanding: self-healing (including a mechanism to
 restart an unhealthy Docker container and external heartbeat), strategy
 defaults/performance/auto-bench, scanner trading bridge and session watchlists,
 60-session replay and chaos tests, hot settings/profiles/paper reset, S3–S6
@@ -170,3 +170,37 @@ unhealthy container. Real Alpaca order placement, continuously operating
 worker/host, SMTP delivery, setup-under-10-minutes and the 60-session acceptance
 criteria remain **unverified**. There are still **0 verified real paper trades**;
 synthetic/simulated tests are not paper-validation evidence or evidence of profit.
+
+## Paper self-healing (PR 2 of 13)
+
+Migration 0015 adds persisted broker suspension and ancillary worker jobs.
+Paper-only recovery repairs interior daily-bar gaps with a bounded lookback
+and retry count, and skips unresolved symbols rather than halting every symbol.
+News runs each cycle; earnings/instruments weekly. Missing optional feeds are
+explicitly reported. Failed later ingestion cannot erase an unresolved gap.
+
+Broker suspension is independent of manual pause. Only clean reconciliation
+and a healthy broker clock release it; transitions are audited/notified.
+Existing backoff and circuit breakers remain in use; uncertain order submissions
+are never blindly retried. A previous-session paper daily-loss halt clears only
+after clean pre-open/current reconciliation and safe current loss limits.
+Drawdown high-water marks, drawdown halts and the kill switch are preserved.
+
+The paper Docker command has a separate progress watchdog that exits a stalled
+process for Docker restart. Optional empty HTTPS heartbeat pings are bounded,
+refuse redirects, and do not log the secret URL. Architecture tests isolate
+data recovery and health helpers from brokers and risk-control code.
+
+Verification so far: full SQLite suite **1,047 passed, 14 skipped**
+(PostgreSQL/Redis, Compose plugin and shellcheck requirements); final targeted
+recovery/notification/architecture/API suite **65 passed on each database**;
+full isolated PostgreSQL 16 + Redis 7 suite **1,060 passed, 1 skipped**
+(shellcheck unavailable), including rendered Compose and encrypted backup/restore
+checks; frontend **37 passed** and TypeScript clean. Ruff check/format are clean.
+Migration 0015 upgrade/downgrade/upgrade and ORM consistency are exercised by
+the recovery suite.
+
+PRs **3–13** remain outstanding. The dashboard/setup flow is still unchanged.
+No actual host stall, Alpaca outage/order, external heartbeat service or e-mail
+delivery was injected against a deployed host. There remain **0 verified real
+paper trades** and no completed 60-session acceptance replay.

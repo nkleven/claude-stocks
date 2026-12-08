@@ -29,11 +29,12 @@ import math
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from enum import Enum
 from typing import Any
 
 import numpy as np
+from sqlalchemy import select
 
 from backend.core.calendar import NY, TradingCalendar
 from backend.core.clock import Clock, ensure_utc
@@ -43,7 +44,7 @@ from backend.core.errors import DuplicateOrderError, RiskControlStateError
 from backend.core.events import EventKind, EventSink, Severity, safe_emit
 from backend.core.logging import get_logger
 from backend.data.quality import bar_series_freshness
-from backend.database.models import RiskDecisionRecord, RiskState
+from backend.database.models import Reconciliation, RiskDecisionRecord, RiskState
 from backend.database.repositories.market import BarRepository, InstrumentRepository
 from backend.database.repositories.risk import (
     AccountSnapshotRepository,
@@ -425,6 +426,99 @@ class RiskService:
         )
         return {**self.status(), "changed": True}
 
+    def auto_clear_daily_loss_halt(self) -> bool:
+        """Paper only: next session, clean pre-open and fresh current reconciliations.
+
+        Unlike an admin reset, this never rebases the drawdown high-water mark.
+        """
+        if self.account_mode != "paper" or not self.config.autopilot.auto_clear_daily_loss_halt:
+            return False
+        now = self.clock.now()
+        day = self.calendar.local_date(now)
+        if not self.calendar.is_session(day):
+            return False
+        session = self.calendar.session(day)
+        if not session.open <= now < session.close:
+            return False
+        with self.db.session() as s:
+            row = RiskStateRepository(s).lock(now)
+            if (
+                not row.halted
+                or row.halt_reason != "daily_loss"
+                or row.kill_switch
+                or row.halted_at is None
+                or self.session_of(row.halted_at) >= day
+            ):
+                return False
+            preopen = s.scalar(
+                select(Reconciliation)
+                .where(
+                    Reconciliation.mode == "paper",
+                    Reconciliation.status == "ok",
+                    Reconciliation.started_at >= session.open - timedelta(minutes=30),
+                    Reconciliation.started_at < session.open,
+                    Reconciliation.finished_at <= session.open,
+                )
+                .order_by(Reconciliation.id.desc())
+                .limit(1)
+            )
+            latest = s.scalar(
+                select(Reconciliation)
+                .where(Reconciliation.mode == "paper")
+                .order_by(Reconciliation.id.desc())
+                .limit(1)
+            )
+            snapshot = AccountSnapshotRepository(s).latest("paper")
+            if (
+                preopen is None
+                or preopen.discrepancies
+                or latest is None
+                or latest.status != "ok"
+                or latest.broker != preopen.broker
+                or latest.discrepancies
+                or latest.started_at < max(session.open, now - timedelta(minutes=5))
+                or latest.snapshot_id is None
+                or snapshot is None
+                or snapshot.id != latest.snapshot_id
+                or snapshot.equity <= 0
+                or snapshot.ts < session.open
+                or row.peak_equity is None
+                or (_loss(row.peak_equity, snapshot.equity) or 0)
+                >= self.config.risk.max_drawdown_pct
+                or (_loss(snapshot.daily_reference_equity, snapshot.equity) or 0)
+                >= self.config.risk.max_daily_loss_pct
+            ):
+                return False
+            reason = (
+                f"Next paper session {day}: clean pre-open reconciliation #{preopen.id} "
+                f"and current reconciliation #{latest.id}; drawdown reference unchanged."
+            )
+            row.halted = False
+            row.halt_reason = None
+            row.halted_at = None
+            row.halt_details = {}
+            row.last_reset_at = now
+            row.last_reset_by = "system"
+            row.last_reset_reason = reason
+            row.updated_at = now
+            AuditRepository(s).record(
+                "system",
+                "risk.daily_loss_auto_cleared",
+                now,
+                "risk_state",
+                1,
+                {"reason": reason, "peak_equity": row.peak_equity},
+            )
+        safe_emit(
+            self.events,
+            EventKind.RISK_BREACH,
+            "Yesterday's paper daily-loss halt cleared",
+            reason,
+            severity=Severity.INFO,
+            dedup_key=f"daily-halt-reset:paper:{day}",
+        )
+        return True
+
     def record_account_snapshot(
         self,
         *,
@@ -477,7 +571,15 @@ class RiskService:
                 peak_equity=peak if peak is not None else math.nan,
             )
             breach = self.engine.loss_limits(pf)
-            triggered = breach if breach is not None and not row.halted else None
+            triggered = (
+                breach
+                if breach is not None
+                and (
+                    not row.halted
+                    or (row.halt_reason == "daily_loss" and breach is HaltReason.DRAWDOWN)
+                )
+                else None
+            )
             snap = snaps.add(
                 ts=ts,
                 session_date=session,

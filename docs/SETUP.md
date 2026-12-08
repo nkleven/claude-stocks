@@ -125,8 +125,12 @@ account across restarts) or `BROKER=alpaca` with paper keys
 
 Compose starts the paper worker automatically (no `--profile trading` needed).
 It probes `/health` on internal port 8081 and restarts on process exit.
-Docker marks a stalled worker unhealthy but **does not restart unhealthy
-containers itself**; a health-triggered restart mechanism is still outstanding.
+The paper-only Docker command also runs a progress watchdog: a stalled loop
+exits the process, allowing Docker's restart policy to restart it and perform
+startup reconciliation. Docker alone does not restart unhealthy containers.
+Optionally set `HEARTBEAT_URL` to a private HTTPS health-monitor ping URL; the
+paper loop sends an empty request at most once a minute. Treat this URL as a
+secret. No trading data is sent, and redirects are refused.
 With `BROKER=none`, start only the analysis/dashboard services instead:
 `docker compose --env-file .env -f docker/docker-compose.yml up -d api frontend`.
 The fresh-install example uses `BROKER=simulated`; application Settings still
@@ -137,6 +141,15 @@ job, last run per job, NYSE clock). Traders may `POST /api/v1/autopilot/pause`
 or `/resume` with `{"reason": "your explanation"}`. These are paper-only,
 entry-only controls; exits and protective stops continue and resume never
 clears a halt or kill switch. Dashboard buttons arrive in a later PR.
+
+Paper recovery also runs news ingestion each cycle and earnings/instrument
+ingestion weekly. After daily bars, it checks the last 60 sessions for missing
+bars and attempts up to two bounded repairs. Symbols with unresolved gaps are
+excluded from entries, not exits. Unconfigured optional feeds are explicitly
+reported as unavailable, not fabricated. Broker outages pause entries; only
+a healthy clock and clean reconciliation release that automatic pause. A
+manual pause remains in force. See [RISK_POLICY.md](RISK_POLICY.md#5-halts-and-the-kill-switch)
+for the narrowly scoped paper daily-loss recovery rule.
 
 ```bash
 trading trade account          # the broker account (read-only)

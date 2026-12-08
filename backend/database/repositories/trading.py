@@ -245,6 +245,18 @@ class WorkerRunRepository:
         )
         return self.s.scalars(q).one_or_none()
 
+    def latest_gap_check(self, mode: str) -> WorkerRun | None:
+        return self.s.scalar(
+            select(WorkerRun)
+            .where(
+                WorkerRun.mode == mode,
+                WorkerRun.kind == "ingestion",
+                WorkerRun.summary["data_gaps"].as_string().is_not(None),
+            )
+            .order_by(WorkerRun.id.desc())
+            .limit(1)
+        )
+
     def list(
         self, *, mode: str | None = None, kind: str | None = None, limit: int = 50, offset: int = 0
     ) -> list[WorkerRun]:

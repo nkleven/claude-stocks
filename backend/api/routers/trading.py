@@ -217,7 +217,16 @@ def get_reconciliation(
 
 @router.get("/worker-runs", response_model=list[WorkerRunOut])
 def list_worker_runs(
-    kind: Literal["trading_cycle", "ingestion", "daily_report"] | None = None,
+    kind: Literal[
+        "trading_cycle",
+        "ingestion",
+        "market_analysis",
+        "daily_report",
+        "news",
+        "earnings",
+        "instruments",
+    ]
+    | None = None,
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     _: CurrentUser = Depends(require_viewer),

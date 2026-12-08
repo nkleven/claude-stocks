@@ -23,7 +23,7 @@ at once (the cycle's ``can_submit`` check).
 from __future__ import annotations
 
 import threading
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from backend.core.calendar import TradingCalendar
@@ -37,6 +37,7 @@ from backend.core.logging import get_logger, redact
 from backend.data.ingestion import IngestionService
 from backend.database.repositories.trading import WorkerRunRepository
 from backend.database.session import Database
+from backend.execution.recovery import PaperDataRecovery
 from backend.execution.reports import (
     DailyReporter,
     PeriodReporter,
@@ -68,6 +69,7 @@ class TradingWorker:
         scanner: Any = None,
         monitor: Any = None,
         heartbeat: Any = None,
+        recovery: PaperDataRecovery | None = None,
     ):
         self.db = db
         self.config = trading_config.config
@@ -85,6 +87,8 @@ class TradingWorker:
         self.scanner = scanner
         self.monitor = monitor
         self.heartbeat = heartbeat  # WorkerHeartbeat: progress marks for the health endpoint
+        self.recovery = recovery
+        self.external_heartbeat = None
         self._started = False
 
     # -- schedule helpers ---------------------------------------------------------------
@@ -110,12 +114,21 @@ class TradingWorker:
         now = self.clock.now()
         d = self.calendar.local_date(now)
         slot = self.trading.slot(now)
+        if self.mode == "paper" and self.recovery is not None and slot is not None:
+            if self._due("news", slot, now):
+                ran.append(self._job("news", lambda: self._feed("news", slot)))
         if slot is not None and self._due("trading_cycle", slot, now):
             ran.append(self._job("trading_cycle", lambda: self._cycle(slot)))
         elif self._reconcile_due(now, d):
             ran.append(self._job("reconciliation", self._reconcile))
         self._started = True
         if self.calendar.is_session(d):
+            if self.mode == "paper" and self.recovery is not None:
+                week = d - timedelta(days=d.weekday())
+                weekly_slot = self._at(self.calendar.next_session(week, inclusive=True), "09:00")
+                for kind in ("earnings", "instruments"):
+                    if now >= weekly_slot and self._due(kind, weekly_slot, now):
+                        ran.append(self._job(kind, lambda kind=kind: self._feed(kind, weekly_slot)))
             ingest_at = self._at(d, self.config.schedule.daily_ingestion_time)
             if now >= ingest_at and self._due("ingestion", ingest_at, now):
                 ran.append(self._job("ingestion", lambda: self._ingest(d, ingest_at)))
@@ -149,7 +162,11 @@ class TradingWorker:
                 "error": redact(f"{type(exc).__name__}: {exc}"),
             }
         if out.get("status") == "failed":
-            kind = EventKind.PROVIDER_FAILURE if name == "ingestion" else EventKind.JOB_FAILURE
+            kind = (
+                EventKind.PROVIDER_FAILURE
+                if name in ("ingestion", "news", "earnings", "instruments")
+                else EventKind.JOB_FAILURE
+            )
             follow_up = (
                 "The scanner evaluation is complete; review its diagnostics and explicitly "
                 "rerun after correcting its inputs."
@@ -242,9 +259,18 @@ class TradingWorker:
                     details=result.summary(),
                     dedup_key=f"ingestion-partial:{d.isoformat()}",
                 )
-            return status, result.summary()
+            summary = result.summary()
+            if self.mode == "paper" and self.recovery is not None:
+                summary.update(self.recovery.repair(d))
+                if summary["data_gaps"] and status == "succeeded":
+                    status = "partial"
+            return status, summary
 
         return self._record("ingestion", slot, work)
+
+    def _feed(self, kind: str, slot: datetime) -> dict[str, Any]:
+        assert self.recovery is not None
+        return self._record(kind, slot, lambda: self.recovery.ingest(kind))
 
     def _ingested(self, slot: datetime) -> bool:
         """Daily ingestion for the slot finished (fully or partly): analysis may use it."""
@@ -357,6 +383,8 @@ class TradingWorker:
                     failed = True
                     log.exception("worker pass failed")
                 self._beat(finished_pass=True, failed=failed)
+                if self.mode == "paper" and self.external_heartbeat is not None and not failed:
+                    self.external_heartbeat.ping()
                 stop.wait(self.poll_seconds)
         finally:
             if self.heartbeat is not None:

@@ -1276,6 +1276,19 @@ def worker_run(
             scanner=c.scanner,
             monitor=c.monitor,
         )
+        if c.settings.trading_mode is TradingMode.PAPER:
+            from backend.execution.recovery import PaperDataRecovery
+
+            worker.recovery = PaperDataRecovery(
+                c.db,
+                c.trading.config,
+                c.clock,
+                c.calendar,
+                c.ingestion,
+                c.market_data,
+                "paper",
+                c.notifications,
+            )
         if once:
             try:
                 jobs = worker.tick()
@@ -1299,9 +1312,27 @@ def worker_run(
                 leader=lambda: worker.leader.held,
             )
             health.start()
+        watchdog = None
+        if paper_only and worker.heartbeat is not None:
+            import os
+
+            from backend.execution.worker_health import WorkerWatchdog
+
+            watchdog = WorkerWatchdog(worker.heartbeat, fatal=os._exit)
+            watchdog.start()
+        ping = None
+        if c.settings.trading_mode is TradingMode.PAPER and c.settings.heartbeat_url:
+            from backend.execution.worker_health import ExternalHeartbeat
+
+            ping = ExternalHeartbeat(c.settings.heartbeat_url.get_secret_value())
+            worker.external_heartbeat = ping
         try:
             worker.run(stop)
         finally:
+            if watchdog is not None:
+                watchdog.stop()
+            if ping is not None:
+                ping.close()
             if health is not None:
                 health.stop()
 

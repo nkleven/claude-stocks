@@ -100,6 +100,16 @@ class Settings(BaseSettings):
     # unhealthy when its schedule loop makes no progress for the stall limit.
     worker_health_port: int | None = Field(default=None, ge=1, le=65535)
     worker_health_max_stall_seconds: int = Field(default=3600, ge=60, le=86_400)
+    heartbeat_url: SecretStr | None = None
+
+    @field_validator("heartbeat_url")
+    @classmethod
+    def _heartbeat_https(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None:
+            parts = urlsplit(value.get_secret_value())
+            if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
+                raise ValueError("HEARTBEAT_URL must be HTTPS without embedded credentials")
+        return value
 
     # Auth
     jwt_secret: SecretStr | None = None
@@ -1069,6 +1079,12 @@ class NotificationsConfig(_Strict):
     max_per_hour: int = Field(default=30, ge=1, le=1000)
 
 
+class AutopilotConfig(_Strict):
+    auto_clear_daily_loss_halt: bool = True
+    gap_backfill_attempts: int = Field(default=2, ge=0, le=3)
+    gap_lookback_sessions: int = Field(default=60, ge=1, le=252)
+
+
 class TradingConfig(_Strict):
     universe: UniverseConfig
     data: DataConfig = Field(default_factory=DataConfig)
@@ -1083,6 +1099,7 @@ class TradingConfig(_Strict):
     scanner: ScannerConfig = Field(default_factory=ScannerConfig)
     exits: ExitPolicyConfig = Field(default_factory=ExitPolicyConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
+    autopilot: AutopilotConfig = Field(default_factory=AutopilotConfig)
 
 
 class LoadedTradingConfig(BaseModel):

@@ -151,6 +151,22 @@ def test_failed_jobs_are_retried_after_a_pause(setup, db):
     assert "ingestion" in jobs and len(setup.ingestion.calls) == 2
 
 
+def test_ancillary_feeds_run_each_cycle_or_week_and_are_persisted(setup, db):
+    calls = []
+
+    def ingest(kind):
+        calls.append(kind)
+        return "succeeded", {"reason": f"Scheduled {kind} ingestion"}
+
+    worker = setup.worker(recovery=SimpleNamespace(ingest=ingest))
+    assert [j["job"] for j in worker.tick()] == ["news", "trading_cycle", "earnings", "instruments"]
+    assert worker.tick() == []
+    setup.clock.advance(timedelta(minutes=15))
+    assert [j["job"] for j in worker.tick()] == ["news", "trading_cycle"]
+    assert calls == ["news", "earnings", "instruments", "news"]
+    assert {r.kind for r in rows(db, WorkerRun)} >= {"news", "earnings", "instruments"}
+
+
 def test_next_job_waits_for_ingestion_before_analysis(setup):
     setup.ingestion.status = IngestionStatus.FAILED
     setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))
@@ -159,7 +175,7 @@ def test_next_job_waits_for_ingestion_before_analysis(setup):
     )
     worker = setup.worker(scanner=scanner)
     worker.tick()
-    next_job = worker.schedule.preview(setup.clock.now())["next_job"]
+    next_job = worker.schedule.preview(setup.clock.now(), feeds_enabled=False)["next_job"]
     assert next_job["kind"] == "reconciliation"
     assert next_job["scheduled_at"] == setup.clock.now() + timedelta(minutes=5)
     setup.ingestion.status = IngestionStatus.SUCCEEDED

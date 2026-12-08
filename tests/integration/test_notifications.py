@@ -246,6 +246,9 @@ def test_broker_failures_and_discrepancies(world, db, calendar, market, notified
     assert [n["status"] for n in failures] == ["suppressed", "sent"]
     assert failures[-1]["severity"] == Severity.CRITICAL.value
     assert "connection refused" in failures[-1]["body"]
+    transitions = svc.list(kind="autopilot")
+    assert len(transitions) == 1
+    assert transitions[0]["title"] == "Paper entries paused: broker unavailable"
 
 
 def test_ingestion_partial_is_a_provider_warning(world, db, calendar, loaded, notified):

@@ -90,13 +90,19 @@ and a `market_data_failure` notification is sent.
 
 | Control | Set by | Blocks | Cleared by |
 |---|---|---|---|
-| Daily-loss halt | automatic, at reconciliation | new entries | administrator (reason + confirm) |
+| Daily-loss halt | automatic, at reconciliation | new entries | administrator, or guarded next-session recovery in paper only |
 | Drawdown halt | automatic, at reconciliation | new entries | administrator (reason + confirm) |
 | Kill switch | trader or administrator | **every order**, exits included | administrator (reason + confirm) |
 
-Nothing resets a halt automatically. After a reset, the reference equity is
-re-based so that the loss already taken does not re-trigger the halt at once.
-The limits themselves do not change.
+An **administrator** reset re-bases reference equity; limits do not change.
+Paper-only `autopilot.auto_clear_daily_loss_halt` defaults to true. At the next
+session's open, it clears only an earlier session's daily-loss halt after a
+discrepancy-free reconciliation in the preceding 30 minutes and a fresh,
+clean current-session reconciliation with the same broker. Current daily loss
+and drawdown must both be below their limits. This automatic recovery **never
+re-bases peak equity**, clears a drawdown halt, changes limits, or turns off the
+kill switch. A daily-loss halt escalates to drawdown if subsequent snapshots
+breach that limit. Recovery is audited and notified; it is refused in live mode.
 
 ### Paper autopilot pause
 
@@ -114,6 +120,14 @@ Use the existing emergency procedure for an emergency, not autopilot pause.
 Risk halts always take precedence in the displayed state. Clearing a halt does
 not erase a previously requested pause. The autopilot controls refuse live
 mode; they never modify risk limits.
+
+Broker failures add a separate persisted entry suspension. Retries use the
+existing exponential-backoff circuit breaker for safe reads, not blind order
+resubmission. Entries resume only after broker clock health and a clean
+reconciliation; discrepancies alone cannot release an existing suspension.
+Only transitions send the separate `autopilot` notification. Manual pause,
+drawdown halt and kill switch always retain precedence. Missing daily bars
+block only the affected symbol's new entries after bounded backfill attempts.
 
 ## 6. Emergency procedure
 

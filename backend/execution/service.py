@@ -221,6 +221,7 @@ class TradingService:
             calendar,
             live_gate.settings.trading_mode.value,
             enabled=broker.paper,
+            events=events,
         )
         # RegimeService (or None: no regime policy). Duck-typed: current_action().
         self.regime = regime
@@ -255,10 +256,37 @@ class TradingService:
     def reconcile(self, triggered_by: str = "system") -> ReconcileResult:
         """Reconcile under the cycle lock (never at the same time as a cycle)."""
         with self.cache.lock(CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL):
-            rec = self.reconciler.run(triggered_by)
+            rec = self._reconcile_account(triggered_by)
             if rec.ok:
                 self._emergency(triggered_by)
             return rec
+
+    def _reconcile_account(self, actor: str) -> ReconcileResult:
+        rec = self.reconciler.run(actor)
+        if self.mode == "paper":
+            clock_healthy = True
+            if rec.status == "ok":
+                try:
+                    self.broker.get_clock()
+                except BrokerError as exc:
+                    clock_healthy = False
+                    self.autopilot.broker_health(
+                        clean=False,
+                        failed=True,
+                        reason=f"Paper broker clock unavailable: {redact(str(exc))}",
+                    )
+            self.autopilot.broker_health(
+                clean=rec.status == "ok" and clock_healthy,
+                failed=rec.status == "failed",
+                reason=(
+                    f"Clean reconciliation #{rec.id} confirms the paper broker is healthy."
+                    if rec.status == "ok"
+                    else f"Reconciliation #{rec.id} failed: {rec.error or rec.status}"
+                ),
+            )
+            if rec.status == "ok" and clock_healthy:
+                self.risk.auto_clear_daily_loss_halt()
+        return rec
 
     def apply_controls(self, triggered_by: str = "system") -> dict[str, Any] | None:
         """Run the emergency procedure now (e.g. right after the kill switch is
@@ -508,14 +536,23 @@ class TradingService:
                 result.skipped_reason = "live trading is not authorized"
                 result.errors.append(str(exc))
                 return
-        rec = self.reconciler.run(triggered_by)
+        rec = self._reconcile_account(triggered_by)
         result.reconciliations.append(rec.id)
         if not rec.ok or rec.account is None:
             result.status = RunStatus.FAILED
             result.errors.append(f"reconciliation failed: {rec.error}")
             return
         result.emergency = self._emergency(triggered_by, can_submit)
-        clock = self.broker.get_clock()
+        try:
+            clock = self.broker.get_clock()
+        except BrokerError as exc:
+            if self.mode == "paper":
+                self.autopilot.broker_health(
+                    clean=False,
+                    failed=True,
+                    reason=f"Paper broker clock unavailable: {redact(str(exc))}",
+                )
+            raise
         if not clock.is_open:
             return self._skip(result, "the broker reports the market closed")
         account = rec.account
@@ -730,7 +767,7 @@ class TradingService:
         return out
 
     def _post_reconcile(self, result: CycleResult, triggered_by: str) -> None:
-        rec = self.reconciler.run(triggered_by)
+        rec = self._reconcile_account(triggered_by)
         result.reconciliations.append(rec.id)
         if not rec.ok:
             result.errors.append(f"post-trade reconciliation failed: {rec.error}")
@@ -866,6 +903,15 @@ class TradingService:
             reason = self.autopilot.entry_block_reason()
             if reason is not None:
                 return self._outcome(sig, "skipped", reason)
+            with self.db.session() as s:
+                latest = WorkerRunRepository(s).latest_gap_check("paper")
+                if latest is not None and sig.symbol in latest.summary.get("data_gaps", {}):
+                    return self._outcome(
+                        sig,
+                        "skipped",
+                        "Daily data has unresolved gaps; bounded backfill did not repair them.",
+                        ingestion_run_id=latest.id,
+                    )
         ref = signal_ref(sig)
         if self._already_acted(ref) is not None:
             return self._outcome(sig, "skipped", "an order was already placed for this signal")

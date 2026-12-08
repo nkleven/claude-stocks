@@ -61,6 +61,14 @@ Paper autopilot pause/resume is now available to traders and administrators
 through the authenticated API. The dashboard buttons and first-run wizard are
 still pending; the current sign-in and daily dashboard flow below is unchanged.
 
+Routine paper recovery now runs without operator action: a broker outage
+pauses new entries and resumes them only after a healthy connection and clean
+account check. Manual pauses are preserved. Missing daily bars trigger bounded
+repair; unrepaired symbols are skipped rather than stopping the whole app.
+An earlier session's daily-loss halt may clear at the next open after clean
+pre-open and current account checks. **Drawdown halts and the kill switch still
+need an administrator.** Each recovery is recorded and notified.
+
 Accounts are created by an administrator with
 `trading create-user NAME --role ROLE` or the API (see
 [SETUP.md, Users and roles](SETUP.md#users-and-roles)). The dashboard has no
@@ -168,7 +176,7 @@ while paused; their protective stops stay active.
 |---|---|
 | **New entries allowed** | Normal. The system may open new trades. |
 | **New entries blocked** | A risk rule is blocking new trades. See the Risk page. |
-| **Trading halted: *reason*** | An automatic halt tripped (daily loss or drawdown limit). An admin must reset it. |
+| **Trading halted: *reason*** | An automatic loss halt tripped. Paper daily-loss halts can recover after next-open checks; drawdown halts need an admin. |
 | **Kill switch on** | Someone turned the kill switch on. An admin must turn it off. |
 
 In every blocked state, protective exits (stops and targets) keep working.

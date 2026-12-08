@@ -958,6 +958,8 @@ class AutopilotState(Base):
     desired_state: Mapped[str] = mapped_column(String(16))
     reason: Mapped[str] = mapped_column(Text)
     desired_reason: Mapped[str] = mapped_column(Text)
+    broker_paused: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    broker_reason: Mapped[str | None] = mapped_column(Text)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
     updated_by: Mapped[str] = mapped_column(String(64))
 
@@ -970,7 +972,8 @@ class WorkerRun(Base):
     __table_args__ = (
         CheckConstraint("mode IN ('paper', 'live')", name="valid_mode"),
         CheckConstraint(
-            "kind IN ('trading_cycle', 'ingestion', 'daily_report', 'market_analysis')",
+            "kind IN ('trading_cycle', 'ingestion', 'daily_report', 'market_analysis', "
+            "'news', 'earnings', 'instruments')",
             name="valid_kind",
         ),
         CheckConstraint(

@@ -64,8 +64,13 @@ keys and `BROKER=alpaca` before starting. Stored, fresh market data is still
 required; starting the worker is not evidence of profitability.
 The authenticated `/api/v1/autopilot` API reports its schedule and supports
 trader pause/resume without changing risk halts or the kill switch.
+Paper recovery repairs bounded data gaps, skips affected symbols, suspends
+entries during broker outages, and requires clean reconciliation to recover.
+The paper worker watchdog exits a stalled process so Docker can restart it;
+optional `HEARTBEAT_URL` pings can detect a dead host. Guarded next-session
+daily-loss recovery never resets drawdown or the kill switch.
 The setup wizard and dashboard controls are **not implemented yet**; this is
-the first backbone PR of the autopilot delivery sequence.
+the backbone and recovery portion of the autopilot delivery sequence.
 
 Local development, configuration, the live-trading gate, API overview and operations:
 [docs/SETUP.md](docs/SETUP.md).
