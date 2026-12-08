@@ -241,7 +241,9 @@ fi
 log "Starting the new version (migrations run first)"
 if ! "${COMPOSE[@]}" up -d --remove-orphans; then
   "${COMPOSE[@]}" logs --no-color --tail 50 migrate >&2 || true
-  die "starting the stack failed (migrate logs above). To go back: scripts/deploy-nuc.sh --ref $current (and restore $backup_path if migrations ran)"
+  restore_hint="the backup $backup_path"
+  [[ $backup_path != none ]] || restore_hint="your latest backup"
+  die "starting the stack failed (migrate logs above). To go back: scripts/deploy-nuc.sh --ref $current (and restore $restore_hint if migrations ran)"
 fi
 
 # ---- 7. Verify --------------------------------------------------------------------

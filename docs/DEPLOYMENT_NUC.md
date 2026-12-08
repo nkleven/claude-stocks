@@ -648,6 +648,7 @@ The full incident procedures are in [RUNBOOKS.md](RUNBOOKS.md) and
 | `Docker Compose … is too old` | Install Docker from Docker's repository (step 3), not Ubuntu's `docker.io` package. |
 | `set these in .env: …` / `… is missing or empty` | Redo step 6 or 7 for the item named. |
 | `… must exist and belong to uid 999` | Run the command the script prints (step 7). |
+| `the backup service is not running` on a re-run after a failed first deploy | The database volume exists but the stack never fully started. Nothing needs backing up yet: re-run with `--skip-backup`. |
 | `the backup failed` | `ats logs backup`. Usually the passphrase file or the backups folder permissions. |
 | Migrate fails | The script prints its log. Fix the cause, or roll back. The previous API and worker containers keep running until migrate succeeds. |
 | API not healthy | `ats logs api`. Most often a missing or invalid setting in `.env`; `ats run --rm api config-check` explains which. |
