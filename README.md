@@ -55,6 +55,7 @@ open http://127.0.0.1:3000          # dashboard (API docs: http://127.0.0.1:8000
 
 Sign in as `admin` / `ChangeMe-Admin-1!` and choose a new password when asked
 ([first sign-in](docs/SETUP.md#first-sign-in-the-default-administrator)).
+Then follow the [dashboard user guide](docs/USER_GUIDE.md).
 
 Local development, configuration, the live-trading gate, API overview and operations:
 [docs/SETUP.md](docs/SETUP.md).
@@ -69,6 +70,7 @@ Local development, configuration, the live-trading gate, API overview and operat
 * [Indicators and strategies](docs/STRATEGIES.md) — signal rules, conventions, what confidence means
 * [Backtesting](docs/BACKTESTING.md) — fills, costs, metrics, walk-forward, provenance, limitations
 * [Prediction models and sentiment](docs/ML.md) — features, labels, purged validation, calibration, registry, sentiment, events, limitations
+* [Dashboard user guide](docs/USER_GUIDE.md) — using the system from the web dashboard, page by page
 * [Dashboard and notifications](docs/DASHBOARD.md) — pages, controls, e-mail setup, routing
 * [Setup and operations](docs/SETUP.md)
 * [Runbook](docs/RUNBOOK.md) — index; emergency, drift, MFA loss, key rotation, credential compromise

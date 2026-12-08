@@ -1,0 +1,446 @@
+# Dashboard user guide
+
+This guide walks through using the system from the web dashboard: signing in,
+checking the account, reading the daily scanner and AI analysis, following what
+the system traded, and stopping trading in an emergency.
+
+It is written for the person operating the dashboard. For installing and
+starting the system, see [SETUP.md](SETUP.md). For how the dashboard is built and
+secured, see [DASHBOARD.md](DASHBOARD.md).
+
+> Nothing on the dashboard is investment advice. Paper results use simulated
+> fills, model outputs are estimates, and the scanner is analysis only. The
+> dashboard has no buy or sell buttons.
+
+## Contents
+
+1. [Before you start](#1-before-you-start)
+2. [Signing in](#2-signing-in)
+3. [Finding your way around](#3-finding-your-way-around)
+4. [Daily routine](#4-daily-routine)
+5. [Overview: account at a glance](#5-overview-account-at-a-glance)
+6. [Daily scanner: ranked setups](#6-daily-scanner-ranked-setups)
+7. [AI analysis: looking up a symbol](#7-ai-analysis-looking-up-a-symbol)
+8. [Trading activity: what happened](#8-trading-activity-what-happened)
+9. [Strategies: results and backtests](#9-strategies-results-and-backtests)
+10. [Risk: kill switch and halts](#10-risk-kill-switch-and-halts)
+11. [Configuration: settings and test e-mail](#11-configuration-settings-and-test-e-mail)
+12. [What the dashboard cannot do](#12-what-the-dashboard-cannot-do)
+13. [Troubleshooting](#13-troubleshooting)
+
+---
+
+## 1. Before you start
+
+The dashboard needs the backend API to be running. With Docker Compose both
+start together:
+
+```bash
+docker compose --env-file .env -f docker/docker-compose.yml up -d --build
+```
+
+Then open **http://127.0.0.1:3000** in a browser. For a local development setup
+(API and frontend started separately) see
+[SETUP.md, Option B](SETUP.md#option-b-local-development).
+
+If the page loads but every panel shows an error, the frontend cannot reach the
+API. See [Troubleshooting](#13-troubleshooting).
+
+### Roles
+
+Your account has one of three roles. The role is shown in the header next to
+your username.
+
+| Role | On the dashboard you can |
+|---|---|
+| `viewer` | See every page. Change nothing. |
+| `trader` | Everything a viewer can, plus **run the daily scanner** and **turn the kill switch on**. |
+| `admin` | Everything a trader can, plus **turn the kill switch off**, **reset an automatic halt** and **send a test notification**. |
+
+Accounts are created by an administrator with
+`trading create-user NAME --role ROLE` or the API (see
+[SETUP.md, Users and roles](SETUP.md#users-and-roles)). The dashboard has no
+user management screen.
+
+## 2. Signing in
+
+1. Open http://127.0.0.1:3000. You are sent to the **ATS dashboard** sign-in page.
+2. Enter your **Username** and **Password** and click **Sign in**.
+
+### First sign-in on a new install
+
+A new install has one account: username `admin`, password `ChangeMe-Admin-1!`.
+
+1. Sign in with it. The dashboard opens **Choose a new password**; no other page
+   opens until you do this.
+2. Enter the default password as **Current password**, then your new password
+   twice.
+3. Click **Change password**. You land on the Overview.
+
+Do this straight after the first start, before anyone else can reach the
+dashboard. Anyone who signs in with the default first gets to choose the
+password.
+
+### Password rules
+
+- At least 12 characters.
+- At least three of: lowercase, uppercase, digit, symbol.
+- Changing your password signs out your other sessions.
+- Ten failed sign-ins in a row lock the account until an administrator unlocks it.
+
+### Staying signed in
+
+- Your session lasts for the tab only. Closing the tab signs you out.
+- Sessions also expire after a set time (`ACCESS_TOKEN_MINUTES`, 60 minutes by
+  default). When yours expires, the next request sends you back to the sign-in
+  page.
+- **Sign out** in the header ends the session now.
+- **Change password** in the header changes your own password at any time.
+
+## 3. Finding your way around
+
+The header holds the main navigation:
+
+| Link | Use it to |
+|---|---|
+| **Overview** | Check the account, open trades and recent alerts |
+| **Daily scanner** | See today's ranked setups and run the scanner |
+| **AI analysis** | Look up a symbol's model prediction and news sentiment |
+| **Trading activity** | Review trades, orders, reconciliations, notifications and worker jobs |
+| **Strategies** | Compare realized results and backtests per strategy |
+| **Risk** | See limits and risk decisions; use the kill switch |
+| **Configuration** | Read system settings; send a test e-mail |
+
+On the right of the header:
+
+- **Mode badge.** Green `paper mode` is normal. A red `LIVE trading` badge means
+  the system is configured for real money. If it reads `LIVE trading (orders
+  blocked)`, live mode is set but the live-trading setting is off, so no orders go out.
+- **Username · role.**
+- **Change password** and **Sign out.**
+
+### Reading the figures
+
+- **"—"** means the value is missing or not yet known. It never means zero.
+- Win rates always come with their sample size (for example "60% of 5"). Treat
+  small samples with care.
+- Anything labelled **synthetic** comes from generated test data, not the
+  market.
+- Most pages refresh by themselves every 30 to 60 seconds. Reload the browser
+  page to refresh now.
+
+## 4. Daily routine
+
+A suggested routine for checking the system once a day after the US market
+close:
+
+1. **Overview.** Check the status badge at the top right. It should read
+   **New entries allowed**. If it reads **Kill switch on** or **Trading halted**,
+   go to [Risk](#10-risk-kill-switch-and-halts).
+2. **Overview → Recent notifications.** Look for `critical` or `warning`
+   entries, such as a broker failure, a risk breach or a stop-loss hit.
+3. **Daily scanner.** Confirm **Last successful scan** is for the
+   **Last completed session**. Review the top candidates.
+4. **Trading activity → Reconciliations.** The latest run should show status
+   `succeeded` with zero discrepancies.
+5. **Trading activity → Worker runs.** Look for any job with status `failed`
+   and read its error.
+6. **Risk → Recent risk decisions.** See which proposals were rejected and why.
+
+## 5. Overview: account at a glance
+
+**Status badge** (top right of the page):
+
+| Badge | Meaning |
+|---|---|
+| **New entries allowed** | Normal. The system may open new trades. |
+| **New entries blocked** | A risk rule is blocking new trades. See the Risk page. |
+| **Trading halted: *reason*** | An automatic halt tripped (daily loss or drawdown limit). An admin must reset it. |
+| **Kill switch on** | Someone turned the kill switch on. An admin must turn it off. |
+
+In every blocked state, protective exits (stops and targets) keep working.
+
+**Tiles:**
+
+| Tile | Shows |
+|---|---|
+| Equity | Account value at the last broker snapshot, with its time |
+| Cash | Cash and buying power |
+| Daily loss | Loss against the previous session's close |
+| Drawdown from peak | Fall from the highest recorded equity |
+| Open trades | Open trades and open orders |
+| Broker | Which broker, and whether it is a paper or live account |
+
+**Account equity chart.** Choose **30d**, **90d** or **365d** above the chart.
+Hover over the line for exact values. The figures come from the snapshots taken
+at each reconciliation.
+
+**Open trades** lists each open position with its entry, stop and target.
+**Recent notifications** shows the last eight events and whether each was
+e-mailed (`sent`) or not (`skipped`, `suppressed`, `failed`).
+
+The line at the bottom shows when the latest trading cycle and reconciliation
+ran.
+
+## 6. Daily scanner: ranked setups
+
+The scanner ranks up to 20 US stocks each day from completed daily bars. It is
+**analysis only**: it never places orders, and its suggestions are not trade
+recommendations.
+
+### Check that the scan is current
+
+The **Scanner status** panel shows:
+
+- **Market**: open or closed now.
+- **Last completed session**: the trading day the next scan will use.
+- **Last successful scan** and **Last attempt**, with their run numbers.
+- **Current data freshness**.
+
+If **Last successful scan** is older than **Last completed session**, the
+scheduled scan has not run yet or failed. Look at **Last attempt** for its
+status.
+
+Below that, the **market regime** summarizes conditions: the trend of SPY, QQQ
+and IWM, the VIX close, and the share of stocks above their 50-day average.
+Breadth is measured on the configured universe only, not the whole exchange.
+
+> If you see the red message **Unexpected scanner safety status**, stop and tell
+> an administrator. The scanner is expected to report execution as disabled.
+
+### Run the scanner yourself (trader or admin)
+
+1. Click **Run daily analysis**.
+2. Wait. The button reads **Running scan...** until it finishes.
+3. A message such as `Scan #42: succeeded. No orders were placed.` appears, and
+   the results below switch to that run.
+
+Notes:
+
+- A manual run during market hours still uses the **last completed session**,
+  never today's unfinished bar.
+- If a scan already exists for that session, no new scan runs: you are shown
+  the existing run instead. To compute it again, tick **Recompute existing
+  daily session** before clicking. The new run is added; old runs are kept.
+
+### Read the results
+
+The **Latest scan** panel starts with the run's summary:
+
+- A badge: **Historical daily analysis - not live**, or **SYNTHETIC - not market
+  results** if test data was used.
+- **Universe**, **Eligible**, **Candidates** and **Duration**.
+- **Exclusions**: how many stocks were dropped and why.
+
+Watch the run status messages:
+
+| Status | Meaning |
+|---|---|
+| `succeeded` | The configured universe was fully covered. |
+| `partial` | Coverage was incomplete. Some stocks may be missing from the ranks. |
+| `running` | Not finished. Click **Refresh scan** later. |
+| `failed` | Do not rely on any rows shown. |
+
+**Candidate table.** Each row is one ranked stock. The main columns:
+
+| Column | Meaning |
+|---|---|
+| Rank, Score | Position and ranking score. The score ranks stocks against each other. It is not a probability of profit. |
+| Strategy | The strategy that qualified the setup |
+| RSI 14, ADX 14, Relative strength, Volume ratio | Technical indicators |
+| Expected return / Probability up (5 sessions) | Model forecasts, which are estimates |
+| Entry, Stop, Target, Reward / risk | The setup's levels |
+| Suggested shares, Position value, Dollar risk | Hypothetical sizing for an empty reference account, not your own balance |
+| Next earnings / sessions | Upcoming earnings date and how many sessions away |
+| Flags, Reason | Warnings and why it was selected |
+
+Use the filters above the table to narrow it down: **Symbol or company**,
+**Strategy filter**, **Minimum score**, **Sort by** and **Direction**.
+
+**Candidate detail.** Click a symbol in the table to open its detail panel:
+price chart, score breakdown by category, hypothetical risk sizing, earnings and
+events, strategy signals, forecasts for each horizon, a rule-based summary, and
+how its rank moved over earlier scans. Click **Close detail** to return.
+
+### Earlier scans
+
+The **Scan history** panel lists stored runs. Filter by **From session**,
+**Through session** and **Run status**, and page with **Previous runs** /
+**Next runs**. Click **View run #N** to show that run's results.
+
+**Universe evaluations and exclusions** lists every stock the run looked at,
+with its status and the reasons it was or was not selected. Type a status such
+as `ineligible` in the filter to see only those.
+
+**Performance and validation** shows how well forecast models have done once
+outcomes are known (Brier score: lower is better). Strategy backtests listed
+here are separate simulations, not proof that scanner picks work.
+
+More detail: [DAILY_SCANNER.md](DAILY_SCANNER.md),
+[SCANNER_SCORING.md](SCANNER_SCORING.md).
+
+## 7. AI analysis: looking up a symbol
+
+Models produce probabilities and estimates with known error. They never place
+orders or change risk limits, and every model-driven trade still passes the
+risk engine.
+
+### Analyze a symbol
+
+1. In **Symbol analysis**, type a ticker (for example `AAPL`).
+2. Choose a **Production model** from the list.
+3. Click **Analyze**.
+
+The result shows:
+
+- **Probability** (and whether the model is *calibrated*), **Score** or
+  **Estimate** with an 80% interval, depending on the model.
+- **Latest bar**: the date of the data used, marked `fresh` or **STALE data**.
+  Do not rely on a stale prediction.
+- **Meaning**: a plain-language reading of the number.
+- **Warnings**, if any.
+- **Explanation (feature contributions)**: click to see which inputs pushed
+  the prediction up or down.
+- **News sentiment**: a summary of recent articles and detected events.
+
+If the model list is empty, no model has been trained or promoted to production.
+An administrator trains one with `trading ai train` (see [ML.md](ML.md)).
+
+### Models and events
+
+- **Models** lists every registered model: status, target, algorithm, skill,
+  whether it **passed** validation, and whether it was trained on **synthetic**
+  data.
+- **Detected events** lists news-driven events per symbol, such as earnings
+  surprises or guidance changes, with direction (▲ positive / ▼ negative) and
+  confidence.
+
+## 8. Trading activity: what happened
+
+Five tabs:
+
+| Tab | Use it to |
+|---|---|
+| **Trades** | Follow each trade from entry to exit: status, entry and exit prices, exit reason (stop, target...) and realized P&L. |
+| **Orders** | See each order sent to the broker: side, leg (entry, stop, target), type, status, fill and any broker error. |
+| **Reconciliations** | Check that the system's records match the broker. Look at **Discrepancies** and **Halt**. |
+| **Notifications** | See every alert. Use **Delivery status** to show only `failed` e-mails, for example. Hover over a title to read the full message. |
+| **Worker runs** | See the background jobs (ingestion, trading cycles, reconciliation, reports) and any errors. |
+
+**Checking why an alert was not e-mailed:** on **Notifications**, the
+**Reason** column explains `skipped` (e-mail not configured or filtered out)
+and `suppressed` (duplicate or rate limit). See
+[DASHBOARD.md, Notifications](DASHBOARD.md#notifications) for the rules.
+
+## 9. Strategies: results and backtests
+
+- **Realized results** shows, per strategy, the number of trades, open and closed
+  trades, win rate (with sample size), total and average P&L, and how trades
+  exited. The panel title says whether the results are from paper or live trading.
+- **Backtests** lists simulation runs: period, total return, Sharpe ratio, max
+  drawdown, trade count and verdict. Runs marked **synthetic** used generated
+  data and are not market results. To add backtests, run `trading backtest run`
+  (see [BACKTESTING.md](BACKTESTING.md)).
+- **Strategies** lists each strategy, its version, whether it is **enabled**, its
+  timeframes and a description.
+
+Strategies are enabled and disabled in `config/trading.yaml`, not here.
+
+## 10. Risk: kill switch and halts
+
+### Reading the page
+
+| Tile | Shows |
+|---|---|
+| Kill switch | `off`, or **ON** with reason, who and when |
+| Automatic halt | `none`, or **HALTED** with reason and time |
+| New entries | allowed / blocked |
+| Daily loss, Drawdown | Current values against their reference |
+| Gross exposure | Total position value and number of positions |
+
+**Limits in force** shows the limits loaded from `config/trading.yaml`, with
+the config's fingerprint. **Recent risk decisions** lists every proposed order
+the risk engine checked: approved or rejected, the approved quantity against the
+requested one, the limit that cut the size (**Binding limit**) and any
+**Failed checks**.
+
+### Stopping all new trades: turn the kill switch on (trader or admin)
+
+Use this whenever something looks wrong: unexpected orders, bad data or a broker
+problem.
+
+1. Go to **Risk → Controls**.
+2. Type a **Reason** (at least 3 characters), for example `broker returning bad prices`.
+3. Click **Activate kill switch**.
+
+Every new entry is blocked at once. Protective stop and target orders keep
+working, so open trades are still protected. A critical notification is sent.
+
+### Resuming: turn the kill switch off (admin only)
+
+1. Go to **Risk → Controls**.
+2. Type a **Reason**.
+3. Type `RESUME TRADING` exactly in the confirmation box.
+4. Click **Turn kill switch off**.
+
+Traders and viewers see *Only an administrator can turn the kill switch off*.
+
+### Resetting an automatic halt (admin only)
+
+The system halts itself when the daily loss or drawdown limit is breached.
+Find out why before resetting: check the halt reason on the Risk page, and the
+trades and notifications in Trading activity.
+
+1. Go to **Risk → Controls**.
+2. Type a **Reason** and `RESUME TRADING`.
+3. Click **Reset the halt**.
+
+## 11. Configuration: settings and test e-mail
+
+This page is read-only. It shows:
+
+- **System**: version, environment, trading mode, whether the live-trading
+  setting is on, and the config fingerprint. Open **Dependencies** to check the
+  database, cache and data providers.
+- **Notifications**: whether e-mail is configured and the state of the delivery
+  circuit (`closed` is normal; `open` means delivery is paused after repeated
+  failures).
+- **Live-trading gate**: **Live orders blocked** or **Live orders allowed**, and
+  the paper track record checked before going live.
+- **Trading config**: the full contents of the loaded `config/trading.yaml`.
+
+### Send a test e-mail (admin only)
+
+Click **Send a test notification**. The result reads either `Sent via email.`
+or `Not sent: ...` with the reason. If e-mail is not configured, see
+[DASHBOARD.md, Connecting e-mail](DASHBOARD.md#connecting-e-mail).
+
+## 12. What the dashboard cannot do
+
+These are deliberate. Use the CLI, the API or a config edit instead.
+
+| Task | Where to do it |
+|---|---|
+| Place, change or cancel an order | Not available. The system trades on its own, within the risk limits. |
+| Change risk limits, strategies or the trading mode | Edit `config/trading.yaml` or `.env` and restart |
+| Turn on live trading | `trading live authorize` plus the live settings at startup ([EXECUTION.md](EXECUTION.md#live-trading)) |
+| Create users or unlock an account | `trading create-user`, or the API ([SETUP.md](SETUP.md#users-and-roles)) |
+| Ingest data, train models, run backtests | CLI or API ([SETUP.md](SETUP.md)) |
+
+## 13. Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| Page loads, every panel shows an error | The API is not reachable. Check that the `api` service is running (`docker compose ... ps`). For a local build, `BACKEND_URL` must be set when the frontend is **built**, not only when started. |
+| Sent back to the sign-in page | Your session expired, or you closed the tab. Sign in again. |
+| "account is locked" on sign-in | Ten failed attempts. Ask an administrator to unlock the account. |
+| Stuck on **Choose a new password** | The account has a default or one-time password. Change it to continue, or click **Sign out**. |
+| Lots of "—" on the Overview | No reconciliation has run yet, so there is no account snapshot. Check **Trading activity → Worker runs**. |
+| Scanner shows **No completed scan available** | No scan has run yet. Click **Run daily analysis** (trader or admin), or wait for the scheduled post-close run. |
+| **Run daily analysis** returns an old run number | A scan already exists for that session, so it is shown instead. Tick **Recompute existing daily session** to run again. |
+| AI analysis has no models | No model is in production. Train and promote one ([ML.md](ML.md)). |
+| Notifications show `skipped` | E-mail is not configured or the event kind is filtered out. See the **Reason** column. |
+| Buttons for the kill switch or scanner are missing | Your role is `viewer`. |
+
+For operational incidents (broker outage, reconciliation discrepancies, data
+failures) see [RUNBOOK.md](RUNBOOK.md).

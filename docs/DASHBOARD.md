@@ -1,5 +1,7 @@
 # Dashboard and notifications
 
+For step-by-step use of the dashboard, see the [user guide](USER_GUIDE.md).
+
 ## Dashboard
 
 A Next.js + TypeScript app in `frontend/`. The browser talks only to the Next.js
