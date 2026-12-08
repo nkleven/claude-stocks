@@ -32,6 +32,7 @@ including automated closes; existing broker-side orders remain in place.
 | Paper account reset is unfinished | §11 |
 | First-run setup cannot finish | §12 |
 | Dashboard evidence or health is missing | §13 |
+| Notifications are missing or partially delivered | §14 |
 
 ## 1. Emergency procedure fired (`emergency_shutdown` notification)
 
@@ -241,6 +242,26 @@ Exports are disabled while their selected scope is loading or has failed.
 For routine changes use **Settings**, **Connections**, **Users** and **Account
 security**, rather than editing YAML or using the CLI. Broker replacement is a
 flat-account/new-run operation, not key rotation with open positions.
+
+## 14. Notifications are missing or partially delivered
+
+Open **Activity → Notifications** and read the channel names and reason.
+`sent` means at least one channel accepted the request; another channel can
+still have failed. A missing destination or explicit empty event route is
+`skipped`; duplicates and hourly limits are `suppressed`.
+
+Use **Connections** to review/replace the complete encrypted destination,
+then send its channel-specific test. Private-network URLs, redirects and
+non-HTTPS endpoints are deliberately refused. Check the trusted receiver's
+public HTTPS address and credentials without copying secret URLs into logs,
+chat or tickets. Three failures open only that channel's circuit for five
+minutes; other configured channels can still deliver. Reviewed routing is in
+**Settings**. A test ignores ordinary event filters/routes but not an open
+circuit, and service acceptance does not prove a person read the message.
+
+A dead host cannot send its own outage alert. The independent optional
+heartbeat monitor described in [RUNBOOKS.md](RUNBOOKS.md) is still necessary
+for that failure mode.
 
 ## Live dashboard updates
 

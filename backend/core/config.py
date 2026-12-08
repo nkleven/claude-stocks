@@ -1081,6 +1081,10 @@ class NotificationsConfig(_Strict):
     dedup_minutes: int = Field(default=60, ge=0, le=24 * 60)
     # At most this many non-critical messages per hour; critical ones always go.
     max_per_hour: int = Field(default=30, ge=1, le=1000)
+    # Missing event routes retain delivery to every configured channel.
+    routes: dict[NotificationKindName, list[Literal["email", "webhook"]]] = Field(
+        default_factory=dict, max_length=64
+    )
 
 
 class AutopilotConfig(_Strict):

@@ -32,7 +32,7 @@ export default function Config() {
         setTesting(true); setTestError(undefined); setTestResult(undefined);
         try {
           const result = await post<Notification>("/api/v1/notifications/test");
-          setTestResult(result.status === "sent" ? `Delivered through ${result.channels.join(", ")}.` : `Not delivered: ${result.status}${result.reason ? ` (${result.reason})` : ""}. Check notification connection settings.`);
+          setTestResult(result.status === "sent" ? `Accepted through ${result.channels.join(", ")}.${result.reason ? ` Delivery issue: ${result.reason}` : ""}` : `Not delivered: ${result.status}${result.reason ? ` (${result.reason})` : ""}. Check notification connection settings.`);
         } catch (e) { setTestError((e as Error).message); }
         finally { setTesting(false); }
       }}>Send test notification</button>

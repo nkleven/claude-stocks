@@ -414,13 +414,19 @@ class TradingWorker:
     def _report(self, d: date, slot: datetime) -> dict[str, Any]:
         def work() -> tuple[str, dict[str, Any]]:
             report = self.reporter.generate(d, triggered_by="worker")
+            run = report.get("paper_run") or {}
+            report_scope = (
+                f"{self.mode}:{run['broker']}:{run['id']}"
+                if self.mode == "paper" and run.get("broker") and run.get("id")
+                else self.mode
+            )
             safe_emit(
                 self.events,
                 EventKind.DAILY_SUMMARY,
                 f"Daily summary {d.isoformat()} ({self.mode})",
                 summary_text(report),
                 details={"session_date": d.isoformat()},
-                dedup_key=f"daily-summary:{self.mode}:{d.isoformat()}",
+                dedup_key=f"daily-summary:{report_scope}:{d.isoformat()}",
             )
             out: dict[str, Any] = {
                 "session_date": d.isoformat(),
@@ -445,7 +451,7 @@ class TradingWorker:
                     f"{period['end_date']} ({self.mode})",
                     period_summary_text(period),
                     details={"period": kind, "start_date": period["start_date"]},
-                    dedup_key=f"{kind}-summary:{self.mode}:{period['start_date']}",
+                    dedup_key=f"{kind}-summary:{report_scope}:{period['start_date']}",
                 )
                 out[f"{kind}_summary"] = period["start_date"]
             return ("partial" if any(k.endswith("_error") for k in out) else "succeeded"), out

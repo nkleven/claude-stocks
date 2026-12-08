@@ -141,6 +141,35 @@ def test_secrets_are_redacted_and_emit_never_raises(db):
     assert svc.emit("no-such-kind", "x", "y") is None
 
 
+def test_per_event_routes_channel_circuits_and_partial_delivery_are_independent(db):
+    email, webhook = FakeChannel(), FakeChannel()
+    webhook.name = "webhook"
+    svc, _ = service(
+        db,
+        channels=[email, webhook],
+        routes={"daily_summary": ["email"], "job_failure": ["webhook"], "opportunity": []},
+    )
+    assert svc.emit(EventKind.DAILY_SUMMARY, "Digest", "Read the report.")["channels"] == ["email"]
+    assert not webhook.sent
+    assert svc.emit(EventKind.OPPORTUNITY, "No route", "Stored only.")["status"] == "skipped"
+    webhook.fail = True
+    for _ in range(3):
+        assert svc.emit(EventKind.JOB_FAILURE, "Failure", "Check health.")["status"] == "failed"
+    assert svc.status()["channel_circuits"] == {"email": "closed", "webhook": "open"}
+    assert svc.emit(EventKind.DAILY_SUMMARY, "Digest", "Mail still works.")["channels"] == ["email"]
+    test = svc.emit(EventKind.TEST, "Test all", "Ignores event routes.")
+    assert test["status"] == "sent" and test["channels"] == ["email"]
+    assert "webhook" in test["reason"] and "circuit open" in test["reason"]
+
+
+def test_nested_details_are_redacted_before_generic_delivery_and_storage(db):
+    secret = "nested-webhook-secret-12345"
+    register_secrets([secret])
+    svc, channel = service(db)
+    out = svc.emit(EventKind.TEST, "Redaction", "Read.", details={"nested": [secret]})
+    assert secret not in str(out["details"]) and secret not in str(channel.sent[0].details)
+
+
 # -- what the system reports --------------------------------------------------------------
 
 

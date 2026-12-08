@@ -591,9 +591,24 @@ forbid this module from reaching brokers, the gateway or risk-control code.
   (`notifications` table, migration 0007) and routes it: disabled kinds and
   severities below the minimum are skipped, a de-duplication key sent within the
   window is suppressed, non-critical messages over the hourly cap are
-  suppressed, the rest go to the channels (SMTP e-mail; always the log) behind a
-  circuit breaker. Text is redacted of known secrets. Details:
+  suppressed, the rest go to the selected e-mail/webhook channels (always the
+  log). Each channel has an independent circuit; partial success preserves
+  the failed-channel reason. Text and nested details are redacted before
+  storage/delivery, and delivery decisions receive actor/reason audit events.
+  Versioned per-event routes live in the reviewed hot settings overlay;
+  webhook URL/auth/Pushover keys use the existing credential vault. Paper-only
+  webhook sends pin a freshly checked public DNS address while retaining the
+  original TLS hostname/Host. No redirects, ambient proxies, private or
+  translated/local targets; bounded responses and credential-free errors.
+  Native Slack/Discord/ntfy/Pushover payloads and generic JSON are supported. Details:
   [DASHBOARD.md](DASHBOARD.md#notifications).
+* Paper digests (`execution/digest.py`): stored-only run-scoped entry/exit
+  explanations, compact decision references, observed SPY intervals,
+  conservative current-order risk, labeled mode-wide alerts and no-write
+  next-session previews. Full checks/fills remain in the journal instead of
+  being copied into every report. Previews never freeze a future watchlist.
+  Historical protection is unknown rather than reconstructed from today's
+  orders. Daily reports persist the digest; weekly/monthly views reuse it.
 * Dashboard (`frontend/`): Next.js + TypeScript client of the API; the Next
   server forwards `/api/*` to the backend. It holds no logic the API does not
   enforce. Setup, reviewed paper settings/reset, pause/resume and risk controls

@@ -606,9 +606,12 @@ regressions are automated, not an external accessibility certification.
 
 Focused backend results: **122 passed, 1 PostgreSQL-only skip on SQLite** and
 **123 passed on PostgreSQL/Redis**, plus a related SQLite auth/security/setup/
-regime selection of **54 passed** (selections overlap). Full SQLite and
-PostgreSQL suites were started and are **pending** at this layer's publication;
-no new full-suite count is claimed yet. Frontend: **78 tests**, TypeScript and
+regime selection of **54 passed** (selections overlap). The full suites completed after layer-10
+publication: **1,293 passed, 15 skipped on SQLite** and **1,304 passed,
+4 skipped on PostgreSQL/Redis**, including replay/chaos cases. The PostgreSQL
+skips were three Compose-plugin checks and shellcheck unavailable in that
+command's environment; SQLite additionally skipped backend-specific cases.
+These counts apply to layer 10, not the later digest changes. Frontend: **78 tests**, TypeScript and
 production build passed; Ruff/format and diff checks passed.
 
 The production-build Playwright journey passed with **`--trace off`**: resumable
@@ -624,3 +627,40 @@ Remaining layers: digests/webhooks, opt-in model lifecycle, deployment/monitorin
 and final full-suite acceptance. Still **0 verified real paper trades**. No real
 Alpaca/SMTP/webhook delivery, deployed TLS, timed non-developer setup, profitability
 or external accessibility audit is claimed.
+
+### Plain-language digests and routed webhooks (delivery layer 11)
+
+Daily, weekly and monthly reports now explain entries/exits, linked scanner
+ranks/scores, sealed risk decision references and levels, rejected checks,
+observed account/SPY intervals, current recorded open risk, alerts/jobs and
+the provisional next-session watchlist. Reports offers readable text and
+exact JSON downloads. Full decision checks/orders remain in the journal;
+compact report references avoid copying entire portfolios repeatedly.
+Previews never freeze a future watchlist. Missing/synthetic benchmarks and
+unreconstructable historical protection remain explicit. Operational alerts
+are labeled separately from broker/run performance.
+
+Setup/Connections supports vault-encrypted Slack, Discord, ntfy, Pushover and
+generic JSON webhooks with expected-version replacement/removal and channel-specific
+tests. Reviewed hot settings route individual events to e-mail/webhook.
+Channels have independent failure circuits; partial delivery retains the
+successful names and failed-channel reason. Delivery decisions are audited
+with actor/reason; titles, body and nested details are redacted. Paper-run
+digest keys cannot suppress a different run's digest. Webhooks refuse live,
+redirects, proxies, private/metadata/mixed/translated DNS targets and pin
+public addresses with the original TLS hostname; errors do not echo URLs or
+remote response bodies.
+
+Focused worker/trading/delivery/architecture selection: **144 passed on SQLite
+and 144 on PostgreSQL/Redis**. The **two 60-session clean/combined-chaos replay cases passed**
+with digest generation enabled. Frontend **82 tests**, TypeScript and
+production build passed; the full production-browser setup/operator journey
+passed with `--trace off`. No new full-suite count is claimed for this layer.
+Layer-10 full-suite results are recorded above.
+
+Transport tests verify payloads, fresh DNS pinning, unsafe destinations,
+redirect/HTTP refusals, timeout secrecy and Pushover semantic rejection.
+UI tests verify secret input clearing, channel-specific acceptance and
+stale-download refusal. No real third-party webhook/SMTP acceptance or
+hosted CI was verified. Still **0 verified real paper trades**. Remaining:
+opt-in model lifecycle, deployment/monitoring and final full-suite acceptance.

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import date, timedelta
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from backend.core.calendar import TradingCalendar
 from backend.core.clock import Clock
@@ -151,8 +153,14 @@ class OperatorRecords:
                 }
             )
 
-    def decision_chain(self, trade_id: int, run_id: int | None = None) -> dict[str, Any] | None:
-        with self.db.session() as s:
+    def decision_chain(
+        self,
+        trade_id: int,
+        run_id: int | None = None,
+        *,
+        session: Session | None = None,
+    ) -> dict[str, Any] | None:
+        with self.db.session() if session is None else nullcontext(session) as s:
             run = self._run(s, run_id)
             trade = (
                 s.scalar(self._query(run).where(Trade.id == trade_id)) if run is not None else None

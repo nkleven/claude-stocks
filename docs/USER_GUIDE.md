@@ -102,9 +102,9 @@ The dashboard opens **Set up paper autopilot** at `/setup`. Its eight steps are:
    archived, not mixed into its baseline.
 4. **Data providers:** optionally save additional provider keys. Saved does not
    mean validated online; check data freshness once ingestion has run.
-5. **Notifications:** save e-mail settings and send a test, or explicitly skip.
-   A skipped or failed delivery is not reported as sent. Webhooks are a later
-   delivery layer; without e-mail, use the dashboard to check for failures.
+5. **Notifications:** save e-mail or webhook settings and send a test, or
+   explicitly skip. A skipped or failed channel is not reported as accepted.
+   Without external delivery, use the dashboard to check for failures.
 6. **Risk profile:** read the description and exact limits, review the proposed
    changes, then save. Limits cannot exceed the installation's ceilings.
 7. **Strategies:** review enabled strategies and their historical backtests.
@@ -583,11 +583,28 @@ an outage between them can leave a position without its stop and needs prompt
 review. A failed reset is not reported as completed, and retry after archival
 does not create another run. See [the reset incident runbook](RUNBOOK.md#11-paper-account-reset-is-unfinished).
 
-### Send a test e-mail (admin only)
+### Connect and test notification delivery (admin only)
 
-Click **Send a test notification**. The result reads either `Sent via email.`
-or `Not sent: ...` with the reason. If e-mail is not configured, see
-[DASHBOARD.md, Connecting e-mail](DASHBOARD.md#connecting-e-mail).
+In **Connections**, save e-mail or open **Webhook delivery** for Slack, Discord,
+an ntfy topic URL, Pushover or a generic JSON receiver. Supply a reason. The
+entire replacement, including optional authorization, is encrypted; secrets
+are never loaded back into the form. Use a destination you trust with account
+and trade summaries. Pushover needs its application token and user key; ntfy
+uses the topic URL and optional `Bearer ...` authorization. Never enter broker
+or SMTP credentials as webhook authorization.
+
+Only public HTTPS destinations on port 443 are supported. Redirects,
+localhost/private/metadata addresses and DNS changes to a private address are
+refused. Send a test and check its destination. "Accepted" means the service
+accepted the request, not that a person read it. Partial delivery names the
+successful channels and reports the failed channel separately.
+
+In **Settings → Notification routing**, choose channels per event and review
+the difference before saving. An unchecked channel receives nothing for that
+event; a selected but unconnected channel cannot deliver. Missing overrides
+retain all configured channels. Tests check every configured channel,
+regardless of event routing. Each channel has its own outage circuit, so a
+failed webhook cannot prevent working e-mail.
 
 ## 12. What the dashboard cannot do
 
@@ -599,7 +616,7 @@ The paper dashboard deliberately does not offer:
 | Change trading mode | Not available in the paper settings editor |
 | Discretionary buy/sell buttons or raised risk ceilings | Not available |
 | Same-account broker key rotation while positions are open | Not supported by the flat-account connection activation flow |
-| Unattended model promotion or external webhooks | Subsequent delivery layers, default-off promotion remains off |
+| Unattended model promotion | Subsequent delivery layer; default-off promotion remains off |
 
 ### Read and recover from the browser
 
@@ -623,11 +640,18 @@ freshness and failed jobs as well. Unknown never means healthy.
 
 **Reports** opens stored daily reports or a weekly/monthly summary for a
 selected period. The daily report appears after its scheduled post-close job.
-Download exact JSON for the evidence; richer plain-language emailed digests
-are the next delivery layer. **Paper validation** displays every criterion,
+Read or download the plain-language digest, or exact JSON for its evidence.
+It explains entries/exit reasons, linked scanner/risk decisions, rejected
+checks, alerts/jobs and the provisional next-session watchlist. SPY comparison
+uses matching observed account snapshots; missing or synthetic benchmarks
+are labeled. Current open risk uses the latest snapshot and working orders;
+historical working-order state is not invented. Daily digests are e-mailed
+after the report job; the last session of a week/month also sends that period's
+digest, subject to your routing and delivery limits. Short channel limits show
+a truncation notice pointing back to Reports. **Paper validation** displays every criterion,
 with honest missing-data/sample counts; simulator practice never counts.
 
-**Connections** lets an administrator replace encrypted provider or e-mail
+**Connections** lets an administrator replace encrypted provider, e-mail or webhook
 details and send a delivery test. Supply a reason; the worker reloads without
 a restart. Broker activation is more consequential: both old and new accounts
 must be flat, typed confirmation archives the old run and starts a new baseline.

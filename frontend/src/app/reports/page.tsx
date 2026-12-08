@@ -12,11 +12,20 @@ import type { Journal } from "@/lib/operator";
 interface StoredReport { session_date: string; updated_at: string; realized_pnl: number | null; orders: number }
 function Report({ path, name }: { path: string; name: string }) {
   const q = useApi<Record<string, Json>>(path, 60_000);
-  return <Panel title="Selected report" actions={<button disabled={!q.data || q.loading} onClick={() => {
+  const [evidence, setEvidence] = useState(false);
+  const digest = q.data?.operator_digest;
+  const lines = digest && typeof digest === "object" && !Array.isArray(digest) ? digest.lines : null;
+  const text = Array.isArray(lines) ? [
+    `Paper trading digest - ${name}`,
+    ...lines.filter((line): line is string => typeof line === "string"),
+    typeof q.data?.disclaimer === "string" ? q.data.disclaimer : "Paper results do not predict future returns or promise profit.",
+  ].join("\n\n") : "";
+  return <Panel title="Selected report" actions={<div className="row"><button disabled={!text || q.loading || !!q.error} onClick={() => downloadText(text, `${name}.txt`, "text/plain")}>Download digest</button><button disabled={!q.data || q.loading || !!q.error} onClick={() => {
     if (q.data) downloadText(JSON.stringify(q.data, null, 2), `${name}.json`, "application/json");
-  }}>Download exact JSON</button>}>
+  }}>Download exact JSON</button></div>}>
     <Loading error={q.error} loading={q.loading && !q.data} />
-    {q.data && <RecordFacts value={Object.fromEntries(Object.entries(q.data).filter(([key]) => key !== "disclaimer"))} />}
+    {Array.isArray(lines) && <section><h3>Operator digest</h3>{lines.filter((line): line is string => typeof line === "string").map((line, index) => <p key={index}>{line}</p>)}</section>}
+    {q.data && <details onToggle={(event) => setEvidence(event.currentTarget.open)}><summary>Exact recorded evidence</summary>{evidence && <RecordFacts value={Object.fromEntries(Object.entries(q.data).filter(([key]) => key !== "disclaimer"))} />}</details>}
   </Panel>;
 }
 export default function ReportsPage() {

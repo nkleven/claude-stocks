@@ -1,5 +1,7 @@
 "use client";
 
+import { WebhookSettings } from "@/components/WebhookSettings";
+
 import Link from "next/link";
 import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import { RISK_FIELDS, type Profile, type SettingsState } from "@/app/config/PaperSettings";
@@ -200,7 +202,7 @@ export function ProviderStep({ status, act, done, reload, reason = SETUP_REASON,
 export function NotificationStep({ status, act, done, reload, reason = SETUP_REASON, standalone = false }: Props) {
   const [message, setMessage] = useState<string>();
   return <div className="stack">
-    <p>Get reports and operational alerts by e-mail. Connection details stay encrypted. If you skip e-mail, events remain visible in the dashboard, but you will not learn about an outage from this channel.</p>
+    <p>Get reports and operational alerts by e-mail or webhook. Connection details stay encrypted. If you skip both, events remain visible in the dashboard, but this host cannot tell you about an outage externally.</p>
     <p className="muted small">Saving replaces the complete e-mail connection, including optional credentials. Existing secrets are never displayed or restored into this form.</p>
     <form className="stack" onSubmit={(e) => {
       const { get, form } = values(e);
@@ -225,14 +227,17 @@ export function NotificationStep({ status, act, done, reload, reason = SETUP_REA
       <Continue disabled={!status.vault_ready}>Save encrypted e-mail settings</Continue>
     </form>
     {message && <p role="status">{message}</p>}
+    <details><summary>Webhook delivery instead of, or alongside, e-mail</summary>
+      <WebhookSettings reason={reason} disabled={!status.writable || !status.vault_ready} onSaved={reload} />
+    </details>
     <div className="row">
       <button disabled={!status.notifications.email_configured} onClick={() => void act(async () => {
         setMessage(undefined);
         const result = await post<Notification>("/api/v1/notifications/test");
-        if (result.status !== "sent") throw new Error(`The test was not delivered: ${result.reason ?? result.status}. Check the mail settings and try again.`);
-        setMessage(`Test delivered through ${result.channels.join(", ")}. Check the recipient mailbox.`);
+        if (!result.channels.includes("email")) throw new Error(`The e-mail test was not delivered: ${result.reason ?? result.status}. Check the mail settings and try again.`);
+        setMessage(`Test accepted through ${result.channels.join(", ")}. Check the recipient mailbox.${result.reason ? ` Delivery issue: ${result.reason}` : ""}`);
       })}>Send test e-mail</button>
-      {!standalone && <><button className="primary" disabled={!status.notifications.email_configured} onClick={() => void act(() => done("notifications"))}>Continue with e-mail</button>
+      {!standalone && <><button className="primary" disabled={!status.notifications.channels.some((channel) => channel !== "log")} onClick={() => void act(() => done("notifications"))}>Continue with notifications</button>
       <button onClick={() => void act(() => done("notifications", true))}>Skip external notifications</button></>}
     </div>
   </div>;

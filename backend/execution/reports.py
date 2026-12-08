@@ -14,6 +14,7 @@ from sqlalchemy import select
 from backend.core.calendar import NY, TradingCalendar
 from backend.core.clock import Clock, ensure_utc
 from backend.core.config import LoadedTradingConfig
+from backend.core.provenance import json_document as json_safe
 from backend.database.models import AccountSnapshot, Order, RiskDecisionRecord, Trade
 from backend.database.repositories.paper_runs import RunScope, resolve_scope
 from backend.database.repositories.risk import RiskStateRepository
@@ -25,7 +26,7 @@ from backend.database.repositories.trading import (
     TradeRepository,
 )
 from backend.database.session import Database
-from backend.risk.service import json_safe
+from backend.execution.digest import PaperDigest
 
 DISCLAIMER = (
     "Paper trading uses simulated fills at the broker; results do not predict live "
@@ -197,6 +198,10 @@ class DailyReporter:
                 },
                 "disclaimer": DISCLAIMER,
             }
+        if self.mode == "paper" and scope is not None:
+            report["operator_digest"] = PaperDigest(
+                self.db, self.trading, self.clock, self.calendar, self.broker
+            ).build(session_date, session_date, scope, snaps, opened, closed)
         return json_safe(report)
 
     def generate(self, session_date: date, triggered_by: str = "system") -> dict[str, Any]:
@@ -212,7 +217,7 @@ class DailyReporter:
                 broker=(report.get("paper_run") or {}).get("broker") or "",
             )
             AuditRepository(s).record(
-                triggered_by,
+                "system" if triggered_by == "worker" else triggered_by,
                 "trading.daily_report",
                 now,
                 "daily_report",
@@ -222,6 +227,9 @@ class DailyReporter:
                     "mode": self.mode,
                     "broker": row.broker or None,
                     "paper_run_id": row.paper_run_id,
+                    "reason": "Generate the session's stored paper trading report."
+                    if self.mode == "paper"
+                    else "Generate the session's trading report.",
                 },
             )
         return report
@@ -372,8 +380,18 @@ class PeriodReporter:
                     "with_discrepancies": sum(1 for r in recs if r.discrepancies),
                 },
                 "emergency_procedures": emergencies,
+                "emergency_procedures_scope": "System-wide operational audit count, "
+                "not paper-run performance.",
                 "disclaimer": DISCLAIMER,
             }
+        if mode == "paper" and scope is not None:
+            report["operator_digest"] = PaperDigest(
+                self.daily.db,
+                self.daily.trading,
+                self.daily.clock,
+                self.daily.calendar,
+                self.daily.broker,
+            ).build(first, last, scope, snaps, opened, closed)
         return json_safe(report)
 
 
@@ -411,7 +429,16 @@ def period_summary_text(report: dict[str, Any]) -> str:
     ]
     for name, row in sorted(trades["by_strategy"].items()):
         lines.append(f"  {name}: {row['closed']} closed, {_money(row['realized_pnl'])}")
-    lines += ["", report["disclaimer"]]
+    rejected = report["risk_decisions"]["rejections_by_limit"]
+    if rejected:
+        lines.append(
+            "Rejected decisions by check: "
+            + ", ".join(
+                f"{(name or 'unrecorded').replace('_', ' ')}: {count}"
+                for name, count in rejected.items()
+            )
+        )
+    lines += ["", *(report.get("operator_digest") or {}).get("lines", []), "", report["disclaimer"]]
     return "\n".join(lines)
 
 
@@ -456,5 +483,13 @@ def summary_text(report: dict[str, Any]) -> str:
             f"  closed {t['symbol']} x{t['qty']} ({t.get('exit_reason')}): "
             + (_money(pnl) if pnl is not None else "no exit price")
         )
-    lines += ["", report["disclaimer"]]
+    if decisions["rejections_by_limit"]:
+        lines.append(
+            "Rejected decisions by check: "
+            + ", ".join(
+                f"{(name or 'unrecorded').replace('_', ' ')}: {count}"
+                for name, count in decisions["rejections_by_limit"].items()
+            )
+        )
+    lines += ["", *(report.get("operator_digest") or {}).get("lines", []), "", report["disclaimer"]]
     return "\n".join(lines)

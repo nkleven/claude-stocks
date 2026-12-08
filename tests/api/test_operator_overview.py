@@ -234,7 +234,7 @@ def test_incomplete_or_cancelling_stops_do_not_understate_open_position_risk(qty
         stop_price=95,
     )
     positions = [{"symbol": "AAA", "qty": 10, "market_price": 100, "avg_entry_price": 90}]
-    risk, unknown = OperatorOverview._open_risk(positions, [stop])
+    risk, unknown = OperatorOverview.open_risk(positions, [stop])
     assert risk == 1_000 and unknown == ["AAA"]
 
 
@@ -247,5 +247,5 @@ def test_uncertain_entry_submission_is_not_displayed_as_zero_risk():
         qty=10,
         filled_qty=0,
     )
-    risk, unknown = OperatorOverview._open_risk([], [pending])
+    risk, unknown = OperatorOverview.open_risk([], [pending])
     assert risk is None and unknown == ["AAA"]

@@ -54,6 +54,7 @@ EDITABLE = {
         "disabled_kinds",
         "dedup_minutes",
         "max_per_hour",
+        "routes",
     },
 }
 

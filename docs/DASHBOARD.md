@@ -155,8 +155,9 @@ dev toolchain. The lockfile pins every version.
 
 ## Notifications
 
-Operational events are recorded in the `notifications` table and, when e-mail
-is configured, sent by e-mail. Every event is also written to the log.
+Operational events are recorded in the `notifications` table and delivered
+through configured e-mail/webhook channels. Every decision is also audited;
+every event is logged without its secret connection details.
 
 | Kind | Default severity | Raised when |
 |---|---|---|
@@ -174,57 +175,62 @@ is configured, sent by e-mail. Every event is also written to the log.
 | `live_gate` | critical | live trading was authorized; warning when revoked |
 | `test` | info | `trading notify test` or the dashboard button |
 
-**Routing** (`notifications:` in `config/trading.yaml`), in order:
+**Routing** (**Settings → Notification routing**, over YAML defaults), in order:
 
 1. `enabled: false`, a kind in `disabled_kinds`, or below `min_severity` →
    stored as `skipped` (test messages ignore these filters).
-2. No delivery channel (SMTP not configured) → `skipped`.
+2. No configured channel selected by that event's route → `skipped`. A missing
+   override retains every configured channel; an empty selection delivers none.
 3. The same de-duplication key already sent within `dedup_minutes` →
    `suppressed` (e.g. one e-mail per broker outage, not one per minute).
 4. More than `max_per_hour` non-critical messages sent in the last hour →
    `suppressed`. Critical messages are never rate limited.
 5. Otherwise sent: `sent` if a channel accepted it, else `failed` with the error.
-   After 3 consecutive failures delivery pauses for 5 minutes (circuit breaker)
-   so a dead mail server does not slow the worker down.
+   Partial delivery retains successful channel names and the failed-channel
+   reason. After 3 consecutive failures that channel pauses for 5 minutes;
+   another healthy channel remains usable.
 
 Sending never raises into the caller: a notification problem cannot stop a
-trading cycle, a reconciliation or a kill switch. Titles and bodies are redacted
+trading cycle, a reconciliation or a kill switch. Titles, bodies and nested details are redacted
 of known secrets before they are stored or sent.
 
 ### Connecting e-mail
 
-Set in `.env` (any SMTP server or provider that offers SMTP):
+Use **Setup → Notifications** or **Connections → E-mail delivery**. Enter the
+SMTP host, TLS option/port, sender, recipients and, if required, both username
+and password. Save the complete encrypted replacement, then send a test.
+Plaintext is allowed only for a localhost relay. Saved vault values override
+legacy deployment defaults and hot-load without restarting.
 
-```
-SMTP_HOST=smtp.example.com
-SMTP_PORT=587
-SMTP_SECURITY=starttls        # starttls (587) | ssl (465) | none (localhost relay only)
-SMTP_USERNAME=...             # both or neither
-SMTP_PASSWORD=...
-SMTP_FROM=ats@example.com
-NOTIFY_EMAIL_TO=ops@example.com, you@example.com
-```
+### Connecting a webhook
 
-Invalid combinations stop the process at startup (no sender or recipients, a
-malformed address, plaintext to a remote server, a username without a password).
-The password is a `SecretStr`, redacted from logs. Then:
+Open **Webhook delivery** in the same notification form. The URL itself is a
+secret. Choose Slack incoming webhook, Discord incoming webhook, ntfy topic
+(plain text), Pushover (application token/user key), or generic JSON containing
+`kind`, `severity`, `mode`, `title`, `body` and `details`. Optional authorization
+is a complete header value, for example `Bearer ...`. Only use destination-
+specific credentials, never broker/provider/SMTP keys.
 
-```bash
-trading notify status         # settings, channels, circuit state
-trading notify test           # sends a test message; exit code 1 unless sent
-trading notify list --status failed
-```
+The receiver gets account/trade summaries: choose a trusted destination.
+Only public HTTPS on port 443 is supported. Every delivery rechecks all DNS
+results and pins the chosen address with the original TLS hostname; redirects,
+ambient proxies and local/private/metadata/translated addresses are refused.
+Native message-size limits show a truncation notice; full digests remain in
+Reports. Discord mentions are disabled. Sending is paper-only.
 
 API: `GET /api/v1/notifications` (viewer; filters `kind`, `status`,
 `severity`), `GET /api/v1/notifications/status` (viewer),
 `POST /api/v1/notifications/test` (admin).
+`GET /api/v1/notifications/webhook` returns only version/configuration/format;
+admin-only `POST` replaces or clears the vault connection with actor, reason
+and expected version. Status includes per-process channel circuits and routes.
 
 ### Limitations
 
-- Delivery to a real SMTP server has not been tested from this environment
-  (outbound mail is blocked); the e-mail channel is tested against a fake SMTP
-  client. Run `trading notify test` after configuring it.
-- E-mail is the only delivery channel. Messages are plain text.
-- "Sent" means the SMTP server accepted the message, not that it arrived.
+- Real SMTP and native webhook delivery have not been verified here. Tests use
+  fake SMTP and pinned mock HTTP transports, including refusals and redaction.
+  Use the browser test buttons after configuring your destinations.
+- "Sent" means at least one service accepted the message, not human receipt.
+  Check channel names and the reason for partial failures.
 - Notifications are emitted by the process that observed the event; with the
   worker and the API both running, each records its own events.

@@ -55,9 +55,9 @@ open http://127.0.0.1:3000          # dashboard (API docs: http://127.0.0.1:8000
 
 Sign in as `admin` / `ChangeMe-Admin-1!`. The resumable **/setup** wizard walks
 through a new password, optional MFA with recovery codes, an Alpaca **paper**
-connection, optional providers and e-mail, a risk profile and reviewed strategy
+connection, optional providers and e-mail/webhooks, a risk profile and reviewed strategy
 choices. Press **Start autopilot** after reviewing the account and limits.
-Broker/provider/SMTP secrets are encrypted in the existing vault, not written to
+Broker/provider/SMTP/webhook secrets are encrypted in the existing vault, not written to
 YAML. API and worker must share the same persistent vault key; see
 [first sign-in](docs/SETUP.md#first-sign-in-the-default-administrator) and the
 [dashboard user guide](docs/USER_GUIDE.md).
@@ -69,6 +69,10 @@ the worker adopts saved connections without a restart. Missing keys leave it
 healthy and waiting, never silently using simulation. Incomplete setup blocks
 entries, not protective exits. Stored, fresh market data is still required;
 starting the worker is not evidence of profitability.
+After each session, **Reports** explains its trades, risk decisions, benchmark
+gaps and provisional next watchlist. Deliver daily/weekly/monthly digests by
+e-mail or Slack/Discord/ntfy/Pushover/generic webhook, with reviewed per-event
+channel routing in **Settings**. Test each destination in **Connections**.
 The authenticated `/api/v1/autopilot` API reports its schedule and supports
 trader pause/resume without changing risk halts or the kill switch.
 Browser sign-in uses Secure httpOnly cookies and session-bound CSRF checks,

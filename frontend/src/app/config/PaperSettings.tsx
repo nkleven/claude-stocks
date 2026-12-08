@@ -33,6 +33,7 @@ interface Config {
   strategies: Record<string, { enabled: boolean }>;
   notifications: {
     enabled: boolean; min_severity: string; disabled_kinds: string[]; dedup_minutes: number; max_per_hour: number;
+    routes?: Record<string, ("email" | "webhook")[]>;
   };
 }
 export interface SettingsState {
@@ -73,6 +74,7 @@ function patch(config: Config) {
       enabled: config.notifications.enabled, min_severity: config.notifications.min_severity,
       disabled_kinds: config.notifications.disabled_kinds,
       dedup_minutes: config.notifications.dedup_minutes, max_per_hour: config.notifications.max_per_hour,
+      routes: config.notifications.routes ?? {},
     },
   };
 }
@@ -205,6 +207,13 @@ export function SettingsEditor({ state, profiles, saved, reload }: {
             <label>Non-critical messages per hour<input type="number" required min={1} max={1000} value={draft.notifications.max_per_hour} onChange={(e) => change({ ...draft, notifications: { ...draft.notifications, max_per_hour: e.target.valueAsNumber } })} /></label>
           </div>
           <details><summary>Events to deliver</summary>{state.notification_kinds.map((kind) => <label className="row" key={kind}><input type="checkbox" checked={!draft.notifications.disabled_kinds.includes(kind)} onChange={(e) => change({ ...draft, notifications: { ...draft.notifications, disabled_kinds: e.target.checked ? draft.notifications.disabled_kinds.filter((value) => value !== kind) : [...draft.notifications.disabled_kinds, kind] } })} />{kind.replaceAll("_", " ")}</label>)}</details>
+          <details><summary>Destination channels per event</summary>
+            <p>Unchecked channels receive nothing for that event. A selected channel must also be connected. Test messages check every configured channel, regardless of these routes.</p>
+            {state.notification_kinds.map((kind) => <div key={kind}><strong>{kind.replaceAll("_", " ")}</strong><div className="row">{(["email", "webhook"] as const).map((channel) => {
+              const selected = draft.notifications.routes?.[kind] ?? ["email", "webhook"];
+              return <label className="row" key={channel}><input type="checkbox" aria-label={`Send ${kind.replaceAll("_", " ")} via ${channel}`} checked={selected.includes(channel)} onChange={(event) => change({ ...draft, notifications: { ...draft.notifications, routes: { ...draft.notifications.routes, [kind]: event.target.checked ? [...selected, channel] : selected.filter((item) => item !== channel) } } })} />{channel === "email" ? "E-mail" : "Webhook"}</label>;
+            })}</div></div>)}
+          </details>
           <p className="small muted">Channel destinations and credentials are managed separately, never in this settings payload.</p>
         </Panel>
         <Panel title="Review and save">

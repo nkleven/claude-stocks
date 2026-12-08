@@ -214,6 +214,7 @@ def test_strategy_code_cannot_reach_a_broker_or_the_risk_controls():
         "backend.execution.overview",
         "backend.execution.operator_records",
         "backend.execution.operator_health",
+        "backend.execution.digest",
     ],
 )
 def test_operator_projections_cannot_trade_or_modify_database_or_risk(module):
@@ -239,6 +240,33 @@ def test_operator_projections_cannot_trade_or_modify_database_or_risk(module):
         "delete",
         "commit",
         "record",
+    } & set(calls(module))
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "backend.notifications.channels",
+        "backend.notifications.outbound",
+        "backend.notifications.service",
+    ],
+)
+def test_notification_delivery_has_no_trading_or_model_authority(module):
+    forbidden = (
+        "backend.brokerages",
+        "backend.execution",
+        "backend.risk",
+        "backend.ai",
+        "backend.settings",
+        "backend.database.repositories.risk",
+    )
+    assert not {dep for dep in closure(module) if in_package(dep, *forbidden)}
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
     } & set(calls(module))
 
 

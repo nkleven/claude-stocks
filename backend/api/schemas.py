@@ -1311,3 +1311,5 @@ class NotificationStatusOut(BaseModel):
     dedup_minutes: int
     max_per_hour: int
     circuit: str
+    channel_circuits: dict[str, str] = Field(default_factory=dict)
+    routes: dict[str, list[str]] = Field(default_factory=dict)

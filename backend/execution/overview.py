@@ -125,7 +125,7 @@ class OperatorOverview:
             )
             if first is not None and daily:
                 points = [first, *[point for point in daily if point.id != first.id]]
-                chart, synthetic = self._curve(s, points)
+                chart, synthetic = self.equity_curve(s, points)
                 last = daily[-1]
                 rec = s.scalar(
                     select(Reconciliation)
@@ -157,7 +157,7 @@ class OperatorOverview:
                         )
                     )
                 }
-                risk, unknown = self._open_risk(
+                risk, unknown = self.open_risk(
                     rec.positions if rec else None, orders, reference_prices
                 )
                 budget = last.equity * cfg.risk.max_portfolio_risk_pct
@@ -229,7 +229,9 @@ class OperatorOverview:
             result["activity"] = self._activity(s, run, max(start, run.started_at), now)
             return json_safe(result)
 
-    def _curve(self, s, snapshots: list[AccountSnapshot]) -> tuple[list[dict[str, Any]], bool]:
+    def equity_curve(
+        self, s, snapshots: list[AccountSnapshot]
+    ) -> tuple[list[dict[str, Any]], bool]:
         first = snapshots[0]
         baseline_day = self.calendar.last_completed_session(first.ts)
         bars = list(
@@ -276,7 +278,7 @@ class OperatorOverview:
         return curve, is_synthetic({bar.provider: 1 for bar in bars})
 
     @staticmethod
-    def _open_risk(
+    def open_risk(
         positions: list[dict[str, Any]] | None,
         orders: list[Order],
         reference_prices: dict[int, float] | None = None,

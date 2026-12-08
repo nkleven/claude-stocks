@@ -42,7 +42,7 @@ from backend.execution.reports import DailyReporter, PeriodReporter
 from backend.execution.service import TradingService
 from backend.execution.validation import PaperValidation
 from backend.execution.watchlist import PaperWatchlists
-from backend.notifications.channels import EmailChannel
+from backend.notifications.channels import EmailChannel, WebhookChannel
 from backend.notifications.service import NotificationService
 from backend.regime.service import RegimeService
 from backend.risk.service import RiskService
@@ -193,7 +193,14 @@ class AppContainer:
             trading.config.notifications,
             clock,
             account_mode,
-            [c for c in (EmailChannel.from_settings(settings),) if c is not None],
+            [
+                c
+                for c in (
+                    EmailChannel.from_settings(settings),
+                    WebhookChannel.from_snapshot(credential_snapshot),
+                )
+                if c is not None
+            ],
         )
         risk = RiskService(db, trading, clock, calendar, account_mode, events=notifications)
         if ai is None:

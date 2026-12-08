@@ -53,6 +53,7 @@ class PlatformCredentials:
         public = {
             "broker": {"alpaca", "simulated"},
             "security": {"starttls", "ssl", "none"},
+            "format": {"generic", "slack", "discord", "ntfy", "pushover"},
         }
         register_secrets(
             value for name, value in values.items() if value not in public.get(name, set())

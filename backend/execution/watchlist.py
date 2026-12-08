@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import date
 from typing import Any
 
@@ -204,6 +205,19 @@ class PaperWatchlists:
             },
             "created_at": self.clock.now(),
         }
+
+    def preview(self, day: date, *, session: Session | None = None) -> dict[str, Any]:
+        if self.mode != "paper":
+            raise RiskControlStateError("Automatic session watchlists are paper-only.")
+        if not self.calendar.is_session(day):
+            raise ValueError("A watchlist requires a trading session.")
+        with self.db.session() if session is None else nullcontext(session) as s:
+            row = s.scalar(select(SessionWatchlist).where(SessionWatchlist.session_date == day))
+            return json_document(
+                {**watchlist_dict(row), "frozen": True}
+                if row is not None
+                else {**self._select(s, day), "frozen": False}
+            )
 
     def snapshot(self, day: date) -> dict[str, Any]:
         if self.mode != "paper":
