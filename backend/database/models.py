@@ -240,6 +240,11 @@ class User(Base):
     # Incremented to revoke every token issued before (logout everywhere, password
     # change, MFA reset).
     token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # Set on the bootstrap admin (documented default password) and cleared when the
+    # user picks their own: until then the account can only change its password.
+    must_change_password: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false()
+    )
 
 
 class AuditEvent(Base):

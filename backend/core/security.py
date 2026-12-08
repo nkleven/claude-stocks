@@ -17,6 +17,12 @@ from backend.core.errors import AuthenticationError
 MIN_PASSWORD_LENGTH = 12
 TOKEN_ISSUER = "ai-trading-system"  # noqa: S105 - JWT issuer claim, not a secret
 
+# The bootstrap administrator created by `trading init-db` on an empty database.
+# The password is public (docs/SETUP.md); the account can do nothing but change
+# it until the first login sets a new one, and the default is never accepted again.
+DEFAULT_ADMIN_USERNAME = "admin"
+DEFAULT_ADMIN_PASSWORD = "ChangeMe-Admin-1!"  # noqa: S105 - documented one-time default
+
 _hasher = PasswordHasher()
 
 

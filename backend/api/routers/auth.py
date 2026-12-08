@@ -5,11 +5,18 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 
-from backend.api.deps import CurrentUser, get_container, get_current_user, require_admin
+from backend.api.deps import (
+    CurrentUser,
+    get_container,
+    get_current_user,
+    get_user_pending_password_change,
+    require_admin,
+)
 from backend.api.schemas import (
     MfaCode,
     MfaDisable,
     MfaSetupOut,
+    PasswordChange,
     TokenResponse,
     UserCreate,
     UserOut,
@@ -19,6 +26,7 @@ from backend.container import AppContainer
 from backend.core import totp
 from backend.core.enums import Role
 from backend.core.security import (
+    DEFAULT_ADMIN_PASSWORD,
     create_access_token,
     hash_password,
     needs_rehash,
@@ -138,10 +146,24 @@ def login(
         role = Role(user.role)
         mfa = bool(user.mfa_enabled)
         version = user.token_version
-        audit.record(user.username, "auth.login", now, "user", user.username, {"mfa": mfa})
+        must_change = bool(user.must_change_password)
+        audit.record(
+            user.username,
+            "auth.login",
+            now,
+            "user",
+            user.username,
+            {"mfa": mfa, "password_change_required": must_change},
+        )
     throttle.succeeded(form.username)
+    return _issue_token(container, user.username, role, version, mfa, must_change)
+
+
+def _issue_token(
+    container: AppContainer, username: str, role: Role, version: int, mfa: bool, must_change: bool
+) -> TokenResponse:
     token, claims = create_access_token(
-        user.username,
+        username,
         role,
         container.settings.effective_jwt_secret(),
         container.settings.access_token_minutes,
@@ -150,7 +172,61 @@ def login(
         version=version,
         mfa=mfa,
     )
-    return TokenResponse(access_token=token, expires_at=claims.expires_at, role=role, mfa=mfa)
+    return TokenResponse(
+        access_token=token,
+        expires_at=claims.expires_at,
+        role=role,
+        mfa=mfa,
+        password_change_required=must_change,
+    )
+
+
+@router.post("/auth/password", response_model=TokenResponse)
+def change_password(
+    body: PasswordChange,
+    user: CurrentUser = Depends(get_user_pending_password_change),
+    container: AppContainer = Depends(get_container),
+) -> TokenResponse:
+    """Change your own password (required after signing in with the default one).
+    Every token issued before is revoked; the answer carries a new one."""
+    now = container.clock.now()
+    with container.db.session() as s:
+        row = UserRepository(s).get(user.username)
+        audit = AuditRepository(s)
+        if row.failed_login_count >= MAX_FAILED_LOGINS:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "account is locked")
+        if not verify_password(body.current_password, row.password_hash):
+            # Counts toward the lockout like a failed login.
+            row.failed_login_count += 1
+            audit.record(
+                user.username,
+                "auth.password_change_refused",
+                now,
+                "user",
+                user.username,
+                {"reason": "bad_password", "failed_count": row.failed_login_count},
+            )
+            s.commit()
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "current password is incorrect")
+        problem = None
+        if body.new_password == body.current_password:
+            problem = "the new password must differ from the current one"
+        elif body.new_password == DEFAULT_ADMIN_PASSWORD:
+            problem = "the documented default password cannot be used"
+        else:
+            try:
+                validate_password_strength(body.new_password)
+            except ValueError as exc:
+                problem = str(exc)
+        if problem is not None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problem)
+        row.password_hash = hash_password(body.new_password)
+        row.must_change_password = False
+        row.failed_login_count = 0
+        row.token_version += 1
+        role, version = Role(row.role), row.token_version
+        audit.record(user.username, "auth.password_changed", now, "user", user.username)
+    return _issue_token(container, user.username, role, version, user.mfa, False)
 
 
 MFA_PURPOSE = "mfa:{username}"
@@ -245,7 +321,7 @@ def mfa_disable(
 
 @router.post("/auth/logout-all", status_code=status.HTTP_204_NO_CONTENT)
 def logout_all(
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(get_user_pending_password_change),
     container: AppContainer = Depends(get_container),
 ) -> None:
     """Revoke every token this user holds (including the one making the call)."""
@@ -257,7 +333,7 @@ def logout_all(
 
 @router.get("/auth/me", response_model=UserOut)
 def me(
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(get_user_pending_password_change),
     container: AppContainer = Depends(get_container),
 ):
     with container.db.session() as s:

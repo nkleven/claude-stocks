@@ -29,7 +29,10 @@ or a live authorization. Live authorization stays in the CLI/API
 (`trading live authorize`), and live orders still need the live settings at
 startup ([EXECUTION.md](EXECUTION.md#live-trading)).
 
-**Sign-in.** Users are the backend's users (`trading create-user`). The access
+**Sign-in.** Users are the backend's users. A new install has one, the default
+administrator ([SETUP.md](SETUP.md#first-sign-in-the-default-administrator)),
+whose first sign-in goes straight to **Choose a new password**; nothing else opens
+until it is changed. **Change password** in the header changes your own. The access
 token is kept in the tab's `sessionStorage` (gone when the tab closes) and sent
 only as an `Authorization` header; a 401 signs the user out.
 

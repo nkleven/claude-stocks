@@ -40,22 +40,37 @@ export function Shell({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [ready, setReady] = useState(false);
   const isLogin = path === "/login";
+  const isChangePassword = path === "/change-password";
 
   useEffect(() => {
     const s = getSession();
     setSession(s);
     setReady(true);
     if (!s && !isLogin) router.replace("/login");
+    // A default/one-time password must be replaced before anything else.
+    else if (s?.mustChangePassword && !isLogin && !isChangePassword) router.replace("/change-password");
     const out = () => {
       setSession(null);
       router.replace("/login");
     };
+    const mustChange = () => router.replace("/change-password");
     window.addEventListener("ats:signed-out", out);
-    return () => window.removeEventListener("ats:signed-out", out);
-  }, [isLogin, router]);
+    window.addEventListener("ats:password-change-required", mustChange);
+    return () => {
+      window.removeEventListener("ats:signed-out", out);
+      window.removeEventListener("ats:password-change-required", mustChange);
+    };
+  }, [isLogin, isChangePassword, router]);
 
   if (isLogin) return <main>{children}</main>;
   if (!ready || !session) return <main><p className="muted">Loading…</p></main>;
+  if (isChangePassword || session.mustChangePassword) {
+    return (
+      <SessionContext.Provider value={session}>
+        <main>{isChangePassword ? children : <p className="muted">Loading…</p>}</main>
+      </SessionContext.Provider>
+    );
+  }
 
   return (
     <SessionContext.Provider value={session}>
@@ -73,6 +88,7 @@ export function Shell({ children }: { children: ReactNode }) {
           <div className="user">
             <ModeBadge />
             <span className="muted small">{session.username} · {session.role}</span>
+            <Link href="/change-password" className="small">Change password</Link>
             <button
               onClick={() => {
                 clearSession();

@@ -17,9 +17,11 @@ cp .env.example .env
 python -c "import secrets; print(secrets.token_urlsafe(48))"   # run once per secret
 
 docker compose --env-file .env -f docker/docker-compose.yml up -d --build
-docker compose --env-file .env -f docker/docker-compose.yml run --rm api create-user admin --role admin
 curl http://127.0.0.1:8000/ready
 ```
+
+Then open the dashboard at http://127.0.0.1:3000 and sign in as the default
+administrator ([First sign-in](#first-sign-in-the-default-administrator)).
 
 The stack runs PostgreSQL, Redis, a one-shot `migrate` service and the API (bound to
 `127.0.0.1:8000`; put a TLS reverse proxy in front for remote access). The image runs
@@ -45,8 +47,7 @@ sudo -u postgres psql -c "CREATE USER trading WITH PASSWORD 'trading';"
 sudo -u postgres createdb -O trading trading
 
 cp .env.example .env              # adjust DATABASE_URL / REDIS_URL, add provider keys
-trading init-db                   # apply migrations
-trading create-user admin --role admin
+trading init-db                   # apply migrations; creates the default administrator
 trading config-check
 trading serve                     # http://127.0.0.1:8000/docs
 
@@ -57,6 +58,35 @@ cd frontend && npm ci && npm run build && npm start   # http://127.0.0.1:3000
 Dashboard pages, its controls and e-mail notifications (`SMTP_*`,
 `NOTIFY_EMAIL_TO`, `notifications:` in `config/trading.yaml`):
 [DASHBOARD.md](DASHBOARD.md).
+
+## First sign-in: the default administrator
+
+On a database with no users, `trading init-db` (the `migrate` service in Docker)
+creates one administrator with a fixed, documented password:
+
+| Username | Password |
+|---|---|
+| `admin` | `ChangeMe-Admin-1!` |
+
+The first sign-in with it must choose a new password: the dashboard opens
+**Choose a new password**, and the API answers every request except
+`POST /api/v1/auth/password`, `GET /api/v1/auth/me` and
+`POST /api/v1/auth/logout-all` with 403 `password_change_required` until it is
+changed. The new password follows the usual rules (below) and can never be the
+default again; changing it signs out every other session of the account.
+
+```bash
+# the same through the API
+curl -s -X POST http://127.0.0.1:8000/api/v1/auth/token   --data-urlencode username=admin --data-urlencode 'password=ChangeMe-Admin-1!'
+curl -s -X POST http://127.0.0.1:8000/api/v1/auth/password   -H "Authorization: Bearer <token>" -H "Content-Type: application/json"   -d '{"current_password": "ChangeMe-Admin-1!", "new_password": "<your new password>"}'
+```
+
+Anyone who reaches the API before you can sign in with the default and choose
+the password themselves, so change it straight after the first start, before the
+service is reachable by anyone else. `init-db` never touches an existing user
+base: on a database that already has users, nothing is created or reset. Any
+user can change their own password later from **Change password** in the
+dashboard header.
 
 ## Configuration
 
@@ -129,7 +159,8 @@ step, with upgrades, restores and incident procedures: [RUNBOOKS.md](RUNBOOKS.md
 | `trader` | viewer + start ingestion, signal-generation and backtest jobs, dry-run risk evaluations, turn the kill switch **on** (later: paper trading control) |
 | `admin` | trader + users, audit log, unlock accounts, turn the kill switch **off**, reset a trading halt (later: live authorization, model promotion) |
 
-Create the first admin with the CLI; further users through `POST /api/v1/users`.
+The first admin is the default administrator ([First sign-in](#first-sign-in-the-default-administrator));
+create further users through `POST /api/v1/users` or `trading create-user NAME --role ROLE`.
 Passwords need 12+ characters from at least three character classes and are stored as
 Argon2id hashes. Ten consecutive failed logins lock an account until an admin calls
 `POST /api/v1/users/{username}/unlock`. Tokens expire after `ACCESS_TOKEN_MINUTES`.
@@ -166,6 +197,7 @@ Interactive documentation: `/docs` (OpenAPI). Authenticate with
 | `POST /api/v1/risk/kill-switch/deactivate`, `/risk/halt/reset` | admin | allow trading again (`{"reason": ..., "confirm": true}`) |
 | `POST /api/v1/risk/evaluate` | trader | dry-run risk decision with every check, stored; places nothing |
 | `GET /api/v1/risk/decisions`, `/risk/decisions/{id}` | viewer | stored risk decisions |
+| `POST /api/v1/auth/password` | any signed-in user | change your own password (`current_password`, `new_password`); returns a new token and revokes the others |
 | `GET/POST /api/v1/users`, `POST /users/{u}/unlock` | admin | user management |
 | `GET /api/v1/audit` | admin | audit log |
 
@@ -306,6 +338,7 @@ paths. They are not market data and are never written outside test databases.
 
 | Symptom | Cause / fix |
 |---|---|
+| 403 `password_change_required` | the account signed in with the default password; change it first ([First sign-in](#first-sign-in-the-default-administrator)) |
 | `provider 'x' is routed for bars but is not configured` | the key for that provider is missing; add it or change `data.routing` |
 | `JWT_SECRET of at least 32 characters is required in production` | set `JWT_SECRET` |
 | `TRADING_MODE=live requires ...` | intended: see the live-trading gate above |

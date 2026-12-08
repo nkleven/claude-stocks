@@ -374,12 +374,14 @@ certificate is issued.
 
 ## 10. Create users and turn on MFA
 
-Create two accounts. You type each password at the prompt: 12 or more
-characters, from at least three character classes.
+The first start created one administrator, `admin`, with the documented default
+password `ChangeMe-Admin-1!`. **Do this straight away**, because until you do,
+anyone who reaches the site can sign in with it: open the dashboard, sign in as
+`admin` with that password, and choose a new one when asked (12 or more
+characters, from at least three character classes). Nothing else works for that
+account until you have.
 
-```bash
-ats run --rm api create-user admin --role admin
-```
+Then create your everyday account; you type its password at the prompt:
 
 ```bash
 ats run --rm api create-user me --role trader

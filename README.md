@@ -50,9 +50,11 @@ No market data is bundled. Connect providers with your own API keys
 ```bash
 cp .env.example .env    # set POSTGRES_PASSWORD, JWT_SECRET, MODEL_SIGNING_KEY, provider keys
 docker compose --env-file .env -f docker/docker-compose.yml up -d --build
-docker compose --env-file .env -f docker/docker-compose.yml run --rm api create-user admin --role admin
 open http://127.0.0.1:3000          # dashboard (API docs: http://127.0.0.1:8000/docs)
 ```
+
+Sign in as `admin` / `ChangeMe-Admin-1!` and choose a new password when asked
+([first sign-in](docs/SETUP.md#first-sign-in-the-default-administrator)).
 
 Local development, configuration, the live-trading gate, API overview and operations:
 [docs/SETUP.md](docs/SETUP.md).
