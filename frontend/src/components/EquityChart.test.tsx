@@ -56,4 +56,11 @@ describe("EquityChart", () => {
     rerender(<EquityChart points={points} />);
     expect(observe).toHaveBeenCalledOnce();
   });
+  it("renders a fresh flat account despite floating-point SPY normalization differences", () => {
+    render(<EquityChart compare points={[{
+      ts: points[0].ts, equity: 100_000, benchmark_equity: 100_000.00000000001,
+    }]} />);
+    expect(screen.getByRole("img").textContent).toContain("$100,000.00");
+    expect(screen.getByTestId("benchmark-line").getAttribute("d")).not.toMatch(/NaN|Infinity/);
+  });
 });

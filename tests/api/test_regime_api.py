@@ -28,3 +28,24 @@ def test_regime_api(client, container, calendar):
     assert fc["available"] is False and fc["best_horizon"] is None
     assert [h["horizon"] for h in fc["horizons"]] == [2, 5, 10]
     assert all(h["probability_up"] is None and not h["complete"] for h in fc["horizons"])
+
+
+def test_current_regime_distinguishes_a_disabled_gate_from_its_classification_rule(
+    client, container
+):
+    viewer = token(client, "viewer")
+    response = client.get("/api/v1/regime/current", headers=viewer).json()
+    assert response["policy_enabled"]
+    assert response["effective_policy"] == response["policy"]
+    container.regime.config = container.regime.config.model_copy(
+        update={"regime": container.regime.config.regime.model_copy(update={"enabled": False})}
+    )
+    container.trading = container.trading.model_copy(update={"config": container.regime.config})
+    response = client.get("/api/v1/regime/current", headers=viewer).json()
+    assert not response["policy_enabled"]
+    assert response["policy"]["allow_new_entries"] is False
+    assert response["effective_policy"] == {
+        "allow_new_entries": True,
+        "exposure_multiplier": 1.0,
+        "exit_positions": False,
+    }

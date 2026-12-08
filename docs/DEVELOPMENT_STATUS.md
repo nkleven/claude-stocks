@@ -584,3 +584,43 @@ Remaining layers: other dashboard pages/UX and hosted end-to-end coverage,
 digests/webhooks, opt-in model lifecycle, deployment/monitoring. Still **0
 verified real paper trades**. No timed non-developer setup, real e-mail/webhook,
 deployed TLS, profitability or hosted-CI acceptance is claimed here.
+
+### Operator pages, safe controls and browser acceptance (delivery layer 10)
+
+Added positions with recorded working-stop evidence, price-threshold mini charts,
+run-scoped searchable journal/CSV and full scanner/signal/risk/order/fill/exit
+chains. Added effective regime policy/history, all validation criteria, shared
+leader/provider/reconciliation/data health, reports with explicit archive scope,
+read-only audit filters, user invitations/unlock/reasoned role changes, reusable
+encrypted connections and account MFA/recovery-code management. Strategy controls
+show separate paper/simulator evidence and human-only bench restoration.
+Settings and destructive controls use reviewed versions or typed confirmations.
+Read models have architecture boundaries and do not call brokers or write records.
+Concurrent administrator demotions retain an active admin and revoke changed-role
+sessions. No schema, live-gate or sealed risk-approval change was needed.
+
+Navigation, light/dark/device themes, term explanations, glossary and recovery
+help work at phone width. Fixed a production-only near-flat chart tick loop and
+a light-theme warning token below AA text contrast. Token contrast and chart
+regressions are automated, not an external accessibility certification.
+
+Focused backend results: **122 passed, 1 PostgreSQL-only skip on SQLite** and
+**123 passed on PostgreSQL/Redis**, plus a related SQLite auth/security/setup/
+regime selection of **54 passed** (selections overlap). Full SQLite and
+PostgreSQL suites were started and are **pending** at this layer's publication;
+no new full-suite count is claimed yet. Frontend: **78 tests**, TypeScript and
+production build passed; Ruff/format and diff checks passed.
+
+The production-build Playwright journey passed with **`--trace off`**: resumable
+fresh setup, real sealed-risk simulated cycle and duplicate suppression, journal
+and confirmed protection, pause/resume, actual invitations/role change/unlock,
+strategy changes, all operator pages, 320/375px layouts, themes, typed kill-switch
+deactivation review, secure cookies and no token storage or browser errors.
+Advisory signal output and stored prices are explicit synthetic fixtures; the
+risk engine, execution and reconciliation are real. CI now runs this harness,
+but hosted execution is not yet verified.
+
+Remaining layers: digests/webhooks, opt-in model lifecycle, deployment/monitoring
+and final full-suite acceptance. Still **0 verified real paper trades**. No real
+Alpaca/SMTP/webhook delivery, deployed TLS, timed non-developer setup, profitability
+or external accessibility audit is claimed.

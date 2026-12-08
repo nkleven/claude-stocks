@@ -8,15 +8,20 @@ import type { SetupStatus } from "@/lib/setup";
 import { useApi } from "@/lib/useApi";
 import { Badge } from "./ui";
 import { LiveUpdates } from "./LiveUpdates";
+import { ThemePicker } from "./ThemePicker";
 
 const NAV = [
   ["/", "Autopilot"],
-  ["/scanner", "Daily scanner"],
-  ["/ai", "AI analysis"],
-  ["/activity", "Trading activity"],
+  ["/positions", "Positions"],
+  ["/journal", "Journal"],
   ["/strategies", "Strategies"],
   ["/risk", "Risk"],
-  ["/config", "Settings"],
+] as const;
+const MORE = [
+  ["/regime", "Market regime"], ["/validation", "Paper validation"],
+  ["/scanner", "Daily scanner"], ["/ai", "AI analysis"], ["/activity", "Trading activity"],
+  ["/reports", "Reports"], ["/health", "System health"], ["/config", "Settings"],
+  ["/glossary", "Glossary"], ["/help", "Help"],
 ] as const;
 
 const SessionContext = createContext<Session | null>(null);
@@ -116,12 +121,20 @@ export function Shell({ children }: { children: ReactNode }) {
                 {label}
               </Link>
             ))}
+            <details className="nav-more"><summary>More pages</summary><div className="nav-menu">
+              {[...MORE, ...(isAdmin(session.role) ? [["/connections", "Connections"], ["/users", "Users"], ["/audit", "Audit log"]] : [])].map(([href, label]) => (
+                <Link key={href} href={href} aria-current={path === href ? "page" : undefined} onClick={(event) => {
+                  const details = event.currentTarget.closest("details"); if (details) details.open = false;
+                }}>{label}</Link>
+              ))}
+            </div></details>
           </nav>
           <div className="user">
             <ModeBadge />
             <LiveUpdates />
             <span className="muted small">{session.username} · {session.role}</span>
-            <Link href="/change-password" className="small">Change password</Link>
+            <Link href="/account" className="small">Account security</Link>
+            <ThemePicker />
             <button
               disabled={signingOut}
               onClick={async () => {

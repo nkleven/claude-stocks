@@ -40,6 +40,7 @@ from backend.database.repositories.paper_runs import active_run_id
 from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.trading import WorkerRunRepository
 from backend.database.session import Database
+from backend.execution.operator_health import publish_worker_progress
 from backend.execution.recovery import PaperDataRecovery
 from backend.execution.reports import (
     DailyReporter,
@@ -494,3 +495,25 @@ class TradingWorker:
     def _beat(self, finished_pass: bool = False, failed: bool = False) -> None:
         if self.heartbeat is not None:
             self.heartbeat.beat(finished_pass=finished_pass, failed=failed)
+        if self.mode == "paper" and self.leader.held:
+            broker = self._trading.broker if self._trading is not None else None
+            http = getattr(broker, "http", None)
+            breaker = getattr(http, "breaker", None)
+            progress = (
+                self.heartbeat.status()[1]
+                if self.heartbeat is not None
+                else {"max_stall_seconds": max(120, self.poll_seconds * 4)}
+            )
+            publish_worker_progress(
+                self.leader.cache,
+                mode=self.mode,
+                broker=broker.name if broker is not None else None,
+                now=self.clock.now(),
+                lock_key=self.leader.key,
+                lock_token=self.leader.token,
+                progress=progress,
+                circuit=breaker.state.value if breaker is not None else None,
+                providers=self.ingestion.registry.status()
+                if isinstance(self.ingestion, IngestionService)
+                else None,
+            )

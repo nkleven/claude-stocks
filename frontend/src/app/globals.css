@@ -1,6 +1,6 @@
 /* Tokens: light and dark are each selected (not an automatic inversion). Status
    colors always come with an icon and a label, never alone. */
-:root {
+:root, :root[data-theme="light"] {
   color-scheme: light;
   --bg: #f6f7f9;
   --surface-1: #ffffff;
@@ -11,7 +11,7 @@
   --accent: #1b64be;
   --series-1: #257de0;
   --good: #0a7d1d;
-  --warning: #9a6700;
+  --warning: #976400;
   --critical: #c42b2c;
   --good-bg: #e7f6ea;
   --warning-bg: #fff4d6;
@@ -20,6 +20,25 @@
   --on-critical: #ffffff;
   --radius: 10px;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #111213;
+  --surface-1: #191919;
+  --border: #2c2e31;
+  --grid: #26282b;
+  --text-primary: #efefef;
+  --text-secondary: #9c9c9c;
+  --accent: #6aabf1;
+  --series-1: #338ced;
+  --good: #3cc954;
+  --warning: #fbb315;
+  --critical: #f07373;
+  --good-bg: #14301a;
+  --warning-bg: #352a0c;
+  --critical-bg: #3a1717;
+  --on-accent: #111213;
+  --on-critical: #111213;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -56,10 +75,29 @@ h2 { font-size: 15px; margin: 0 0 12px; }
 .topbar { background: var(--surface-1); border-bottom: 1px solid var(--border); }
 .topbar-inner { max-width: 1280px; margin: 0 auto; padding: 10px 16px; display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
 .brand { font-weight: 700; color: var(--text-primary); }
-.nav { display: flex; gap: 4px; flex-wrap: wrap; flex: 1; }
+.nav { display: flex; gap: 4px; flex-wrap: wrap; flex: 1; position: relative; }
 .nav a { padding: 6px 10px; border-radius: 6px; color: var(--text-secondary); }
 .nav a.active { background: var(--bg); color: var(--text-primary); font-weight: 600; }
-.user { display: flex; gap: 8px; align-items: center; }
+.user { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.nav-more { position: static; }
+.nav-more > summary { padding: 6px 10px; margin: 0; font-size: inherit; }
+.nav-menu { position: absolute; z-index: 20; top: 100%; right: 0; width: min(260px, 80vw); max-height: calc(100dvh - 160px); overflow-y: auto; background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius); padding: 8px; box-shadow: 0 4px 16px rgb(0 0 0 / 20%); }
+.nav-menu a { display: block; min-height: 36px; }
+.theme-picker { margin: 0; }
+.theme-picker select { margin-left: 4px; max-width: 100px; }
+.trading-term { display: inline-block; max-width: 100%; }
+.trading-term > details { display: inline; margin-left: 4px; text-align: left; }
+.trading-term summary { display: inline-block; padding: 0 5px; border: 1px solid var(--border); border-radius: 50%; margin: 0; color: var(--accent); }
+.term-definition { display: block; width: min(260px, 70vw); max-width: 100%; padding: 12px; background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius); font-size: 13px; font-weight: normal; color: var(--text-primary); white-space: normal; }
+.price-mini { margin: 12px 0; }
+.price-mini svg { width: 100%; display: block; }
+.record-facts { margin: 0; min-width: 0; }
+.record-facts > div { padding: 8px 0; border-bottom: 1px solid var(--grid); overflow-wrap: anywhere; }
+.record-facts dt { font-weight: 600; }
+.record-facts dd { margin: 4px 0 0 12px; }
+.decision-chain { min-width: min(680px, 75vw); max-width: 960px; }
+.decision-chain pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.row input, .row select { max-width: 100%; display: block; }
 
 main { max-width: 1280px; margin: 0 auto; padding: 16px; }
 .page-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
@@ -93,6 +131,7 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 button.danger { background: var(--critical); border-color: var(--critical); color: var(--on-critical); }
 button:disabled { opacity: .5; cursor: not-allowed; }
 input, select { background: var(--surface-1); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
+input::placeholder { color: var(--text-secondary); opacity: 1; }
 label { display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 4px; }
 .row { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
 .tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 12px; }

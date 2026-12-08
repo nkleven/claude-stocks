@@ -146,6 +146,24 @@ def test_only_the_leader_works(setup, calendar, market):
     assert setup.broker.submissions == 1
 
 
+def test_shared_operator_progress_is_paper_only_and_owned_by_the_leader(setup):
+    worker = setup.worker()
+    key = "operator:worker:paper:simulated"
+    worker._beat()
+    assert setup.cache.get_json(key) is None
+    assert worker.leader.acquire()
+    worker._beat()
+    report = setup.cache.get_json(key)
+    assert report["at"] == setup.clock.now().isoformat()
+    assert report["lock_key"] == worker.leader.key
+    assert worker.leader.token not in str(report)
+    setup.clock.advance(timedelta(seconds=1))
+    worker.mode = "live"
+    worker._beat()
+    assert setup.cache.get_json(key) == report
+    worker.leader.release()
+
+
 def test_failed_jobs_are_retried_after_a_pause(setup, db):
     setup.ingestion.status = IngestionStatus.FAILED
     w = setup.worker()

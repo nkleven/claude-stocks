@@ -33,6 +33,23 @@ from backend.risk.models import Holding
 WORKING = tuple(status.value for status in OrderStatus if status.is_open)
 
 
+def recorded_protective_stop(position: dict[str, Any], orders: list[Order]) -> float | None:
+    qty = float(position["qty"])
+    stops = [
+        order.stop_price
+        for order in orders
+        if order.symbol == position["symbol"]
+        and order.leg == "stop_loss"
+        and order.broker_order_id is not None
+        and order.status in ("submitted", "partially_filled")
+        and order.broker_status != "pending_cancel"
+        and order.side == ("sell" if qty > 0 else "buy")
+        and order.qty - order.filled_qty >= abs(qty)
+        and order.stop_price is not None
+    ]
+    return min(stops) if qty > 0 and stops else max(stops) if stops else None
+
+
 class OperatorOverview:
     def __init__(
         self,
@@ -274,19 +291,7 @@ class OperatorOverview:
                 continue
             if price is None or not qty.is_integer():
                 return None, [symbol]
-            stops = [
-                order.stop_price
-                for order in orders
-                if order.symbol == symbol
-                and order.leg == "stop_loss"
-                and order.broker_order_id is not None
-                and order.status in ("submitted", "partially_filled")
-                and order.broker_status != "pending_cancel"
-                and order.side == ("sell" if qty > 0 else "buy")
-                and order.qty - order.filled_qty >= abs(qty)
-                and order.stop_price is not None
-            ]
-            stop = min(stops) if qty > 0 and stops else max(stops) if stops else None
+            stop = recorded_protective_stop(position, orders)
             holding = Holding(symbol, int(qty), float(position["avg_entry_price"]), price, stop)
             risk = holding.open_risk
             if risk is None:

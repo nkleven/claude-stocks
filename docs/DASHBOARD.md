@@ -13,9 +13,19 @@ enforced by the backend, not the page.
 | Page | Shows |
 |---|---|
 | Autopilot | paper state and pause/resume, next job, today's jobs and retries, run-scoped KPIs, equity against SPY with drawdown, explained fills and operational alerts |
+| Positions | reconciled holdings, actual recorded working protection, entry/target/trailing plans, R multiple, days held, nearest price rule and daily mini chart/table |
+| Journal | symbol/strategy/status/date filters; explicit archived run selection; expandable scanner, signal, all risk checks, orders/fills and exit; current filtered page CSV |
 | AI analysis | symbol lookup (production model prediction with its meaning, calibration, warnings and feature contributions; news sentiment); model registry; detected events |
 | Trading activity | trades, orders, reconciliations, notifications (filter by delivery status), worker runs |
-| Strategies | realized results per strategy with sample sizes, backtests (synthetic runs flagged), strategy list |
+| Strategies | after-cost paper evidence and separate simulator practice, auto-bench state, reviewed enable/disable, human bench resume and historical backtests |
+| Market regime | descriptive scores/reasons, effective entry/exposure rule, explicit disabled-gate state and recorded history |
+| Paper validation | every criterion's observed/required evidence; simulator results excluded |
+| System health | exact-lease worker heartbeat, worker/API provider circuits labeled separately, reconciliation clean rate, daily freshness and failed jobs |
+| Reports | stored daily reports and weekly/monthly summaries; exact JSON download |
+| Audit log (admin) | read-only actor/action-filtered audit history |
+| Users (admin) | reasoned first-password-change invitations, unlocks and role changes with session revocation |
+| Connections (admin) | encrypted provider/e-mail replacement; reviewed flat broker activation starts a separate run, not an open-position key rotation |
+| Account security / Glossary / Help | own password/MFA/recovery codes, accessible term definitions and normal-user recovery guidance |
 | Risk | kill switch, halt, entries allowed, daily loss, drawdown, exposure; limits in force; recent risk decisions; controls |
 | Settings | reviewed paper profiles, tighten-only limits, strategies, universe, hours and notification filters; version history and rollback; typed paper reset; notification test (admin) |
 
@@ -24,7 +34,7 @@ enforced by the backend, not the page.
 - A trader can pause/resume paper entries and turn the kill switch **on** (with a reason).
 - An administrator can turn it **off** or reset an automatic halt, with a reason
   and the typed phrase `RESUME TRADING`; the API also requires `confirm: true`.
-- An administrator can complete setup, review and save paper settings inside
+- An administrator can manage users, complete setup, review and save paper settings inside
   the ceilings, roll back through the same validation, reset a paper run with
   typed confirmation, and send a test notification.
 
@@ -36,7 +46,8 @@ halt or kill switch.
 **Sign-in.** Users are the backend's users. A new install has one, the default
 administrator ([SETUP.md](SETUP.md#first-sign-in-the-default-administrator)),
 whose first sign-in opens the resumable **Setup** wizard, beginning with a new
-password. **Change password** in the header changes your own. The access
+password. **Account security** in the header changes your own password and
+manages your authenticator/recovery codes. The access
 credential is held only in a host-only `Secure`, httpOnly, `SameSite=Strict`
 session cookie; JavaScript receives non-sensitive account metadata, never a JWT.
 No authentication is stored in browser storage. Mutations require a signed,
@@ -86,6 +97,39 @@ their usual polling resumes during outages. Static settings forms are not
 invalidated, preserving unsaved edits. See the [runbook](RUNBOOK.md#live-dashboard-updates)
 if the header stays in polling mode.
 
+### Operator evidence and browser acceptance
+
+The authenticated `/api/v1/operator/{positions,journal,health}` read models
+never contact a broker/provider or mutate account/risk state. Journal rows and
+their full decision chains belong to one explicit run and broker; an archive
+must be selected deliberately. A recorded entry-stop plan, pending submission,
+cancellation or unknown order state never counts as confirmed protection.
+Mini charts use stored daily closes, not current quotes. The closest rule is
+the nearest **price** threshold, not a prediction: time, trend, earnings and
+regime can exit earlier. Missing or ambiguous trade links stay missing.
+
+Health reports require recent leader progress **and the exact current lease**.
+A newer leader cannot inherit an old report's green status. Reports include
+only a fingerprint of an ephemeral lease, never its raw token; neither is
+exposed by the API. Memory cache cannot establish another process's health.
+Provider circuits are reported from the worker and API separately; neither is
+a fresh network probe. Unknown is never presented as healthy.
+
+Navigation keeps frequent controls visible and groups the rest under **More
+pages**. Light/dark/device selection stores only a non-sensitive theme
+preference. Term definitions open with keyboard-accessible disclosures; chart
+data also has tables. Text/status token pairs are checked against 4.5:1 AA
+contrast; this is not a claim of a complete external accessibility audit.
+
+`npm run e2e -- --trace off` builds and serves the production dashboard with
+isolated loopback ports and a migrated temporary database, encrypted vault and
+persistent local simulator. It completes/resumes fresh setup, forces a real
+risk-approved cycle through the authenticated API, checks duplicate prevention,
+confirmed stops and journal evidence, then exercises operator controls.
+Only advisory strategy output is fixed; this is synthetic software acceptance,
+not an Alpaca or SMTP test. The runner stops only its own processes. CI uses
+`--trace off`; screenshots and video are also disabled.
+
 ### Running it
 
 ```bash
@@ -95,6 +139,8 @@ BACKEND_URL=http://127.0.0.1:8000 npm run build
 npm start                  # http://127.0.0.1:3000
 npm run dev                # development server with hot reload
 npm run typecheck && npm test
+npx playwright install chromium
+npm run e2e -- --trace off   # isolated synthetic production-browser journey
 ```
 
 `BACKEND_URL` is read when the app is **built** (Next.js fixes rewrites at build

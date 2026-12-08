@@ -103,6 +103,13 @@ the next job and today's job history, stop-based open risk, current-run
 equity against SPY and plain-language fills and operational alerts.
 Authenticated live updates refresh the dashboard; automatic polling takes
 over if the stream is unavailable. Webhook setup is a subsequent delivery layer.
+**Positions** shows recorded broker protection and stored daily mini charts.
+The **Journal** explains each trade's scanner/signal/risk/order/exit chain and
+exports a filtered page; archives require explicit selection. **More pages**
+opens regime, paper validation, system health, reports, glossary and help.
+Administrators can manage users and encrypted connections in the browser.
+Strategies now pairs after-cost paper evidence with reviewed enable/disable and
+human bench resume. Theme selection supports light, dark or device defaults.
 For engineering acceptance without waiting for market sessions, the isolated
 `trading replay --start YYYY-MM-DD --end YYYY-MM-DD` command drives the real
 worker against stored history and a simulated account. See

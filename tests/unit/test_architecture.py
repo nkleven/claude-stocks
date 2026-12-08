@@ -208,8 +208,15 @@ def test_strategy_code_cannot_reach_a_broker_or_the_risk_controls():
         assert not bad, f"{module} can reach {bad}"
 
 
-def test_operator_overview_uses_only_read_models_and_cannot_trade_or_modify_risk():
-    module = "backend.execution.overview"
+@pytest.mark.parametrize(
+    "module",
+    [
+        "backend.execution.overview",
+        "backend.execution.operator_records",
+        "backend.execution.operator_health",
+    ],
+)
+def test_operator_projections_cannot_trade_or_modify_database_or_risk(module):
     forbidden = (
         "backend.brokerages",
         "backend.execution.gateway",
@@ -235,8 +242,8 @@ def test_operator_overview_uses_only_read_models_and_cannot_trade_or_modify_risk
     } & set(calls(module))
 
 
-def test_event_stream_does_not_trade_change_settings_or_expose_token_payloads():
-    module = "backend.api.routers.events"
+@pytest.mark.parametrize("module", ["backend.api.routers.events", "backend.api.routers.operator"])
+def test_operator_routers_do_not_trade_change_settings_or_expose_token_payloads(module):
     assert not {
         "submit_order",
         "cancel_order",

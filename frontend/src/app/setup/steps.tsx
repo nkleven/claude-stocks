@@ -17,6 +17,8 @@ interface Props {
   done: (section: SetupSection, skipped?: boolean) => Promise<void>;
   reload: () => Promise<SetupStatus>;
   next: () => Promise<void>;
+  reason?: string;
+  standalone?: boolean;
 }
 interface Strategy { name: string; description: string }
 interface Preview { changes: { path: string; before: unknown; after: unknown }[] }
@@ -70,7 +72,7 @@ export function PasswordStep({ status, act, next }: Props) {
   </form>;
 }
 
-export function MfaStep({ status, act, done, reload }: Props) {
+export function MfaStep({ status, act, done, reload, standalone = false }: Props) {
   const [secret, setSecret] = useState<string>();
   const [codes, setCodes] = useState<string[]>();
   const [saved, setSaved] = useState(false);
@@ -97,7 +99,7 @@ export function MfaStep({ status, act, done, reload }: Props) {
       <p><strong>Two-factor authentication is enabled.</strong> Keep recovery codes somewhere safe outside this app. Each code works once.</p>
       {codes && <><p>These codes are shown only now. Save them before continuing.</p><pre aria-label="Recovery codes">{codes.join("\n")}</pre></>}
       <label className="setup-check"><input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} />I have saved my recovery codes outside this browser.</label>
-      <button className="primary" disabled={!saved} onClick={() => void act(async () => { await done("mfa"); setCodes(undefined); })}>Continue securely</button>
+      {(!standalone || codes) && <button className="primary" disabled={!saved} onClick={() => void act(async () => { await done("mfa"); setCodes(undefined); })}>{standalone ? "Finish saving recovery codes" : "Continue securely"}</button>}
       {!codes && <details><summary>Need fresh recovery codes?</summary><form className="stack" onSubmit={(e) => {
         const { get, form } = values(e);
         void act(async () => {
@@ -109,11 +111,11 @@ export function MfaStep({ status, act, done, reload }: Props) {
         <Field label="Fresh authenticator code" name="code" autoComplete="one-time-code" />
         <Continue>Replace recovery codes</Continue></form></details>}
     </>}
-    {!status.mfa_required && !status.mfa_enabled && <button onClick={() => void act(() => done("mfa", true))}>Skip optional two-factor sign-in</button>}
+    {!standalone && !status.mfa_required && !status.mfa_enabled && <button onClick={() => void act(() => done("mfa", true))}>Skip optional two-factor sign-in</button>}
   </div>;
 }
 
-export function BrokerStep({ status, act, next, reload }: Props) {
+export function BrokerStep({ status, act, next, reload, reason = SETUP_REASON, standalone = false }: Props) {
   const [broker, setBroker] = useState("alpaca");
   const [draft, setDraft] = useState<{ broker: string; key_id: string; secret_key: string }>();
   const [confirmation, setConfirmation] = useState("");
@@ -122,7 +124,7 @@ export function BrokerStep({ status, act, next, reload }: Props) {
   return <div className="stack">
     {status.connection_saved && <div className="note"><strong>{status.broker === "simulated" ? "Persistent simulator" : "Alpaca paper"} connected.</strong>
       {status.equity !== null && <p>Paper account equity: {money(status.equity)}</p>}
-      <button className="primary" onClick={() => void act(next)}>Continue with this paper account</button></div>}
+      {!standalone && <button className="primary" onClick={() => void act(next)}>Continue with this paper account</button>}</div>}
     <p>Keys are checked at Alpaca&apos;s fixed paper endpoint, stored encrypted on this host, and never saved in browser storage. Setup will not place or cancel orders. Both the previous and new accounts must be flat.</p>
     <form className="stack" ref={form} onSubmit={(e) => {
       const { get } = values(e);
@@ -147,7 +149,7 @@ export function BrokerStep({ status, act, next, reload }: Props) {
           await post("/api/v1/setup/connection", {
             ...draft, expected_credential_version: status.credential_versions["paper-broker"] ?? 0,
             expected_setup_version: status.version, expected_runs: status.active_runs,
-            confirmation, reason: SETUP_REASON,
+            confirmation, reason,
           });
           setDraft(undefined); setConfirmation(""); form.current?.reset(); await reload();
         });
@@ -163,7 +165,7 @@ export function BrokerStep({ status, act, next, reload }: Props) {
   </div>;
 }
 
-export function ProviderStep({ status, act, done, reload }: Props) {
+export function ProviderStep({ status, act, done, reload, reason = SETUP_REASON, standalone = false }: Props) {
   const [provider, setProvider] = useState("alpaca");
   const [message, setMessage] = useState<string>();
   const savedExtraProviders = status.providers.some((provider) => (status.credential_versions[`provider.${provider.name}`] ?? 0) > 0);
@@ -175,7 +177,7 @@ export function ProviderStep({ status, act, done, reload }: Props) {
       void act(async () => {
         await post(`/api/v1/setup/providers/${provider}`, {
           expected_version: status.credential_versions[`provider.${provider}`] ?? 0,
-          reason: SETUP_REASON,
+          reason,
           ...(provider === "alpaca" ? { key_id: get("key_id"), secret_key: get("secret_key") } : { api_key: get("api_key") }),
         });
         form.reset(); await reload(); setMessage("Provider keys are encrypted and saved. They have not been tested online; ingestion records any access or subscription errors.");
@@ -190,12 +192,12 @@ export function ProviderStep({ status, act, done, reload }: Props) {
       <Continue disabled={!status.vault_ready}>Save encrypted provider keys</Continue>
     </form>
     {message && <p role="status">{message}</p>}
-    <button className="primary" disabled={!status.data_routing.bars} onClick={() => { void act(() => done("providers", !savedExtraProviders)); }}>Continue with configured data sources</button>
+    {!standalone && <button className="primary" disabled={!status.data_routing.bars} onClick={() => { void act(() => done("providers", !savedExtraProviders)); }}>Continue with configured data sources</button>}
     {!status.data_routing.bars && <p className="error">Price history is required. Connect Alpaca paper keys or an Alpaca data key before continuing.</p>}
   </div>;
 }
 
-export function NotificationStep({ status, act, done, reload }: Props) {
+export function NotificationStep({ status, act, done, reload, reason = SETUP_REASON, standalone = false }: Props) {
   const [message, setMessage] = useState<string>();
   return <div className="stack">
     <p>Get reports and operational alerts by e-mail. Connection details stay encrypted. If you skip e-mail, events remain visible in the dashboard, but you will not learn about an outage from this channel.</p>
@@ -204,7 +206,7 @@ export function NotificationStep({ status, act, done, reload }: Props) {
       const { get, form } = values(e);
       void act(async () => {
         await post("/api/v1/setup/email", {
-          expected_version: status.credential_versions["notifications.email"] ?? 0, reason: SETUP_REASON,
+          expected_version: status.credential_versions["notifications.email"] ?? 0, reason,
           host: get("host"), port: Number(get("port")), security: get("security"),
           username: get("username"), password: get("password"), from_address: get("from"),
           to: get("to").split(",").map((address) => address.trim()).filter(Boolean),
@@ -230,8 +232,8 @@ export function NotificationStep({ status, act, done, reload }: Props) {
         if (result.status !== "sent") throw new Error(`The test was not delivered: ${result.reason ?? result.status}. Check the mail settings and try again.`);
         setMessage(`Test delivered through ${result.channels.join(", ")}. Check the recipient mailbox.`);
       })}>Send test e-mail</button>
-      <button className="primary" disabled={!status.notifications.email_configured} onClick={() => void act(() => done("notifications"))}>Continue with e-mail</button>
-      <button onClick={() => void act(() => done("notifications", true))}>Skip external notifications</button>
+      {!standalone && <><button className="primary" disabled={!status.notifications.email_configured} onClick={() => void act(() => done("notifications"))}>Continue with e-mail</button>
+      <button onClick={() => void act(() => done("notifications", true))}>Skip external notifications</button></>}
     </div>
   </div>;
 }

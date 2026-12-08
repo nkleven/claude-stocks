@@ -65,6 +65,7 @@ class UserOut(BaseModel):
     last_login_at: datetime | None
     mfa_enabled: bool = False
     must_change_password: bool = False
+    failed_login_count: int = 0
 
 
 class MfaEnabledOut(UserOut):
@@ -80,6 +81,24 @@ class UserCreate(BaseModel):
     password: str = Field(min_length=12, max_length=256)
     role: Role = Role.VIEWER
     email: str | None = Field(default=None, max_length=256)
+    reason: str = Field(default="Administrator invited this user.", min_length=3, max_length=500)
+    must_change_password: bool = False
+
+    @field_validator("reason")
+    @classmethod
+    def nonblank_reason(cls, value: str) -> str:
+        if len(value.strip()) < 3:
+            raise ValueError("Give a reason of at least 3 characters.")
+        return value.strip()
+
+
+class UserReasonRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class UserRoleChange(UserReasonRequest):
+    role: Role
 
 
 class SessionOut(BaseModel):

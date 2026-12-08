@@ -1,6 +1,9 @@
 "use client";
 
 import { useSession } from "@/components/Shell";
+import Link from "next/link";
+import { ConfirmAction } from "@/components/ConfirmAction";
+import { Term } from "@/components/Term";
 import { Badge, DataTable, Loading, Panel, Tile } from "@/components/ui";
 import { canTrade, isAdmin, post } from "@/lib/api";
 import { dateTime, money, num, pct } from "@/lib/format";
@@ -17,12 +20,12 @@ function fmtLimit(key: string, v: unknown): string {
   return typeof v === "object" ? JSON.stringify(v) : String(v);
 }
 
-/** Turning trading off is one click for a trader; turning it back on needs an
- *  administrator, a reason and the typed phrase. */
 function Controls({ status, reload }: { status: RiskStatus; reload: () => void }) {
   const session = useSession();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const system = useApi<{ trading_mode: string }>("/api/v1/system/status");
+  const writable = system.data?.trading_mode === "paper";
 
   async function run(path: string, body: object) {
     setBusy(true);
@@ -43,13 +46,8 @@ function Controls({ status, reload }: { status: RiskStatus; reload: () => void }
     void run("/api/v1/risk/kill-switch/activate", { reason });
   }
 
-  function resume(path: string) {
-    return (e: FormEvent<HTMLFormElement>) => {
-      e.preventDefault();
-      const f = new FormData(e.currentTarget);
-      if (String(f.get("phrase")) !== RESUME_PHRASE) return setError(`type ${RESUME_PHRASE} to confirm`);
-      void run(path, { reason: String(f.get("reason")).trim(), confirm: true });
-    };
+  async function resume(path: string, reason: string) {
+    await post(path, { reason, confirm: true }); reload();
   }
 
   return (
@@ -61,38 +59,23 @@ function Controls({ status, reload }: { status: RiskStatus; reload: () => void }
             <label htmlFor="ks-reason">Reason</label>
             <input id="ks-reason" name="reason" minLength={3} maxLength={500} required style={{ width: "100%" }} />
           </div>
-          <button className="danger" disabled={busy}>Activate kill switch</button>
+          <button className="danger" disabled={busy || !writable}>Activate kill switch</button>
         </form>
       )}
       {canTrade(session?.role) && !status.kill_switch && (
-        <p className="muted small">Blocks every new entry at once. Protective exits keep working.</p>
+        <p className="muted small">Blocks all new orders, including app-submitted closes. Existing broker-held stops remain in place. To stop entries while continuing managed exits, use Pause on Autopilot.</p>
       )}
       {status.kill_switch && !isAdmin(session?.role) && <p className="muted">Only an administrator can turn the kill switch off.</p>}
       {status.kill_switch && isAdmin(session?.role) && (
-        <ResumeForm id="ks-off" label="Turn kill switch off" busy={busy} onSubmit={resume("/api/v1/risk/kill-switch/deactivate")} />
+        <ConfirmAction label="Turn kill switch off" phrase={RESUME_PHRASE} disabled={busy || !writable} onConfirm={(reason) => resume("/api/v1/risk/kill-switch/deactivate", reason)}><p>This permits new order requests again. It does not remove other halts, a manual pause, broker checks or risk limits. Check account protection and reconciliation first.</p></ConfirmAction>
       )}
       {status.halted && isAdmin(session?.role) && (
-        <ResumeForm id="halt" label="Reset the halt" busy={busy} onSubmit={resume("/api/v1/risk/halt/reset")} />
+        <ConfirmAction label="Reset the halt" phrase={RESUME_PHRASE} disabled={busy || !writable} onConfirm={(reason) => resume("/api/v1/risk/halt/reset", reason)}><p>This clears the automatic halt after administrator review. It does not disable risk checks, turn off the kill switch or clear a manual pause. A new breach can halt entries again.</p></ConfirmAction>
       )}
       {error && <p className="error" role="alert">{error}</p>}
-      <p className="note">Risk limits are set in config/trading.yaml and change only with an edit and a restart; nothing on this dashboard can change them.</p>
+      <Loading error={system.error} />
+      <p className="note"><Link href="/config">Review settings</Link> to tighten paper limits without a restart. Every saved change is versioned and audited; installation and hard ceilings still apply.</p>
     </Panel>
-  );
-}
-
-function ResumeForm({ id, label, busy, onSubmit }: { id: string; label: string; busy: boolean; onSubmit: (e: FormEvent<HTMLFormElement>) => void }) {
-  return (
-    <form onSubmit={onSubmit} className="row" style={{ marginBottom: 12 }}>
-      <div style={{ flex: 1, minWidth: 200 }}>
-        <label htmlFor={`${id}-reason`}>Reason</label>
-        <input id={`${id}-reason`} name="reason" minLength={3} maxLength={500} required style={{ width: "100%" }} />
-      </div>
-      <div>
-        <label htmlFor={`${id}-phrase`}>Type {RESUME_PHRASE}</label>
-        <input id={`${id}-phrase`} name="phrase" autoComplete="off" required />
-      </div>
-      <button className="primary" disabled={busy}>{label}</button>
-    </form>
   );
 }
 
@@ -115,8 +98,8 @@ export default function Risk() {
             <Tile label="New entries" value={s.trading_allowed ? <Badge tone="good">allowed</Badge> : <Badge tone="critical">blocked</Badge>}
               sub={`Exits ${s.exits_allowed ? "allowed" : "blocked"}`} />
             <Tile label="Daily loss" value={pct(a?.daily_loss_pct)} sub={`Reference ${money(a?.daily_reference_equity)}`} />
-            <Tile label="Drawdown" value={pct(a?.drawdown_pct)} sub={`Peak ${money(a?.peak_equity)}`} />
-            <Tile label="Gross exposure" value={money(a?.gross_exposure, 0)} sub={`${num(a?.positions)} positions`} />
+            <Tile label={<Term name="drawdown" />} value={pct(a?.drawdown_pct)} sub={`Peak ${money(a?.peak_equity)}`} />
+            <Tile label={<Term name="exposure" />} value={money(a?.gross_exposure, 0)} sub={`${num(a?.positions)} positions`} />
           </div>
           <div className="grid cols-2">
             <Controls status={s} reload={status.reload} />
@@ -137,7 +120,7 @@ export default function Risk() {
       )}
       <Panel title="Recent risk decisions">
         <Loading error={decisions.error} />
-        <DataTable rows={decisions.data} rowKey={(x) => x.id} empty="No decisions yet." columns={[
+        <DataTable rows={decisions.data} rowKey={(x) => x.id} empty="No risk decisions yet. Each proposed order records its checks here on the next trading cycle." columns={[
           { key: "t", label: "Decided", render: (x) => dateTime(x.decided_at) },
           { key: "s", label: "Symbol", render: (x) => <strong>{x.symbol}</strong> },
           { key: "side", label: "Side", render: (x) => `${x.side} (${x.intent})` },

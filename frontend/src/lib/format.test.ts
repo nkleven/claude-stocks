@@ -26,5 +26,16 @@ describe("format", () => {
     expect(t[t.length - 1]).toBeGreaterThanOrEqual(101_700);
     expect(t).toEqual([98_000, 99_000, 100_000, 101_000, 102_000]);
     expect(niceTicks(100, 100).length).toBeGreaterThan(1);
+    const upper = niceTicks(98_300, 101_400);
+    expect(upper.at(-1)).toBeGreaterThanOrEqual(101_400);
+  });
+  it("bounds and pads near-identical equity values instead of adding a sub-ULP step forever", () => {
+    const min = 100_000, max = 100_000.00000000001;
+    const ticks = niceTicks(min, max);
+    expect(ticks.length).toBeGreaterThan(1);
+    expect(ticks.length).toBeLessThan(10);
+    expect(ticks.every(Number.isFinite)).toBe(true);
+    expect(ticks[0]).toBeLessThan(min);
+    expect(ticks.at(-1)).toBeGreaterThan(max);
   });
 });

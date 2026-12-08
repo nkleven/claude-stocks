@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
+from sqlalchemy import select
 
 from backend.api.browser_session import (
     SESSION_COOKIE,
@@ -29,11 +30,13 @@ from backend.api.schemas import (
     TokenResponse,
     UserCreate,
     UserOut,
+    UserReasonRequest,
+    UserRoleChange,
 )
 from backend.api.throttle import LoginThrottle
 from backend.container import AppContainer
 from backend.core import recovery_codes, totp
-from backend.core.enums import Role
+from backend.core.enums import Role, TradingMode
 from backend.core.security import (
     DEFAULT_ADMIN_PASSWORD,
     create_access_token,
@@ -43,6 +46,7 @@ from backend.core.security import (
     verify_password,
 )
 from backend.core.vault import VaultError
+from backend.database.models import User
 from backend.database.repositories.system import AuditRepository, UserRepository
 
 router = APIRouter(prefix="/api/v1", tags=["auth"])
@@ -493,9 +497,21 @@ def create_user(
         users = UserRepository(s)
         if users.get(body.username) is not None:
             raise HTTPException(status.HTTP_409_CONFLICT, "username already exists")
-        user = users.create(body.username, hash_password(body.password), body.role, now, body.email)
+        user = users.create(
+            body.username,
+            hash_password(body.password),
+            body.role,
+            now,
+            body.email,
+        )
+        user.must_change_password = body.must_change_password
         AuditRepository(s).record(
-            admin.username, "user.created", now, "user", body.username, {"role": body.role.value}
+            admin.username,
+            "user.created",
+            now,
+            "user",
+            body.username,
+            {"role": body.role.value, "reason": body.reason},
         )
         return UserOut.model_validate(user)
 
@@ -503,6 +519,7 @@ def create_user(
 @router.post("/users/{username}/unlock", response_model=UserOut)
 def unlock_user(
     username: str,
+    body: UserReasonRequest | None = None,
     admin: CurrentUser = Depends(require_admin),
     container: AppContainer = Depends(get_container),
 ):
@@ -512,8 +529,62 @@ def unlock_user(
         if user is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "user not found")
         user.failed_login_count = 0
-        AuditRepository(s).record(admin.username, "user.unlocked", now, "user", username)
+        AuditRepository(s).record(
+            admin.username,
+            "user.unlocked",
+            now,
+            "user",
+            username,
+            {"reason": body.reason if body else "Administrator unlocked this account."},
+        )
         return UserOut.model_validate(user)
+
+
+@router.post("/users/{username}/role", response_model=UserOut)
+def change_user_role(
+    username: str,
+    body: UserRoleChange,
+    admin: CurrentUser = Depends(require_admin),
+    container: AppContainer = Depends(get_container),
+):
+    if container.settings.trading_mode is not TradingMode.PAPER:
+        raise HTTPException(409, "Role changes from this paper app are unavailable in live mode.")
+    if username == admin.username:
+        raise HTTPException(409, "Ask another administrator to change your role.")
+    now = container.clock.now()
+    with container.db.session() as s:
+        # Serialize administrator changes before rechecking the actor: concurrent
+        # requests must not demote one another after either actor loses authority.
+        admins = list(
+            s.scalars(
+                select(User)
+                .where(User.role == Role.ADMIN, User.is_active.is_(True))
+                .order_by(User.id)
+                .with_for_update()
+            )
+        )
+        actor = UserRepository(s).get(admin.username)
+        if actor is None or actor.role != Role.ADMIN or not actor.is_active:
+            raise HTTPException(403, "Your administrator access changed. Sign in again.")
+        target = UserRepository(s).get(username)
+        if target is None:
+            raise HTTPException(404, "User not found.")
+        if target.role == body.role:
+            raise HTTPException(409, "This user already has that role. Refresh the user list.")
+        if target.role == Role.ADMIN and target.is_active and len(admins) <= 1:
+            raise HTTPException(409, "At least one active administrator must remain.")
+        before = Role(target.role)
+        target.role = body.role
+        target.token_version += 1
+        AuditRepository(s).record(
+            admin.username,
+            "user.role_changed",
+            now,
+            "user",
+            username,
+            {"from": before.value, "to": body.role.value, "reason": body.reason},
+        )
+        return UserOut.model_validate(target)
 
 
 @router.post("/users/{username}/mfa/reset", response_model=UserOut)

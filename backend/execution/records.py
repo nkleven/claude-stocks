@@ -10,6 +10,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from backend.core.provenance import json_document as json_safe
 from backend.database.models import AccountSnapshot, Order, Reconciliation, Trade, WorkerRun
 from backend.database.repositories.paper_runs import resolve_scope
 from backend.database.repositories.trading import (
@@ -19,7 +20,6 @@ from backend.database.repositories.trading import (
     WorkerRunRepository,
 )
 from backend.database.session import Database
-from backend.risk.service import json_safe
 
 MAX_LIMIT = 500
 

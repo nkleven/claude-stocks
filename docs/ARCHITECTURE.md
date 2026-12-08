@@ -610,6 +610,24 @@ forbid this module from reaching brokers, the gateway or risk-control code.
   delivery through Next's proxy. The browser reconnects with backoff, restoring
   polling on failures; static editable forms do not subscribe to invalidations.
   These read paths cannot trade or modify controls, including in live mode.
+* Operator evidence (`execution/operator_records.py`, `operator_health.py`,
+  `api/routers/operator.py`): stored-only positions, explicitly run-scoped
+  journal/decision chains, daily freshness, job failures and reconciliation
+  clean rate. Working protection reuses the control center's conservative
+  normalized-stop selector. New boundary tests forbid broker, gateway, risk
+  service/control and database-write access in these projections.
+* Shared worker diagnostics: the paper leader publishes cache-only progress
+  and circuit status. Health compares the lease fingerprint to the exact
+  currently held lease and checks progress age. Raw tokens and fingerprints
+  are not returned to the browser; stale/absent memory-cache reports remain
+  uncertain, not healthy.
+* Browser operations: administrator invitations/unlock/role changes record
+  reasons. Role changes lock active administrators in stable order, recheck
+  the actor's current authority, retain an active admin and revoke the target's
+  sessions. The page never enables live automation. The production-browser
+  acceptance fixture uses a disposable database/vault/account and fixed
+  advisory strategy output, retaining real signal persistence, sealed risk
+  approval, broker execution and reconciliation.
 
 ### 4.11 Security hardening, monitoring, deployment (Phase 8) — implemented
 
