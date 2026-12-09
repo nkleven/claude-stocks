@@ -105,7 +105,8 @@ def test_the_worker_runs_each_job_once_per_slot(setup, db, calendar, market, loa
     setup.signals.signals = [sig(calendar, market, "AAA")]
     w = setup.worker()
     first = w.tick()
-    assert [j["job"] for j in first] == ["trading_cycle"]
+    # The static universe has no stored bars for Tuesday: the missed slot is caught up.
+    assert [j["job"] for j in first] == ["trading_cycle", "ingestion"]
     assert first[0]["status"] == "succeeded" and first[0]["submitted"] == 1
     assert w.tick() == []  # same slot: nothing due
     setup.clock.advance(timedelta(minutes=5))
@@ -118,10 +119,10 @@ def test_the_worker_runs_each_job_once_per_slot(setup, db, calendar, market, loa
     setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))  # 17:05 ET
     jobs = w.tick()
     assert [j["job"] for j in jobs] == ["reconciliation", "ingestion"]
-    symbols, kw = setup.ingestion.calls[0]
+    symbols, kw = setup.ingestion.calls[1]
     universe = loaded.config.universe
     assert set(universe.symbols) | {universe.benchmark} <= set(symbols)
-    assert kw["mode"] == "incremental" and len(setup.ingestion.calls) == 1
+    assert kw["mode"] == "incremental" and len(setup.ingestion.calls) == 2
     setup.clock.set(datetime(2024, 7, 10, 21, 35, tzinfo=UTC))  # 17:35 ET
     jobs = w.tick()  # past close + 90 min: no more reconciliations today
     assert [j["job"] for j in jobs] == ["daily_report"]
@@ -167,7 +168,8 @@ def test_opt_in_weekly_research_is_recorded_once_across_worker_restarts(
 def test_the_first_pass_reconciles_even_outside_the_session(setup, db):
     setup.clock.set(datetime(2024, 7, 13, 15, tzinfo=UTC))  # Saturday
     w = setup.worker()
-    assert [j["job"] for j in w.tick()] == ["reconciliation"]
+    # Friday's missing bars are caught up once; nothing else is scheduled on a weekend.
+    assert [j["job"] for j in w.tick()] == ["reconciliation", "ingestion"]
     assert w.tick() == []
 
 
@@ -216,8 +218,17 @@ def test_ancillary_feeds_run_each_cycle_or_week_and_are_persisted(setup, db):
         calls.append(kind)
         return "succeeded", {"reason": f"Scheduled {kind} ingestion"}
 
-    worker = setup.worker(recovery=SimpleNamespace(ingest=ingest))
-    assert [j["job"] for j in worker.tick()] == ["news", "trading_cycle", "earnings", "instruments"]
+    recovery = SimpleNamespace(
+        ingest=ingest, symbols=lambda: ["SPY"], repair=lambda day: {"data_gaps": {}}
+    )
+    worker = setup.worker(recovery=recovery)
+    assert [j["job"] for j in worker.tick()] == [
+        "news",
+        "trading_cycle",
+        "earnings",
+        "instruments",
+        "ingestion",  # catch-up for Tuesday's missing bars
+    ]
     assert worker.tick() == []
     setup.clock.advance(timedelta(minutes=15))
     assert [j["job"] for j in worker.tick()] == ["news", "trading_cycle"]
@@ -812,3 +823,101 @@ def test_the_run_loop_marks_progress_for_the_health_endpoint(setup):
     healthy, body = hb.status()
     assert body["passes"] == 2
     assert not healthy  # a stopped worker is not live
+
+
+# -- first-run catch-up ------------------------------------------------------------------
+
+
+class _Scanner:
+    def __init__(self):
+        self.calls = []
+
+    def run(self, triggered_by):
+        self.calls.append(triggered_by)
+        return {"id": 11, "candidate_count": 0, "status": "succeeded"}
+
+
+def _store_daily_bars(db, symbols, day, calendar):
+    from backend.database.models import PriceBar
+    from backend.database.repositories.market import InstrumentRepository
+
+    ts = calendar.daily_bar_timestamp(day)
+    with db.session() as s:
+        for symbol in symbols:
+            inst = InstrumentRepository(s).get_or_create(symbol, ts)
+            s.add(
+                PriceBar(
+                    instrument_id=inst.id,
+                    timeframe="1Day",
+                    adjustment="all",
+                    ts=ts,
+                    open=10,
+                    high=11,
+                    low=9,
+                    close=10,
+                    volume=1000,
+                    provider="test",
+                    feed_type="historical",
+                    available_at=calendar.session(day).close,
+                    ingested_at=calendar.session(day).close,
+                )
+            )
+
+
+def loaded_ingest_time(worker):
+    return worker.config.schedule.daily_ingestion_time
+
+
+def test_weekend_setup_catches_up_data_and_scan_before_the_next_open(setup, db, calendar):
+    """A fresh install finished on Saturday trades Monday: Friday's bars and scan run now."""
+    scanner = _Scanner()
+    setup.clock.set(datetime(2024, 7, 13, 15, tzinfo=UTC))  # Saturday
+    w = setup.worker(scanner=scanner)
+    assert [j["job"] for j in w.tick()] == ["reconciliation", "ingestion", "market_analysis"]
+    assert scanner.calls == ["worker"]
+    friday_slot = w.schedule.at(date(2024, 7, 12), loaded_ingest_time(w))
+    runs = {r.kind: r for r in rows(db, WorkerRun)}
+    assert runs["ingestion"].slot == friday_slot and runs["ingestion"].status == "succeeded"
+    assert runs["market_analysis"].slot == friday_slot
+    setup.clock.advance(timedelta(hours=20))  # Sunday: nothing is repeated
+    assert [j["job"] for j in w.tick()] == []
+    assert len(setup.ingestion.calls) == 1 and scanner.calls == ["worker"]
+
+
+def test_pre_open_setup_catches_up_the_previous_session(setup, db):
+    scanner = _Scanner()
+    setup.clock.set(datetime(2024, 7, 10, 11, tzinfo=UTC))  # Wednesday 07:00 ET
+    w = setup.worker(scanner=scanner)
+    jobs = [j["job"] for j in w.tick()]
+    assert jobs[-2:] == ["ingestion", "market_analysis"]
+    tuesday_slot = w.schedule.at(date(2024, 7, 9), loaded_ingest_time(w))
+    assert {r.slot for r in rows(db, WorkerRun) if r.kind == "ingestion"} == {tuesday_slot}
+
+
+def test_catch_up_scan_is_not_run_after_the_next_open(setup, db):
+    """A scan finished after the open cannot feed that session's frozen watchlist."""
+    scanner = _Scanner()
+    w = setup.worker(scanner=scanner)  # Wednesday 11:00 ET, session open
+    jobs = [j["job"] for j in w.tick()]
+    assert "ingestion" in jobs and "market_analysis" not in jobs
+    assert scanner.calls == []
+
+
+def test_no_catch_up_when_the_last_session_is_already_stored(setup, db, calendar, loaded):
+    _store_daily_bars(db, loaded.config.universe.all_symbols(), date(2024, 7, 12), calendar)
+    setup.clock.set(datetime(2024, 7, 13, 15, tzinfo=UTC))  # Saturday
+    w = setup.worker(scanner=_Scanner())
+    assert [j["job"] for j in w.tick()] == ["reconciliation"]
+    assert setup.ingestion.calls == []
+
+
+def test_failed_catch_up_is_retried_after_the_pause(setup, db):
+    setup.ingestion.status = IngestionStatus.FAILED
+    setup.clock.set(datetime(2024, 7, 13, 15, tzinfo=UTC))  # Saturday
+    w = setup.worker()
+    assert "ingestion" in [j["job"] for j in w.tick()]
+    assert "ingestion" not in [j["job"] for j in w.tick()]  # inside the retry pause
+    setup.ingestion.status = IngestionStatus.SUCCEEDED
+    setup.clock.advance(timedelta(minutes=6))
+    assert "ingestion" in [j["job"] for j in w.tick()]
+    assert len(setup.ingestion.calls) == 2

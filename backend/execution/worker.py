@@ -10,7 +10,10 @@
   session;
 * once that ingestion has completed: market analysis (record the session's
   regime, run the scanner), once per session;
-* after ``schedule.daily_report_time``: the daily report, once per session.
+* after ``schedule.daily_report_time``: the daily report, once per session;
+* paper only: a catch-up of the latest completed session's ingestion (and, before
+  the next open, its market analysis) when that slot never ran and its bars are
+  missing, so a fresh setup can trade the very next session.
 
 Every job is recorded (``worker_runs`` / ``reconciliations``) and a job that
 completed for its slot is not run again, so a restarted worker picks up where
@@ -27,6 +30,8 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from sqlalchemy import func, select
+
 from backend.core.calendar import TradingCalendar
 from backend.core.clock import Clock
 from backend.core.config import LoadedTradingConfig
@@ -36,6 +41,7 @@ from backend.core.events import EventKind, EventSink, safe_emit
 from backend.core.leader import LeaderLock
 from backend.core.logging import get_logger, redact
 from backend.data.ingestion import IngestionService
+from backend.database.models import Instrument, PriceBar
 from backend.database.repositories.paper_runs import active_run_id
 from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.trading import WorkerRunRepository
@@ -236,6 +242,8 @@ class TradingWorker:
             report_at = self._at(d, self.config.schedule.daily_report_time)
             if now >= report_at and self._due("daily_report", report_at, now):
                 ran.append(self._job("daily_report", lambda: self._report(d, report_at)))
+        if self.mode == "paper":
+            ran.extend(self._catch_up(now, d))
         if self.mode == "paper" and self.config.ai.weekly_maintenance_enabled:
             data_day = self.calendar.last_completed_session(now)
             model_slot = self.schedule.maintenance_slot(data_day)
@@ -383,6 +391,57 @@ class TradingWorker:
     def _feed(self, kind: str, slot: datetime) -> dict[str, Any]:
         assert self.recovery is not None
         return self._record(kind, slot, lambda: self.recovery.ingest(kind))
+
+    def _catch_up(self, now: datetime, today: date) -> list[dict[str, Any]]:
+        """Paper only: fetch the latest completed session's daily bars when they are missing.
+
+        The regular schedule ingests at ``daily_ingestion_time`` on a session day.
+        A fresh installation whose setup finishes on a weekend, a holiday or before
+        the open (or a host that was down at that time) would otherwise wait until
+        the *next* session's evening, and that session's entries would all be
+        refused by the freshness check. This runs the missed slot now, then, before
+        the next open, the market analysis that feeds the next session's watchlist.
+        It never runs a slot that already completed and uses the normal retry pause.
+        """
+        data_day = self.calendar.last_completed_session(now)
+        if data_day == today:
+            return []  # today's own slot (above) handles it at the scheduled time
+        slot = self._at(data_day, self.config.schedule.daily_ingestion_time)
+        ran: list[dict[str, Any]] = []
+        if now >= slot and self._due("ingestion", slot, now) and self._bars_behind(data_day):
+            log.info(
+                "catching up missed daily ingestion",
+                extra={"session_date": data_day.isoformat()},
+            )
+            ran.append(self._job("ingestion", lambda: self._ingest(data_day, slot)))
+        next_open = self.calendar.session(self.calendar.next_session(data_day)).open
+        if (
+            any(x is not None for x in (self.regime, self.scanner, self.monitor))
+            and now < next_open
+            and self._ingested(slot)
+            and self._due("market_analysis", slot, now)
+        ):
+            ran.append(self._job("market_analysis", lambda: self._analyse(slot)))
+        return ran
+
+    def _bars_behind(self, day: date) -> bool:
+        """Whether any static-universe symbol lacks a stored daily bar for ``day``."""
+        symbols = self.config.universe.all_symbols()
+        cutoff = self.calendar.daily_bar_timestamp(day)
+        with self.db.session() as s:
+            latest = dict(
+                s.execute(
+                    select(Instrument.symbol, func.max(PriceBar.ts))
+                    .join(PriceBar, PriceBar.instrument_id == Instrument.id)
+                    .where(
+                        Instrument.symbol.in_(symbols),
+                        PriceBar.timeframe == Timeframe.DAY_1.value,
+                        PriceBar.adjustment == self.config.data.bar_adjustment.value,
+                    )
+                    .group_by(Instrument.symbol)
+                ).all()
+            )
+        return any(latest.get(symbol) is None or latest[symbol] < cutoff for symbol in symbols)
 
     def _ingested(self, slot: datetime) -> bool:
         """Daily ingestion for the slot finished (fully or partly): analysis may use it."""

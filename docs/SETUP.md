@@ -11,19 +11,21 @@
 ## Option A: Docker Compose (recommended)
 
 ```bash
-cp .env.example .env
-# Edit .env: set POSTGRES_PASSWORD, JWT_SECRET and MODEL_SIGNING_KEY (each >= 32
-# chars, different values), plus a persistent CREDENTIAL_ENCRYPTION_KEYS value.
-# Generate the vault key separately; keep the same key on API and worker:
-python -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
-python -c "import secrets; print(secrets.token_urlsafe(48))"   # run once per secret
+python3 scripts/init_env.py
+# Creates .env from .env.example and generates POSTGRES_PASSWORD, APP_DATABASE_PASSWORD,
+# JWT_SECRET, MODEL_SIGNING_KEY and the CREDENTIAL_ENCRYPTION_KEYS vault key. Values that
+# are already set are never changed. Back up CREDENTIAL_ENCRYPTION_KEYS: API and worker
+# share it, and without it saved broker/provider keys cannot be decrypted.
+# (Manual alternative: cp .env.example .env and generate each value yourself, e.g.
+#  python -c "import secrets; print(secrets.token_urlsafe(48))")
 
 docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 curl http://127.0.0.1:8000/ready
 ```
 
 Then open the dashboard at http://127.0.0.1:3000 and sign in as the default
-administrator ([First sign-in](#first-sign-in-the-default-administrator)).
+administrator ([First sign-in](#first-sign-in-the-default-administrator)). The
+[how it works](HOW_IT_WORKS.md) guide walks through the wizard and the first session.
 
 The stack runs PostgreSQL, Redis, a one-shot `migrate` service, the paper worker,
 the dashboard and the API (bound to

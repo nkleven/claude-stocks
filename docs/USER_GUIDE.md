@@ -4,6 +4,9 @@ This guide walks through using the system from the web dashboard: signing in,
 checking the account, reading the daily scanner and AI analysis, following what
 the system traded, and stopping trading in an emergency.
 
+New to the system? Read [How it works](HOW_IT_WORKS.md) first. It covers the
+setup wizard, what the worker does each day and where AI is used.
+
 It is written for the person operating the dashboard. For installing and
 starting the system, see [SETUP.md](SETUP.md). For how the dashboard is built and
 secured, see [DASHBOARD.md](DASHBOARD.md).

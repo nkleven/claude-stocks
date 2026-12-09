@@ -102,6 +102,10 @@ submissions at once. Each pass runs what is due:
   trading cycle (reconcile → signals → risk → orders → reconcile);
 * reconciliations from 30 min before the open to 90 min after the close;
 * after `daily_ingestion_time`: daily bars for the universe, once per session;
+* paper only, catch-up: when the latest *completed* session's slot never ran and its
+  bars are missing (new install, weekend/holiday or pre-open setup, host down at
+  that time), that slot's ingestion runs now, and its market analysis runs if it can
+  still finish before the next open. Completed slots are never re-run;
 * after `daily_report_time`: the daily report, once per session.
 
 Every job is stored in `worker_runs`; a completed job is not repeated for its
