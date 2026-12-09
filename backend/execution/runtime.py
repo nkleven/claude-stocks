@@ -75,10 +75,12 @@ class PaperRuntime:
             previous.db, previous.vault, previous.clock, "paper"
         ).snapshot()
         connections_changed = credentials.versions != previous.credential_versions
-        # Compare the configurations, not fingerprints: the installation file's
-        # fingerprint hashes its bytes, a validated overlay's hashes the document, so
-        # an overlay that changes nothing would otherwise always look like a change.
-        changed = previous.trading.config != trading.config
+        # The installation file's fingerprint hashes its bytes and a validated
+        # overlay's hashes the document, so an overlay that changes nothing has a new
+        # fingerprint. Apply only when the configuration itself differs as well.
+        changed = (
+            previous.trading.sha256 != trading.sha256 and previous.trading.config != trading.config
+        )
         replacement = (
             previous.reconfigured(trading, credentials=credentials)
             if changed or connections_changed
