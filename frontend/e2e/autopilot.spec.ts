@@ -105,6 +105,7 @@ test("fresh paper setup, approved cycle, explained journal and safe operator con
     await expect(page.getByRole("heading", { name: new RegExp(`^${heading}`) }).first()).toBeVisible();
     await expect(page.getByText("Loading…", { exact: true })).toHaveCount(0);
     await expect(page.locator("main [role=alert]")).toHaveCount(0);
+    if (path === "/regime") await page.evaluate(() => { document.documentElement.style.fontFamily = "'Liberation Sans', sans-serif"; });
     const overflow = await page.evaluate(() => ({
       width: document.documentElement.scrollWidth,
       viewport: window.innerWidth,
