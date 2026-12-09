@@ -1,8 +1,8 @@
 # Production overlay. Use together with the base file:
 #   docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.prod.yml \
-#     --profile trading up -d --build
+#     up -d --build
 # Adds: TLS (Caddy) as the only published service, hardened containers, resource
-# limits, Prometheus + Alertmanager, and scheduled (optionally encrypted) backups.
+# limits, Prometheus + Alertmanager, and encrypted, nightly restore-checked backups.
 # Before the first start: set ATS_DOMAIN, METRICS_TOKEN, ENVIRONMENT=production
 # (and JWT_SECRET, MODEL_SIGNING_KEY, CREDENTIAL_ENCRYPTION_KEYS, POSTGRES_PASSWORD,
 # APP_DATABASE_PASSWORD) in .env, create
@@ -58,6 +58,7 @@ services:
       DATABASE_URL: postgresql+psycopg://${APP_DATABASE_ROLE:-trading_app}:${APP_DATABASE_PASSWORD:?set APP_DATABASE_PASSWORD in .env}@postgres:5432/trading
       ENVIRONMENT: production
       REQUIRE_ADMIN_MFA: "true"
+    restart: unless-stopped
     deploy: {resources: {limits: {memory: 4g, cpus: "2"}}}
 
   frontend:
@@ -114,6 +115,7 @@ services:
     environment:
       DATABASE_URL: postgresql://trading:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/trading
       BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      TRADING_MODE: ${TRADING_MODE:-paper}
       BACKUP_PASSPHRASE_FILE: /run/secrets/backup_passphrase
       SIMULATED_BROKER_STATE_PATH: /data/simulated_broker.json
       GNUPGHOME: /tmp/gnupg
@@ -123,6 +125,13 @@ services:
     secrets: [backup_passphrase]
     depends_on:
       postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "backup-loop.sh", "--health"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 10m
     restart: unless-stopped
 
 secrets:

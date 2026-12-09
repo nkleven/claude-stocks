@@ -141,6 +141,35 @@ def test_secrets_are_redacted_and_emit_never_raises(db):
     assert svc.emit("no-such-kind", "x", "y") is None
 
 
+def test_per_event_routes_channel_circuits_and_partial_delivery_are_independent(db):
+    email, webhook = FakeChannel(), FakeChannel()
+    webhook.name = "webhook"
+    svc, _ = service(
+        db,
+        channels=[email, webhook],
+        routes={"daily_summary": ["email"], "job_failure": ["webhook"], "opportunity": []},
+    )
+    assert svc.emit(EventKind.DAILY_SUMMARY, "Digest", "Read the report.")["channels"] == ["email"]
+    assert not webhook.sent
+    assert svc.emit(EventKind.OPPORTUNITY, "No route", "Stored only.")["status"] == "skipped"
+    webhook.fail = True
+    for _ in range(3):
+        assert svc.emit(EventKind.JOB_FAILURE, "Failure", "Check health.")["status"] == "failed"
+    assert svc.status()["channel_circuits"] == {"email": "closed", "webhook": "open"}
+    assert svc.emit(EventKind.DAILY_SUMMARY, "Digest", "Mail still works.")["channels"] == ["email"]
+    test = svc.emit(EventKind.TEST, "Test all", "Ignores event routes.")
+    assert test["status"] == "sent" and test["channels"] == ["email"]
+    assert "webhook" in test["reason"] and "circuit open" in test["reason"]
+
+
+def test_nested_details_are_redacted_before_generic_delivery_and_storage(db):
+    secret = "nested-webhook-secret-12345"
+    register_secrets([secret])
+    svc, channel = service(db)
+    out = svc.emit(EventKind.TEST, "Redaction", "Read.", details={"nested": [secret]})
+    assert secret not in str(out["details"]) and secret not in str(channel.sent[0].details)
+
+
 # -- what the system reports --------------------------------------------------------------
 
 
@@ -159,7 +188,8 @@ def test_cycle_fill_stop_and_summary(world, db, calendar, market, loaded, notifi
     env, svc, _ = notified
     world.signals.signals = [sig(calendar, market, "AAA")]
     env.svc.run_cycle()
-    assert kinds(svc) == ["order_executed", "opportunity"]  # fill seen by the post-trade rec
+    assert kinds(svc) == ["autopilot", "order_executed", "opportunity"]
+    assert "no stale scan" in svc.list(kind="autopilot")[0]["body"]
     opp = svc.list(kind="opportunity")[0]
     assert "AAA buy (s1): submitted" in opp["body"] and opp["status"] == "sent"
     assert svc.list(kind="order_executed")[0]["title"].startswith("Bought ")
@@ -246,6 +276,9 @@ def test_broker_failures_and_discrepancies(world, db, calendar, market, notified
     assert [n["status"] for n in failures] == ["suppressed", "sent"]
     assert failures[-1]["severity"] == Severity.CRITICAL.value
     assert "connection refused" in failures[-1]["body"]
+    transitions = svc.list(kind="autopilot")
+    assert len(transitions) == 1
+    assert transitions[0]["title"] == "Paper entries paused: broker unavailable"
 
 
 def test_ingestion_partial_is_a_provider_warning(world, db, calendar, loaded, notified):

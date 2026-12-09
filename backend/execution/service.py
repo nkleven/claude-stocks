@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import hashlib
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
@@ -63,10 +65,12 @@ from backend.core.errors import (
     BrokerRejectedError,
     DuplicateOrderError,
     LiveTradingNotAuthorizedError,
+    LockNotAcquiredError,
     RiskViolationError,
     TradingSystemError,
 )
 from backend.core.events import EventKind, EventSink, safe_emit
+from backend.core.leader import LeaderLock
 from backend.core.logging import get_logger, redact
 from backend.data.history import load_daily
 from backend.data.service import MarketDataService
@@ -78,6 +82,7 @@ from backend.database.models import (
     SignalRecord,
     Trade,
 )
+from backend.database.repositories.paper_runs import active_run_id
 from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.trading import (
     OrderRepository,
@@ -85,10 +90,15 @@ from backend.database.repositories.trading import (
     WorkerRunRepository,
 )
 from backend.database.session import Database
+from backend.execution.autopilot import AutopilotService
+from backend.execution.fencing import PaperConnectionFence
 from backend.execution.gateway import OrderGateway
 from backend.execution.journal import OrderContext, OrderJournal
 from backend.execution.live_gate import LiveGate
+from backend.execution.performance import PaperStrategyPerformance
 from backend.execution.reconcile import Reconciler, ReconcileResult
+from backend.execution.schedule import WorkerSchedule
+from backend.execution.watchlist import PaperWatchlists
 from backend.risk.models import Holding, OrderProposal, PendingOrder, PortfolioState, PriceSnapshot
 from backend.risk.service import RiskService, json_safe
 from backend.strategies.base import Signal
@@ -111,10 +121,13 @@ def signal_ref(sig: Signal) -> str:
     )
 
 
-def order_key(mode: str, ref: str, as_of: datetime) -> str:
+def order_key(mode: str, ref: str, as_of: datetime, paper_run_id: int | None = None) -> str:
     """Deterministic client order id (and risk idempotency key) for one signal in
     one cycle: re-running the cycle reproduces it, so nothing is sent twice."""
-    digest = hashlib.sha256(f"{mode}|{ref}|{ensure_utc(as_of).isoformat()}".encode()).hexdigest()
+    namespace = f"|paper-run:{paper_run_id}" if mode == "paper" and paper_run_id else ""
+    digest = hashlib.sha256(
+        f"{mode}|{ref}|{ensure_utc(as_of).isoformat()}{namespace}".encode()
+    ).hexdigest()
     return f"ats-{digest[:28]}"
 
 
@@ -133,6 +146,7 @@ class CycleResult:
     skipped_reason: str | None = None
     regime: dict[str, Any] | None = None
     emergency: dict[str, Any] | None = None
+    watchlist: dict[str, Any] | None = None
 
     def count(self, outcome: str) -> int:
         return sum(1 for p in self.proposals if p["outcome"] == outcome)
@@ -157,6 +171,7 @@ class CycleResult:
                 "reconciliations": self.reconciliations,
                 "errors": self.errors,
                 "regime": self.regime,
+                "watchlist": self.watchlist,
             }
         )
 
@@ -180,6 +195,11 @@ class PolicyExit:
 
 
 class TradingService:
+    @property
+    def paper_run_id(self) -> int | None:
+        with self.db.session() as s:
+            return active_run_id(s, self.mode, self.broker.name)
+
     def __init__(
         self,
         *,
@@ -196,6 +216,7 @@ class TradingService:
         sleep: Callable[[float], None] = time.sleep,
         events: EventSink | None = None,
         regime: Any = None,
+        connection_version: int = 0,
     ):
         self.db = db
         self.trading = trading
@@ -211,6 +232,31 @@ class TradingService:
         self.mode = risk.account_mode
         self.sleep = sleep
         self.events = events
+        self.connection_fence = PaperConnectionFence(db, clock, self.mode, connection_version)
+        self._cycle_lease: ContextVar[LeaderLock | None] = ContextVar(
+            "paper_cycle_lease", default=None
+        )
+        self.schedule = WorkerSchedule(db, self.config, calendar, self.mode)
+        self.autopilot = AutopilotService(
+            db,
+            trading,
+            clock,
+            calendar,
+            live_gate.settings.trading_mode.value,
+            enabled=broker.paper,
+            events=events,
+        )
+        self.performance = PaperStrategyPerformance(
+            db,
+            trading,
+            clock,
+            live_gate.settings.trading_mode.value,
+            broker=broker.name,
+            events=events,
+        )
+        self.watchlists = PaperWatchlists(
+            db, trading, clock, calendar, live_gate.settings.trading_mode.value, events=events
+        )
         # RegimeService (or None: no regime policy). Duck-typed: current_action().
         self.regime = regime
         self.journal = OrderJournal(db, clock, self.mode, broker.name)
@@ -225,7 +271,36 @@ class TradingService:
             journal=self.journal,
             risk=risk,
             events=events,
+            guard=self._guard_connection,
         )
+
+    def _guard_connection(self) -> None:
+        lease = self._cycle_lease.get()
+        if lease is not None and not lease.renew():
+            raise LockNotAcquiredError(
+                "The paper operation lost its lock; no further changes are allowed."
+            )
+        self.connection_fence.require_current()
+
+    @contextmanager
+    def _operation(self) -> Iterator[None]:
+        if self.mode != "paper":
+            with self.cache.lock(CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL):
+                yield
+            return
+        lease = LeaderLock(self.cache, name=CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL)
+        if not lease.acquire():
+            raise LockNotAcquiredError(
+                "Another trading operation is in progress. Try again shortly."
+            )
+        token = self._cycle_lease.set(lease)
+        try:
+            lease.start_heartbeat()
+            self._guard_connection()
+            yield
+        finally:
+            self._cycle_lease.reset(token)
+            lease.release()
 
     # -- schedule ----------------------------------------------------------------------
 
@@ -234,41 +309,52 @@ class TradingService:
         ``schedule.signal_interval_minutes`` since the trading-window start, or
         None outside the window (or on a day without a session)."""
         now = ensure_utc(now or self.clock.now())
-        start, end = self._window(self.calendar.local_date(now))
-        if start is None or end is None or not (start <= now <= end):
-            return None
-        step = timedelta(minutes=self.config.schedule.signal_interval_minutes)
-        return start + ((now - start) // step) * step
+        return self.schedule.slot(now)
 
     def _window(self, d: date) -> tuple[datetime | None, datetime | None]:
-        if not self.calendar.is_session(d):
-            return None, None
-        sched = self.config.schedule
-        session = self.calendar.session(d)
-
-        def at(hhmm: str) -> datetime:
-            h, m = (int(x) for x in hhmm.split(":"))
-            return ensure_utc(datetime.combine(d, dtime(h, m), tzinfo=NY))
-
-        return (
-            max(at(sched.trading_window_start), session.open),
-            min(at(sched.trading_window_end), session.close),
-        )
+        return self.schedule.window(d)
 
     # -- reconciliation ----------------------------------------------------------------
 
     def reconcile(self, triggered_by: str = "system") -> ReconcileResult:
         """Reconcile under the cycle lock (never at the same time as a cycle)."""
-        with self.cache.lock(CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL):
-            rec = self.reconciler.run(triggered_by)
+        with self._operation():
+            rec = self._reconcile_account(triggered_by)
             if rec.ok:
                 self._emergency(triggered_by)
             return rec
 
+    def _reconcile_account(self, actor: str) -> ReconcileResult:
+        rec = self.reconciler.run(actor)
+        if self.mode == "paper":
+            clock_healthy = True
+            if rec.status == "ok":
+                try:
+                    self.broker.get_clock()
+                except BrokerError as exc:
+                    clock_healthy = False
+                    self.autopilot.broker_health(
+                        clean=False,
+                        failed=True,
+                        reason=f"Paper broker clock unavailable: {redact(str(exc))}",
+                    )
+            self.autopilot.broker_health(
+                clean=rec.status == "ok" and clock_healthy,
+                failed=rec.status == "failed",
+                reason=(
+                    f"Clean reconciliation #{rec.id} confirms the paper broker is healthy."
+                    if rec.status == "ok"
+                    else f"Reconciliation #{rec.id} failed: {rec.error or rec.status}"
+                ),
+            )
+            if rec.status == "ok" and clock_healthy:
+                self.risk.auto_clear_daily_loss_halt()
+        return rec
+
     def apply_controls(self, triggered_by: str = "system") -> dict[str, Any] | None:
         """Run the emergency procedure now (e.g. right after the kill switch is
         turned on), under the cycle lock. None when trading is not halted."""
-        with self.cache.lock(CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL):
+        with self._operation():
             return self._emergency(triggered_by)
 
     # -- emergency procedure -----------------------------------------------------------
@@ -378,6 +464,7 @@ class TradingService:
         return out
 
     def _cancel_entries(self, out: dict[str, Any]) -> None:
+        self._guard_connection()
         with self.db.session() as s:
             entries = [
                 (o.id, o.symbol, o.client_order_id, o.broker_order_id)
@@ -472,16 +559,19 @@ class TradingService:
         as_of = ensure_utc(as_of)
         if as_of > now:
             raise ValueError("the decision time cannot be in the future")
-        with self.cache.lock(CYCLE_LOCK, ttl_seconds=CYCLE_LOCK_TTL):
+        with self._operation():
             with self.db.session() as s:
                 run_id = (
                     WorkerRunRepository(s)
                     .start(
                         mode=self.mode,
+                        broker=self.broker.name,
+                        paper_run_id=active_run_id(s, self.mode, self.broker.name),
                         kind="trading_cycle",
                         slot=as_of,
                         triggered_by=triggered_by,
                         started_at=now,
+                        config_sha256=self.trading.sha256,
                     )
                     .id
                 )
@@ -503,6 +593,8 @@ class TradingService:
     def _cycle(
         self, result: CycleResult, triggered_by: str, can_submit: Callable[[], bool]
     ) -> None:
+        if self.mode == "paper":
+            self.autopilot.sync()
         if self.mode == "live":
             try:
                 self.live_gate.require()
@@ -511,21 +603,42 @@ class TradingService:
                 result.skipped_reason = "live trading is not authorized"
                 result.errors.append(str(exc))
                 return
-        rec = self.reconciler.run(triggered_by)
+        rec = self._reconcile_account(triggered_by)
         result.reconciliations.append(rec.id)
         if not rec.ok or rec.account is None:
             result.status = RunStatus.FAILED
             result.errors.append(f"reconciliation failed: {rec.error}")
             return
         result.emergency = self._emergency(triggered_by, can_submit)
-        clock = self.broker.get_clock()
+        try:
+            clock = self.broker.get_clock()
+        except BrokerError as exc:
+            if self.mode == "paper":
+                self.autopilot.broker_health(
+                    clean=False,
+                    failed=True,
+                    reason=f"Paper broker clock unavailable: {redact(str(exc))}",
+                )
+            raise
         if not clock.is_open:
             return self._skip(result, "the broker reports the market closed")
         account = rec.account
         if not account.can_trade:
             return self._skip(result, f"the broker account cannot trade ({account.status})")
+        if self.mode == "paper":
+            self.performance.review()
+        symbols = None
+        if self.mode == "paper":
+            result.watchlist = self.watchlists.snapshot(self.calendar.local_date(result.as_of))
+            with self.db.session() as s:
+                held = [t.symbol for t in TradeRepository(s).open("paper")]
+            symbols = list(dict.fromkeys([e["symbol"] for e in result.watchlist["entries"]] + held))
+            if not symbols:
+                result.status = RunStatus.SUCCEEDED
+                self._post_reconcile(result, triggered_by)
+                return
 
-        run = self.signals.generate(as_of=result.as_of, triggered_by=triggered_by)
+        run = self.signals.generate(as_of=result.as_of, triggered_by=triggered_by, symbols=symbols)
         result.signals_run_id = run.run_id
         result.signals = len(run.signals)
         actionable = [s for s in run.signals if s.is_actionable]
@@ -733,7 +846,7 @@ class TradingService:
         return out
 
     def _post_reconcile(self, result: CycleResult, triggered_by: str) -> None:
-        rec = self.reconciler.run(triggered_by)
+        rec = self._reconcile_account(triggered_by)
         result.reconciliations.append(rec.id)
         if not rec.ok:
             result.errors.append(f"post-trade reconciliation failed: {rec.error}")
@@ -755,7 +868,11 @@ class TradingService:
 
     def _already_acted(self, ref: str) -> Order | None:
         with self.db.session() as s:
-            row = OrderRepository(s).acted_on_signal(self.mode, ref)
+            row = OrderRepository(s).acted_on_signal(
+                self.mode,
+                ref,
+                paper_run_id=active_run_id(s, self.mode, self.broker.name),
+            )
             if row is not None:
                 s.expunge(row)
             return row
@@ -770,7 +887,13 @@ class TradingService:
     ) -> tuple[dict[str, Any] | None, Any, dict[str, Any] | None]:
         """(decision, approval, outcome-if-stopped)."""
         try:
-            decision, approval = self.risk.decide(proposal, state, market, market_info)
+            decision, approval = self.risk.decide(
+                proposal,
+                state,
+                market,
+                market_info,
+                broker=self.broker.name,
+            )
         except DuplicateOrderError:
             return (
                 None,
@@ -805,7 +928,14 @@ class TradingService:
         decision: dict[str, Any],
         can_submit: Callable[[], bool],
     ) -> dict[str, Any]:
+        self._guard_connection()
         key = approval.idempotency_key
+        if self.mode == "paper" and approval.intent is OrderIntent.OPEN:
+            reason = self.autopilot.entry_block_reason() or self.performance.entry_block_reason(
+                sig.strategy
+            )
+            if reason is not None:
+                return self._outcome(sig, "skipped", reason, key=key)
         if not can_submit():
             return self._outcome(sig, "skipped", "this process lost the worker lock", key=key)
         try:
@@ -861,10 +991,39 @@ class TradingService:
         result: CycleResult,
         can_submit: Callable[[], bool],
     ) -> dict[str, Any]:
+        source = None
+        if self.mode == "paper":
+            reason = self.autopilot.entry_block_reason() or self.performance.entry_block_reason(
+                sig.strategy
+            )
+            if reason is not None:
+                return self._outcome(sig, "skipped", reason)
+            if result.watchlist is not None:
+                source = next(
+                    (
+                        entry
+                        for entry in result.watchlist["entries"]
+                        if entry["symbol"] == sig.symbol
+                    ),
+                    None,
+                )
+            if source is None:
+                return self._outcome(
+                    sig, "skipped", "Symbol is not on this session's frozen watchlist."
+                )
+            with self.db.session() as s:
+                latest = WorkerRunRepository(s).latest_gap_check("paper")
+                if latest is not None and sig.symbol in latest.summary.get("data_gaps", {}):
+                    return self._outcome(
+                        sig,
+                        "skipped",
+                        "Daily data has unresolved gaps; bounded backfill did not repair them.",
+                        ingestion_run_id=latest.id,
+                    )
         ref = signal_ref(sig)
         if self._already_acted(ref) is not None:
             return self._outcome(sig, "skipped", "an order was already placed for this signal")
-        key = order_key(self.mode, ref, result.as_of)
+        key = order_key(self.mode, ref, result.as_of, self.paper_run_id)
         signal_id = ids.get((sig.strategy, sig.params_hash, sig.symbol))
         proposal = OrderProposal(
             symbol=sig.symbol,
@@ -887,6 +1046,11 @@ class TradingService:
             signal_id=signal_id,
             signal_ref=ref,
             note=sig.reason[:500],
+            watchlist_id=result.watchlist["id"] if result.watchlist else None,
+            scanner_candidate_id=source.get("scanner_candidate_id") if source else None,
+            watchlist_source={"session_date": result.watchlist["session_date"], **source}
+            if result.watchlist and source
+            else None,
         )
         return self._submit(sig, approval, context, decision, can_submit)
 
@@ -916,7 +1080,7 @@ class TradingService:
         ref = signal_ref(sig)
         if self._already_acted(ref) is not None:
             return self._outcome(sig, "skipped", "an order was already placed for this signal")
-        key = order_key(self.mode, ref, result.as_of)
+        key = order_key(self.mode, ref, result.as_of, self.paper_run_id)
         signal_id = ids.get((sig.strategy, sig.params_hash, sig.symbol))
         price = sig.entry or holding.market_price or holding.avg_price
         proposal = OrderProposal(
@@ -971,6 +1135,7 @@ class TradingService:
         if not legs:
             return True, "no protective orders open"
         for _, _, broker_id in legs:
+            self._guard_connection()
             try:
                 self.broker.cancel_order(broker_id)
             except BrokerError as exc:

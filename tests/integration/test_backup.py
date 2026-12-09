@@ -9,6 +9,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 
@@ -16,6 +18,7 @@ from backend.core.enums import Role
 from backend.core.security import hash_password
 from backend.database.base import Base
 from backend.database.repositories.system import AuditRepository, UserRepository
+from backend.database.session import MIGRATIONS_DIR
 
 ROOT = Path(__file__).resolve().parents[2]
 RESTORE_DB = "ats_restore_check"
@@ -168,3 +171,112 @@ def test_dump_from_a_newer_pg_dump_is_refused_with_a_reason(seeded, target, tmp_
     Path(f"{newer}.sha256").write_text(f"{digest}  newer.tar\n")
     out = run("restore.sh", str(newer), "--yes", env={"DATABASE_URL": target}, check=False)
     assert out.returncode != 0 and "made by pg_dump 99" in out.stderr
+
+
+def scratch_databases(db):
+    with db.engine.connect() as c:
+        return set(
+            c.scalars(
+                text("SELECT datname FROM pg_database WHERE datname LIKE 'ats_restore_verify_%'")
+            )
+        )
+
+
+def test_encrypted_restore_check_is_isolated_audited_and_cleans_up_on_failure(
+    seeded, target, tmp_path
+):
+    secret = tmp_path / "pass"
+    secret.write_text("synthetic restore verification passphrase\n")
+    env = {
+        "DATABASE_URL": os.environ["TEST_DATABASE_URL"],
+        "BACKUP_PASSPHRASE_FILE": str(secret),
+    }
+    archive = Path(run("backup.sh", str(tmp_path / "archives"), env=env).stdout.strip())
+    expected = counts(env["DATABASE_URL"])
+    existing = scratch_databases(seeded)
+    run("verify-backup.sh", str(archive), env=env)
+    actual = counts(env["DATABASE_URL"])
+    assert actual.pop("audit_events") == expected.pop("audit_events") + 1
+    assert actual == expected and scratch_databases(seeded) == existing
+    wrong = tmp_path / "wrong"
+    wrong.write_text("deliberately wrong verification passphrase\n")
+    failure = run(
+        "verify-backup.sh",
+        str(archive),
+        env={**env, "BACKUP_PASSPHRASE_FILE": str(wrong)},
+        check=False,
+    )
+    assert failure.returncode != 0 and "decryption failed" in failure.stderr
+    assert scratch_databases(seeded) == existing
+    with seeded.engine.connect() as c:
+        events = c.execute(
+            text(
+                "SELECT actor, action, details FROM audit_events "
+                "WHERE entity_type='backup' ORDER BY id"
+            )
+        ).all()
+    assert [(row.actor, row.action) for row in events] == [
+        ("system", "backup.verified"),
+        ("system", "backup.verification_failed"),
+    ]
+    assert all(row.details["reason"] for row in events)
+    refused = run(
+        "verify-backup.sh",
+        str(archive),
+        env={**env, "TRADING_MODE": "live"},
+        check=False,
+    )
+    assert refused.returncode != 0 and "refuses non-paper mode" in refused.stderr
+
+    run("restore.sh", str(archive), "--yes", env={**env, "DATABASE_URL": target})
+    cfg = Config()
+    cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
+    cfg.set_main_option("sqlalchemy.url", target.replace("%", "%%"))
+    command.downgrade(cfg, "0021")
+    legacy_env = {**os.environ, **env, "DATABASE_URL": target}
+    old_archive = run("backup.sh", str(tmp_path / "legacy"), env=legacy_env).stdout.strip()
+    streamed = subprocess.run(  # noqa: S603 - fixed local checker, as deploy does in the old image
+        [shutil.which("bash") or "/bin/bash", "-s", "--", old_archive],
+        input=(ROOT / "scripts" / "verify-backup.sh").read_text(),
+        env={**legacy_env, "PATH": f"{ROOT / 'scripts'}:{os.environ['PATH']}"},
+        text=True,
+        capture_output=True,
+    )
+    assert streamed.returncode == 0, streamed.stderr
+    assert "0021" in streamed.stdout
+    assert scratch_databases(seeded) == existing
+
+
+def test_backup_loop_only_marks_success_after_real_encrypted_restore(seeded, tmp_path):
+    secret = tmp_path / "pass"
+    secret.write_text("synthetic scheduled backup passphrase\n")
+    dest = tmp_path / "backups"
+    env = {
+        "DATABASE_URL": os.environ["TEST_DATABASE_URL"],
+        "BACKUP_PASSPHRASE_FILE": str(secret),
+        "BACKUP_DIR": str(dest),
+    }
+    run("backup-loop.sh", "--once", env=env)
+    marker = dest / ".last_verified_backup"
+    stamp = marker.read_text()
+    assert list(dest.glob("*.tar.gpg")) and not list(dest.glob("*.tar"))
+    run("backup-loop.sh", "--health", env=env)
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    failure = shim / "createdb"
+    failure.write_text("#!/bin/sh\nprintf 'injected database creation refusal\\n' >&2\nexit 1\n")
+    failure.chmod(0o755)
+    bad = run(
+        "backup-loop.sh",
+        "--once",
+        env={**env, "PATH": f"{shim}:{os.environ['PATH']}"},
+        check=False,
+    )
+    assert bad.returncode != 0 and "backup FAILED" in bad.stderr
+    assert marker.read_text() == stamp
+    marker.write_text("1\n")
+    assert run("backup-loop.sh", "--health", env=env, check=False).returncode != 0
+    secret.write_text("")
+    assert run("backup-loop.sh", "--once", env=env, check=False).returncode != 0
+    live = run("backup-loop.sh", "--once", env={**env, "TRADING_MODE": "live"}, check=False)
+    assert live.returncode != 0 and "refuse non-paper mode" in live.stderr

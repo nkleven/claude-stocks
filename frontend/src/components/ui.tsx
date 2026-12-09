@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-export function Tile({ label, value, sub }: { label: string; value: ReactNode; sub?: ReactNode }) {
+export function Tile({ label, value, sub }: { label: ReactNode; value: ReactNode; sub?: ReactNode }) {
   return (
     <div className="tile">
       <div className="label">{label}</div>
@@ -24,9 +24,21 @@ export function Badge({ tone, children }: { tone: Tone; children: ReactNode }) {
 }
 
 const TONES: Record<string, Tone> = {
+  approved: "good",
+  passed: "good",
+  fresh: "good",
+  active: "good",
+  met: "good",
+  criteria_met: "neutral",
+  stale: "warning",
+  missing: "warning",
+  insufficient_data: "warning",
+  failing: "critical",
+  locked: "critical",
   filled: "good",
   sent: "good",
   succeeded: "good",
+  done: "good",
   ok: "good",
   closed: "neutral",
   open: "neutral",
@@ -35,6 +47,7 @@ const TONES: Record<string, Tone> = {
   pending_submit: "warning",
   unknown: "warning",
   partial: "warning",
+  missed: "warning",
   suppressed: "neutral",
   skipped: "neutral",
   discrepancies: "warning",
@@ -69,14 +82,14 @@ export function Panel({ title, actions, children }: { title?: string; actions?: 
 }
 
 export function Loading({ error, loading }: { error?: string; loading?: boolean }) {
-  if (error) return <p className="error" role="alert">{error}</p>;
+  if (error) return <p className="error" role="alert">{error} <a href="/help#connection">How to recover</a></p>;
   if (loading) return <p className="muted">Loading…</p>;
   return null;
 }
 
 export interface Column<T> {
   key: string;
-  label: string;
+  label: ReactNode;
   render: (row: T) => ReactNode;
   num?: boolean;
   wrap?: boolean;

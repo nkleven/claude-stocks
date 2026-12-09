@@ -19,12 +19,15 @@ from backend.core.config import load_settings
 from backend.core.enums import BrokerName, OrderIntent, OrderSide, OrderStatus, TradingMode
 from backend.core.errors import (
     BrokerAuthError,
+    BrokerError,
     BrokerRejectedError,
     BrokerUnavailableError,
     ConfigurationError,
     LiveTradingNotAuthorizedError,
     OrderStateUnknownError,
+    RiskControlStateError,
 )
+from backend.execution.paper_connection import validate_paper_account
 
 PAPER = "https://paper-api.alpaca.markets"
 KEY, SECRET = "PKTESTKEY123", "SECRETVALUE9876543210"
@@ -173,6 +176,95 @@ def test_parse_order_maps_statuses_and_legs():
 
 
 # -- Alpaca reads --------------------------------------------------------------------------
+
+
+def _setup_connection_routes(router, **overrides):
+    account = {
+        "id": "test-paper-account",
+        "status": "ACTIVE",
+        "currency": "USD",
+        "equity": "100000",
+        "cash": "100000",
+        "buying_power": "100000",
+    }
+    account.update(overrides)
+    router.get(f"{PAPER}/v2/account").mock(return_value=httpx.Response(200, json=account))
+    positions = router.get(f"{PAPER}/v2/positions").mock(return_value=httpx.Response(200, json=[]))
+    orders = router.get(f"{PAPER}/v2/orders").mock(return_value=httpx.Response(200, json=[]))
+    router.get(f"{PAPER}/v2/clock").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "timestamp": NOW.isoformat(),
+                "is_open": True,
+                "next_open": (NOW + timedelta(days=1)).isoformat(),
+                "next_close": (NOW + timedelta(hours=5)).isoformat(),
+            },
+        )
+    )
+    return positions, orders
+
+
+@respx.mock
+def test_setup_validates_only_paper_reads_even_with_an_invalid_configured_url(clock):
+    _setup_connection_routes(respx)
+    settings = load_settings(_env_file=None).model_copy(
+        update={
+            "alpaca_paper_trading_url": "https://api.alpaca.markets",
+        }
+    )
+    account = validate_paper_account(settings, clock, KEY, SECRET)
+    assert account.account_id == "test-paper-account" and account.equity == 100000
+    assert all(
+        call.request.method == "GET" and call.request.url.host == "paper-api.alpaca.markets"
+        for call in respx.calls
+    )
+    assert len(respx.calls) == 4
+
+
+@pytest.mark.parametrize("case", ["blocked", "invalid", "positions", "orders"])
+def test_setup_refuses_unusable_or_nonempty_accounts_without_cancelling_anything(clock, case):
+    overrides = (
+        {"account_blocked": True} if case == "blocked" else {"id": ""} if case == "invalid" else {}
+    )
+    with respx.mock(assert_all_called=False) as router:
+        positions, orders = _setup_connection_routes(router, **overrides)
+        if case == "positions":
+            positions.mock(
+                return_value=httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "symbol": "AAPL",
+                            "qty": "1",
+                            "avg_entry_price": "100",
+                            "current_price": "100",
+                            "market_value": "100",
+                        }
+                    ],
+                )
+            )
+        if case == "orders":
+            orders.mock(return_value=httpx.Response(200, json=[order_json()]))
+        with pytest.raises((BrokerError, RiskControlStateError)):
+            validate_paper_account(load_settings(_env_file=None), clock, KEY, SECRET)
+        assert all(call.request.method == "GET" for call in router.calls)
+
+
+@respx.mock
+def test_setup_rejects_live_keys_at_paper_endpoint_without_checking_live(clock):
+    respx.get(f"{PAPER}/v2/account").mock(return_value=httpx.Response(401))
+    with pytest.raises(BrokerAuthError, match="live keys cannot"):
+        validate_paper_account(load_settings(_env_file=None), clock, KEY, SECRET)
+    assert len(respx.calls) == 1 and respx.calls[0].request.url.host == "paper-api.alpaca.markets"
+
+
+@respx.mock
+def test_setup_refuses_live_mode_before_any_broker_request(clock):
+    settings = load_settings(_env_file=None).model_copy(update={"trading_mode": TradingMode.LIVE})
+    with pytest.raises(RiskControlStateError, match="paper mode"):
+        validate_paper_account(settings, clock, KEY, SECRET)
+    assert len(respx.calls) == 0
 
 
 @respx.mock

@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 import { EquityChart } from "./EquityChart";
 
 const points = [
@@ -32,5 +32,35 @@ describe("EquityChart", () => {
     expect(screen.getByRole("status").textContent).toContain("$101,500.00");
     fireEvent.pointerLeave(hit);
     expect(container.querySelector(".tooltip")).toBeNull();
+  });
+
+  it("does not bridge missing benchmark history and exposes the drawdown and table", () => {
+    render(<EquityChart compare points={points.map((point, index) => ({
+      ...point, peak_equity: 102_000, benchmark_equity: index === 1 ? null : 100_000 + index * 1_000,
+    }))} />);
+    expect(screen.getByTestId("benchmark-line").getAttribute("d")?.match(/M/g)).toHaveLength(2);
+    expect(screen.getByTestId("benchmark-line").getAttribute("d")).not.toContain("L");
+    expect(screen.getByTestId("drawdown-band")).toBeDefined();
+    expect(screen.getByRole("columnheader", { name: "SPY equivalent" })).toBeDefined();
+    expect(screen.getByRole("img").textContent).toContain("Shading shows");
+  });
+
+  it("starts measuring the chart when asynchronous points replace the empty state", () => {
+    const observe = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      observe = observe;
+      disconnect() {}
+    });
+    const { rerender } = render(<EquityChart points={[]} />);
+    expect(observe).not.toHaveBeenCalled();
+    rerender(<EquityChart points={points} />);
+    expect(observe).toHaveBeenCalledOnce();
+  });
+  it("renders a fresh flat account despite floating-point SPY normalization differences", () => {
+    render(<EquityChart compare points={[{
+      ts: points[0].ts, equity: 100_000, benchmark_equity: 100_000.00000000001,
+    }]} />);
+    expect(screen.getByRole("img").textContent).toContain("$100,000.00");
+    expect(screen.getByTestId("benchmark-line").getAttribute("d")).not.toMatch(/NaN|Infinity/);
   });
 });

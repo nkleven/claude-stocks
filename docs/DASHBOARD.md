@@ -12,31 +12,53 @@ enforced by the backend, not the page.
 
 | Page | Shows |
 |---|---|
-| Overview | equity, cash, daily loss, drawdown, open trades, broker; equity chart (30/90/365 days, hover tooltip, table view); open trades; recent notifications; kill switch / halt state |
-| AI analysis | symbol lookup (production model prediction with its meaning, calibration, warnings and feature contributions; news sentiment); model registry; detected events |
+| Autopilot | paper state and pause/resume, next job, today's jobs and retries, run-scoped KPIs, equity against SPY with drawdown, explained fills and operational alerts |
+| Positions | reconciled holdings, actual recorded working protection, entry/target/trailing plans, R multiple, days held, nearest price rule and daily mini chart/table |
+| Journal | symbol/strategy/status/date filters; explicit archived run selection; expandable scanner, signal, all risk checks, orders/fills and exit; current filtered page CSV |
+| AI analysis | advisory lookup; default-off paper lifecycle status; model validation/comparison/history review; reasoned admin approval/promotion and one-click expected-champion rollback; detected events |
 | Trading activity | trades, orders, reconciliations, notifications (filter by delivery status), worker runs |
-| Strategies | realized results per strategy with sample sizes, backtests (synthetic runs flagged), strategy list |
+| Strategies | after-cost paper evidence and separate simulator practice, auto-bench state, reviewed enable/disable, human bench resume and historical backtests |
+| Market regime | descriptive scores/reasons, effective entry/exposure rule, explicit disabled-gate state and recorded history |
+| Paper validation | every criterion's observed/required evidence; simulator results excluded |
+| System health | exact-lease worker heartbeat, worker/API provider circuits labeled separately, reconciliation clean rate, daily freshness and failed jobs |
+| Reports | stored daily reports and weekly/monthly summaries; exact JSON download |
+| Audit log (admin) | read-only actor/action-filtered audit history |
+| Users (admin) | reasoned first-password-change invitations, unlocks and role changes with session revocation |
+| Connections (admin) | encrypted provider/e-mail replacement; reviewed flat broker activation starts a separate run, not an open-position key rotation |
+| Account security / Glossary / Help | own password/MFA/recovery codes, accessible term definitions and normal-user recovery guidance |
 | Risk | kill switch, halt, entries allowed, daily loss, drawdown, exposure; limits in force; recent risk decisions; controls |
-| Configuration | version, mode, live setting, config hash; notification settings and a test button (admin); live-gate status (read-only); the trading config |
+| Settings | reviewed paper profiles, tighten-only limits, strategies, universe, hours and notification filters; version history and rollback; typed paper reset; notification test (admin) |
 
 **What it can change.** Only the controls the API already allows each role:
 
-- A trader can turn the kill switch **on** (with a reason).
+- A trader can pause/resume paper entries and turn the kill switch **on** (with a reason).
 - An administrator can turn it **off** or reset an automatic halt, with a reason
   and the typed phrase `RESUME TRADING`; the API also requires `confirm: true`.
-- An administrator can send a test notification.
+- An administrator can manage users, complete setup, review and save paper settings inside
+  the ceilings, roll back through the same validation, reset a paper run with
+  typed confirmation, and send a test notification.
 
-Nothing on the dashboard can change a risk limit, a strategy, the trading mode
-or a live authorization. Live authorization stays in the CLI/API
-(`trading live authorize`), and live orders still need the live settings at
-startup ([EXECUTION.md](EXECUTION.md#live-trading)).
+None of these controls changes the trading mode or grants live authorization.
+Every order still needs the risk engine's sealed approval. Pause preserves
+managed exits and existing broker protective stops; Resume cannot clear a
+halt or kill switch.
 
 **Sign-in.** Users are the backend's users. A new install has one, the default
 administrator ([SETUP.md](SETUP.md#first-sign-in-the-default-administrator)),
-whose first sign-in goes straight to **Choose a new password**; nothing else opens
-until it is changed. **Change password** in the header changes your own. The access
-token is kept in the tab's `sessionStorage` (gone when the tab closes) and sent
-only as an `Authorization` header; a 401 signs the user out.
+whose first sign-in opens the resumable **Setup** wizard, beginning with a new
+password. **Account security** in the header changes your own password and
+manages your authenticator/recovery codes. The access
+credential is held only in a host-only `Secure`, httpOnly, `SameSite=Strict`
+session cookie; JavaScript receives non-sensitive account metadata, never a JWT.
+No authentication is stored in browser storage. Mutations require a signed,
+session-bound CSRF header. Reloading restores the session from the server; a 401
+signs the user out. Signing out revokes all of that user's sessions.
+The sign-in form accepts either a current authenticator code or a saved
+one-use recovery code when MFA is enabled.
+
+Remote access requires HTTPS. Cookies are always Secure: do not access the
+dashboard through a plain-HTTP LAN address. Use HTTPS for that address or a local
+loopback development origin. Migration 0020 revokes all pre-migration tokens.
 
 **Security headers.** A Content-Security-Policy with a fresh nonce per page
 request (`src/proxy.ts`): only scripts carrying the nonce, and scripts they load,
@@ -51,6 +73,63 @@ with their sample size. Paper results are labelled as simulated fills, model
 outputs as estimates, backtests on synthetic data as synthetic. The footer of
 every page says that nothing shown is investment advice.
 
+### Control-center evidence and live updates
+
+`GET /api/v1/autopilot/overview` is a stored-only read model. It never calls a
+broker or provider or writes an audit event. Account figures, fills and chart
+points belong to the current explicit paper run and broker; archived,
+unattributed and future snapshots are excluded. Operational warning/critical
+alerts are mode-wide. Simulator trades never count toward paper validation.
+
+SPY uses adjusted daily bars available at each snapshot and the last completed
+exchange session. Missing baseline/history stays missing: the chart never
+rebases later or fills benchmark gaps. Equity P&L is not cash-flow-adjusted.
+Open risk includes known stop risk and pending entries; uncertain protection
+counts full position value, while unpriced/uncertain totals show missing, not
+zero. The chart supports hover, keyboard focus and a data table.
+
+The authenticated `/api/v1/events/stream` sends revision-only SSE invalidations,
+not account values or credentials. Streams recheck session revocation, expire
+after 55 seconds and reconnect with backoff; per-process capacity is bounded.
+`Cache-Control: no-store, no-transform` and `X-Accel-Buffering: no` prevent
+compression/proxy buffering. Refreshing read views refetch on invalidation;
+their usual polling resumes during outages. Static settings forms are not
+invalidated, preserving unsaved edits. See the [runbook](RUNBOOK.md#live-dashboard-updates)
+if the header stays in polling mode.
+
+### Operator evidence and browser acceptance
+
+The authenticated `/api/v1/operator/{positions,journal,health}` read models
+never contact a broker/provider or mutate account/risk state. Journal rows and
+their full decision chains belong to one explicit run and broker; an archive
+must be selected deliberately. A recorded entry-stop plan, pending submission,
+cancellation or unknown order state never counts as confirmed protection.
+Mini charts use stored daily closes, not current quotes. The closest rule is
+the nearest **price** threshold, not a prediction: time, trend, earnings and
+regime can exit earlier. Missing or ambiguous trade links stay missing.
+
+Health reports require recent leader progress **and the exact current lease**.
+A newer leader cannot inherit an old report's green status. Reports include
+only a fingerprint of an ephemeral lease, never its raw token; neither is
+exposed by the API. Memory cache cannot establish another process's health.
+Provider circuits are reported from the worker and API separately; neither is
+a fresh network probe. Unknown is never presented as healthy.
+
+Navigation keeps frequent controls visible and groups the rest under **More
+pages**. Light/dark/device selection stores only a non-sensitive theme
+preference. Term definitions open with keyboard-accessible disclosures; chart
+data also has tables. Text/status token pairs are checked against 4.5:1 AA
+contrast; this is not a claim of a complete external accessibility audit.
+
+`npm run e2e -- --trace off` builds and serves the production dashboard with
+isolated loopback ports and a migrated temporary database, encrypted vault and
+persistent local simulator. It completes/resumes fresh setup, forces a real
+risk-approved cycle through the authenticated API, checks duplicate prevention,
+confirmed stops and journal evidence, then exercises operator controls.
+Only advisory strategy output is fixed; this is synthetic software acceptance,
+not an Alpaca or SMTP test. The runner stops only its own processes. CI uses
+`--trace off`; screenshots and video are also disabled.
+
 ### Running it
 
 ```bash
@@ -60,6 +139,8 @@ BACKEND_URL=http://127.0.0.1:8000 npm run build
 npm start                  # http://127.0.0.1:3000
 npm run dev                # development server with hot reload
 npm run typecheck && npm test
+npx playwright install chromium
+npm run e2e -- --trace off   # isolated synthetic production-browser journey
 ```
 
 `BACKEND_URL` is read when the app is **built** (Next.js fixes rewrites at build
@@ -74,8 +155,9 @@ dev toolchain. The lockfile pins every version.
 
 ## Notifications
 
-Operational events are recorded in the `notifications` table and, when e-mail
-is configured, sent by e-mail. Every event is also written to the log.
+Operational events are recorded in the `notifications` table and delivered
+through configured e-mail/webhook channels. Every decision is also audited;
+every event is logged without its secret connection details.
 
 | Kind | Default severity | Raised when |
 |---|---|---|
@@ -93,57 +175,62 @@ is configured, sent by e-mail. Every event is also written to the log.
 | `live_gate` | critical | live trading was authorized; warning when revoked |
 | `test` | info | `trading notify test` or the dashboard button |
 
-**Routing** (`notifications:` in `config/trading.yaml`), in order:
+**Routing** (**Settings → Notification routing**, over YAML defaults), in order:
 
 1. `enabled: false`, a kind in `disabled_kinds`, or below `min_severity` →
    stored as `skipped` (test messages ignore these filters).
-2. No delivery channel (SMTP not configured) → `skipped`.
+2. No configured channel selected by that event's route → `skipped`. A missing
+   override retains every configured channel; an empty selection delivers none.
 3. The same de-duplication key already sent within `dedup_minutes` →
    `suppressed` (e.g. one e-mail per broker outage, not one per minute).
 4. More than `max_per_hour` non-critical messages sent in the last hour →
    `suppressed`. Critical messages are never rate limited.
 5. Otherwise sent: `sent` if a channel accepted it, else `failed` with the error.
-   After 3 consecutive failures delivery pauses for 5 minutes (circuit breaker)
-   so a dead mail server does not slow the worker down.
+   Partial delivery retains successful channel names and the failed-channel
+   reason. After 3 consecutive failures that channel pauses for 5 minutes;
+   another healthy channel remains usable.
 
 Sending never raises into the caller: a notification problem cannot stop a
-trading cycle, a reconciliation or a kill switch. Titles and bodies are redacted
+trading cycle, a reconciliation or a kill switch. Titles, bodies and nested details are redacted
 of known secrets before they are stored or sent.
 
 ### Connecting e-mail
 
-Set in `.env` (any SMTP server or provider that offers SMTP):
+Use **Setup → Notifications** or **Connections → E-mail delivery**. Enter the
+SMTP host, TLS option/port, sender, recipients and, if required, both username
+and password. Save the complete encrypted replacement, then send a test.
+Plaintext is allowed only for a localhost relay. Saved vault values override
+legacy deployment defaults and hot-load without restarting.
 
-```
-SMTP_HOST=smtp.example.com
-SMTP_PORT=587
-SMTP_SECURITY=starttls        # starttls (587) | ssl (465) | none (localhost relay only)
-SMTP_USERNAME=...             # both or neither
-SMTP_PASSWORD=...
-SMTP_FROM=ats@example.com
-NOTIFY_EMAIL_TO=ops@example.com, you@example.com
-```
+### Connecting a webhook
 
-Invalid combinations stop the process at startup (no sender or recipients, a
-malformed address, plaintext to a remote server, a username without a password).
-The password is a `SecretStr`, redacted from logs. Then:
+Open **Webhook delivery** in the same notification form. The URL itself is a
+secret. Choose Slack incoming webhook, Discord incoming webhook, ntfy topic
+(plain text), Pushover (application token/user key), or generic JSON containing
+`kind`, `severity`, `mode`, `title`, `body` and `details`. Optional authorization
+is a complete header value, for example `Bearer ...`. Only use destination-
+specific credentials, never broker/provider/SMTP keys.
 
-```bash
-trading notify status         # settings, channels, circuit state
-trading notify test           # sends a test message; exit code 1 unless sent
-trading notify list --status failed
-```
+The receiver gets account/trade summaries: choose a trusted destination.
+Only public HTTPS on port 443 is supported. Every delivery rechecks all DNS
+results and pins the chosen address with the original TLS hostname; redirects,
+ambient proxies and local/private/metadata/translated addresses are refused.
+Native message-size limits show a truncation notice; full digests remain in
+Reports. Discord mentions are disabled. Sending is paper-only.
 
 API: `GET /api/v1/notifications` (viewer; filters `kind`, `status`,
 `severity`), `GET /api/v1/notifications/status` (viewer),
 `POST /api/v1/notifications/test` (admin).
+`GET /api/v1/notifications/webhook` returns only version/configuration/format;
+admin-only `POST` replaces or clears the vault connection with actor, reason
+and expected version. Status includes per-process channel circuits and routes.
 
 ### Limitations
 
-- Delivery to a real SMTP server has not been tested from this environment
-  (outbound mail is blocked); the e-mail channel is tested against a fake SMTP
-  client. Run `trading notify test` after configuring it.
-- E-mail is the only delivery channel. Messages are plain text.
-- "Sent" means the SMTP server accepted the message, not that it arrived.
+- Real SMTP and native webhook delivery have not been verified here. Tests use
+  fake SMTP and pinned mock HTTP transports, including refusals and redaction.
+  Use the browser test buttons after configuring your destinations.
+- "Sent" means at least one service accepted the message, not human receipt.
+  Check channel names and the reason for partial failures.
 - Notifications are emitted by the process that observed the event; with the
   worker and the API both running, each records its own events.

@@ -348,6 +348,8 @@ class IngestionService:
         available = []
         for bar in validation.valid:
             avail = self.calendar.bar_available_at(bar.ts, timeframe)
+            if bar.available_at is not None:
+                avail = max(avail, bar.available_at)
             latency = "delayed" if bar.feed_type is DataFeedType.DELAYED else provider.latency
             valid.append(
                 dataclasses.replace(bar, feed_type=classify_feed_type(avail, now, latency))

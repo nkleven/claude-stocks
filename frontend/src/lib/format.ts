@@ -92,7 +92,7 @@ export function compactMoney(v: number): string {
 /** Round axis ticks covering [min, max]. */
 export function niceTicks(min: number, max: number, count = 4): number[] {
   if (!Number.isFinite(min) || !Number.isFinite(max)) return [];
-  if (min === max) {
+  if (Math.abs(max - min) <= Math.max(1, Math.abs(min), Math.abs(max)) * Number.EPSILON * 16) {
     const pad = Math.abs(min) * 0.01 || 1;
     min -= pad;
     max += pad;
@@ -100,10 +100,9 @@ export function niceTicks(min: number, max: number, count = 4): number[] {
   const raw = (max - min) / count;
   const mag = 10 ** Math.floor(Math.log10(raw));
   const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw) ?? 10 * mag;
-  const start = Math.floor(min / step) * step;
-  const ticks: number[] = [];
-  for (let t = start; t <= max + step * 0.5; t += step) ticks.push(Number(t.toFixed(10)));
-  return ticks;
+  const first = Math.floor(min / step);
+  const last = Math.ceil(max / step);
+  return Array.from({ length: last - first + 1 }, (_, index) => (first + index) * step);
 }
 
 /** Axis label with just enough precision for the tick step: $100.5k, $101k. */

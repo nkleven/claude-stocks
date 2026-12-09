@@ -18,6 +18,7 @@ class EventKind(StrEnum):
     RISK_BREACH = "risk_breach"  # an automatic halt was triggered
     EMERGENCY_SHUTDOWN = "emergency_shutdown"  # the kill switch was activated
     BROKER_FAILURE = "broker_failure"
+    AUTOPILOT = "autopilot"
     PROVIDER_FAILURE = "provider_failure"
     RECONCILIATION = "reconciliation"  # discrepancies between journal and broker
     JOB_FAILURE = "job_failure"  # a worker job failed
@@ -52,6 +53,7 @@ DEFAULT_SEVERITY: dict[EventKind, Severity] = {
     EventKind.RISK_BREACH: Severity.CRITICAL,
     EventKind.EMERGENCY_SHUTDOWN: Severity.CRITICAL,
     EventKind.BROKER_FAILURE: Severity.CRITICAL,
+    EventKind.AUTOPILOT: Severity.INFO,
     EventKind.PROVIDER_FAILURE: Severity.WARNING,
     EventKind.RECONCILIATION: Severity.WARNING,
     EventKind.JOB_FAILURE: Severity.WARNING,

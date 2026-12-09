@@ -22,6 +22,9 @@ import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
 
 from backend.core.logging import get_logger
 
@@ -62,6 +65,7 @@ class WorkerHeartbeat:
                 "seconds_since_progress": round(since, 1),
                 "max_stall_seconds": self.max_stall,
                 "passes": self._passes,
+                "stopped": self._stopped,
                 # Passes that raised (e.g. the database is unreachable). Reported, not
                 # judged: restarting the container does not fix a dependency outage.
                 "consecutive_failed_passes": self._failed_streak,
@@ -127,3 +131,76 @@ class WorkerHealthServer:
         if self._thread is not None:
             self._thread.join(timeout=5)
             self._thread = None
+
+
+class WorkerWatchdog:
+    """Exit a stalled paper worker so Docker's restart policy can recover it."""
+
+    def __init__(
+        self,
+        heartbeat: WorkerHeartbeat,
+        *,
+        fatal: Callable[[int], Any],
+        interval: float = 10,
+    ):
+        self.heartbeat, self.fatal, self.interval = heartbeat, fatal, interval
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def check(self) -> bool:
+        healthy, body = self.heartbeat.status()
+        if not healthy and not body["stopped"]:
+            log.critical("paper worker stalled; exiting for supervisor restart", extra=body)
+            self.fatal(1)
+            return False
+        return True
+
+    def start(self) -> None:
+        def watch():
+            while not self._stop.wait(self.interval):
+                if not self.check():
+                    return
+
+        self._thread = threading.Thread(target=watch, name="worker-watchdog", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+
+class ExternalHeartbeat:
+    """Optional no-payload ping after a completed scheduler pass, at most once a minute."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        monotonic: Callable[[], float] = time.monotonic,
+        transport: httpx.BaseTransport | None = None,
+    ):
+        parts = urlsplit(url)
+        if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
+            raise ValueError("HEARTBEAT_URL must be an HTTPS URL without embedded credentials.")
+        self._url, self._monotonic, self._last = url, monotonic, float("-inf")
+        self._client = httpx.Client(
+            timeout=5, follow_redirects=False, trust_env=False, transport=transport
+        )
+
+    def ping(self) -> None:
+        now = self._monotonic()
+        if now - self._last < 60:
+            return
+        self._last = now
+        try:
+            response = self._client.get(self._url)
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            # The URL is often a secret token: never log it or the exception message.
+            log.warning(
+                "external worker heartbeat failed", extra={"error_type": type(exc).__name__}
+            )
+
+    def close(self) -> None:
+        self._client.close()

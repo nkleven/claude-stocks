@@ -5,12 +5,18 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
+from sqlalchemy import func, select
 
 from backend.brokerages.simulated import SimulatedBroker
 from backend.core.enums import SignalAction
-from backend.database.models import AccountSnapshot, Reconciliation
+from backend.core.errors import BrokerUnavailableError, RiskControlStateError
+from backend.database.models import AccountSnapshot, PaperResetRequest, PaperRun, Reconciliation
+from backend.database.repositories.paper_runs import active_run_id
+from backend.execution.paper_reset import CONFIRMATION, PaperAccountReset
+from backend.execution.reports import DailyReporter
 from backend.execution.validation import PaperValidation, report_markdown
 from tests.fixtures.trading import sig
 
@@ -63,6 +69,105 @@ def test_a_clean_paper_record_is_still_insufficient_until_long_enough(
     assert _criterion(out, "closed_trades")["status"] == "insufficient_data"
     assert _criterion(out, "expectancy_after_costs")["status"] == "insufficient_data"
     assert out["verdict"] == "insufficient_data"
+
+
+def _reset(env, loaded, calendar, **updates):
+    reporter = DailyReporter(
+        env.db,
+        loaded,
+        env.clock,
+        calendar,
+        "paper",
+        broker=env.broker.name,
+    )
+    args = {
+        "operation_id": str(uuid4()),
+        "expected_run_id": 0,
+        "label": "New measured paper run",
+        "actor": "admin:test",
+        "reason": "Restart validation without combining account runs",
+        "confirmation": CONFIRMATION,
+        **updates,
+    }
+    return PaperAccountReset(env.svc, reporter), args
+
+
+def test_reset_restarts_paper_validation_days_and_trade_count(world, db, calendar, market, loaded):
+    broker = PaperAccount(clock=world.clock, calendar=calendar, price_of=world.prices)
+    env = _round_trip(world, calendar, market, broker)
+    world.clock.advance(timedelta(days=7))
+    assert env.svc.reconcile().status == "ok"
+    before = PaperValidation(db, loaded, world.clock).evaluate()
+    assert before["results"]["paper"]["closed_trades"] == 1
+    assert _criterion(before, "calendar_days")["observed"] == 7
+    reset, args = _reset(env, loaded, calendar)
+    assert reset.run(**args)["status"] == "completed"
+    after = PaperValidation(db, loaded, world.clock).evaluate()
+    assert after["results"]["paper"]["closed_trades"] == 0
+    assert _criterion(after, "calendar_days")["observed"] == 0
+    assert after["verdict"] == "insufficient_data"
+    assert _criterion(after, "complete_audit_records")["observed"]["filled_orders"] == 0
+    assert _criterion(after, "stable_operation")["status"] == "insufficient_data"
+
+
+def test_failure_after_archive_can_resume_without_archiving_twice(
+    world,
+    db,
+    calendar,
+    market,
+    loaded,
+    monkeypatch,
+):
+    env = _round_trip(world, calendar, market)
+    reset, args = _reset(env, loaded, calendar)
+    original = env.svc._reconcile_account
+
+    def fail_new_snapshot(actor):
+        with db.session() as s:
+            if active_run_id(s, "paper", env.broker.name) is not None:
+                raise BrokerUnavailableError(
+                    env.broker.name, "Temporary outage after the run was archived"
+                )
+        return original(actor)
+
+    monkeypatch.setattr(env.svc, "_reconcile_account", fail_new_snapshot)
+    with pytest.raises(BrokerUnavailableError):
+        reset.run(**args)
+    with db.session() as s:
+        request = s.get(PaperResetRequest, args["operation_id"])
+        assert request.stage == "archived" and request.status == "failed"
+        new_id = request.new_run_id
+    with pytest.raises(RiskControlStateError, match="unfinished"):
+        env.svc.autopilot.change("running", "admin:test", "Must finish reset first")
+    replacement = world.make(broker=env.broker)
+    resumed, _ = _reset(replacement, loaded, calendar)
+    done = resumed.run(**args)
+    assert done["new_run_id"] == new_id and done["status"] == "completed"
+    with db.session() as s:
+        assert s.scalar(select(func.count()).select_from(PaperRun)) == 2
+    assert replacement.svc.autopilot.status()["state"] == "paused"
+
+
+def test_paper_reset_never_releases_the_kill_switch_or_cancels_existing_stops(
+    world,
+    db,
+    calendar,
+    market,
+    loaded,
+):
+    world.signals.signals = [sig(calendar, market, "AAA", "s1")]
+    env = world.make()
+    assert env.svc.run_cycle().count("submitted") == 1
+    stops = [o.broker_order_id for o in env.broker.list_orders(status="open")]
+    env.risk.activate_kill_switch("admin:test", "Review before any more trading")
+    reset, args = _reset(env, loaded, calendar)
+    with pytest.raises(RiskControlStateError, match="kill switch"):
+        reset.run(**args)
+    assert env.risk.controls().kill_switch
+    assert [o.broker_order_id for o in env.broker.list_orders(status="open")] == stops
+    assert env.broker.get_positions()
+    with db.session() as s:
+        assert s.scalar(select(func.count()).select_from(PaperResetRequest)) == 0
 
 
 def test_critical_issues_and_drawdown_fail_the_program(world, db, calendar, market, loaded):

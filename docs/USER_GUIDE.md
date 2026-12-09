@@ -9,7 +9,7 @@ starting the system, see [SETUP.md](SETUP.md). For how the dashboard is built an
 secured, see [DASHBOARD.md](DASHBOARD.md).
 
 > Nothing on the dashboard is investment advice. Paper results use simulated
-> fills, model outputs are estimates, and the scanner is analysis only. The
+> fills, model outputs are estimates, and the scanner never places orders itself. The
 > dashboard has no buy or sell buttons.
 
 ## Contents
@@ -18,13 +18,13 @@ secured, see [DASHBOARD.md](DASHBOARD.md).
 2. [Signing in](#2-signing-in)
 3. [Finding your way around](#3-finding-your-way-around)
 4. [Daily routine](#4-daily-routine)
-5. [Overview: account at a glance](#5-overview-account-at-a-glance)
+5. [Autopilot: account at a glance](#5-autopilot-account-at-a-glance)
 6. [Daily scanner: ranked setups](#6-daily-scanner-ranked-setups)
 7. [AI analysis: looking up a symbol](#7-ai-analysis-looking-up-a-symbol)
 8. [Trading activity: what happened](#8-trading-activity-what-happened)
 9. [Strategies: results and backtests](#9-strategies-results-and-backtests)
 10. [Risk: kill switch and halts](#10-risk-kill-switch-and-halts)
-11. [Configuration: settings and test e-mail](#11-configuration-settings-and-test-e-mail)
+11. [Settings: profiles, history and paper reset](#11-settings-profiles-history-and-paper-reset)
 12. [What the dashboard cannot do](#12-what-the-dashboard-cannot-do)
 13. [Troubleshooting](#13-troubleshooting)
 
@@ -53,14 +53,31 @@ your username.
 
 | Role | On the dashboard you can |
 |---|---|
-| `viewer` | See every page. Change nothing. |
-| `trader` | Everything a viewer can, plus **run the daily scanner** and **turn the kill switch on**. |
-| `admin` | Everything a trader can, plus **turn the kill switch off**, **reset an automatic halt** and **send a test notification**. |
+| `viewer` | Read operator pages; manage your own password and MFA. Administrative pages stay restricted. |
+| `trader` | Everything a viewer can, plus **run the daily scanner**, **pause/resume paper autopilot** and **turn the kill switch on**. |
+| `admin` | Everything a trader can, plus **complete first-run setup**, **edit paper settings**, **reset a paper run**, **turn the kill switch off**, **reset an automatic halt** and **send a test notification**. |
 
-Accounts are created by an administrator with
-`trading create-user NAME --role ROLE` or the API (see
-[SETUP.md, Users and roles](SETUP.md#users-and-roles)). The dashboard has no
-user management screen.
+Paper autopilot pause/resume is available on Home.
+Settings also includes resume after a manual pause or completed reset. Administrators complete
+the browser setup wizard before the first resume is allowed.
+
+Routine paper recovery now runs without operator action: a broker outage
+pauses new entries and resumes them only after a healthy connection and clean
+account check. Manual pauses are preserved. Missing daily bars trigger bounded
+repair; unrepaired symbols are skipped rather than stopping the whole app.
+An earlier session's daily-loss halt may clear at the next open after clean
+pre-open and current account checks. **Drawdown halts and the kill switch still
+need an administrator.** Each recovery is recorded and notified.
+
+Engineering [replay and chaos checks](REPLAY.md) exercise this automation
+without touching the operator's account. They are not a daily operator task
+and do not advance the real paper-validation clock.
+
+Administrators create accounts in **More pages → Users**, with a reason and a
+one-time password that must be replaced on first sign-in. Share it privately.
+The same page unlocks failed sign-ins and reviews role changes. A role change
+signs out the affected user's existing sessions; an administrator cannot change
+their own role or remove the last active administrator.
 
 ## 2. Signing in
 
@@ -71,11 +88,40 @@ user management screen.
 
 A new install has one account: username `admin`, password `ChangeMe-Admin-1!`.
 
-1. Sign in with it. The dashboard opens **Choose a new password**; no other page
-   opens until you do this.
-2. Enter the default password as **Current password**, then your new password
-   twice.
-3. Click **Change password**. You land on the Overview.
+The dashboard opens **Set up paper autopilot** at `/setup`. Its eight steps are:
+
+1. **Password:** replace the default password.
+2. **Protect sign-in:** optionally enroll an authenticator and save the ten
+   one-use recovery codes outside the browser. If the host requires admin MFA,
+   this step cannot be skipped.
+3. **Paper account:** choose Alpaca paper or the simulator. Enter only Alpaca
+   **paper** keys, review the account switch and type `CONNECT PAPER ACCOUNT`.
+   The app checks the account without placing or cancelling orders, then shows
+   its equity. Both old and new accounts must have no positions or working
+   orders. A verified account starts a separate paper run; old results stay
+   archived, not mixed into its baseline.
+4. **Data providers:** optionally save additional provider keys. Saved does not
+   mean validated online; check data freshness once ingestion has run.
+5. **Notifications:** save e-mail or webhook settings and send a test, or
+   explicitly skip. A skipped or failed channel is not reported as accepted.
+   Without external delivery, use the dashboard to check for failures.
+6. **Risk profile:** read the description and exact limits, review the proposed
+   changes, then save. Limits cannot exceed the installation's ceilings.
+7. **Strategies:** review enabled strategies and their historical backtests.
+   None of the three walk-forward-tested defaults passed; this is evidence
+   gathering, not a promise of profit. Review changes before saving.
+8. **Review and start:** check the account, saved choices and trading hours.
+   **Start autopilot** requires a new clean, flat account reconciliation and
+   cannot bypass the kill switch, a halt or missing readiness checks.
+
+Progress is saved without storing secret form fields in browser storage.
+Reload or sign in again to resume at the first unfinished step. Password changes
+and completed MFA enrollment persist, but recovery codes are shown only in
+memory: save them before continuing. If another administrator changes a version
+or connection, reload and review rather than overwriting their choices.
+The worker reloads saved connections and settings without a restart. Starting
+does not force an immediate order: entries wait for a scheduled session cycle,
+fresh data, an eligible signal and independent risk approval.
 
 Do this straight after the first start, before anyone else can reach the
 dashboard. Anyone who signs in with the default first gets to choose the
@@ -90,12 +136,23 @@ password.
 
 ### Staying signed in
 
-- Your session lasts for the tab only. Closing the tab signs you out.
+- Your session uses a secure browser session cookie, shared across tabs.
+  Reloading the page does not sign you out. Closing a tab is not a sign-out;
+  browser session-restore settings may also preserve cookies after a restart.
 - Sessions also expire after a set time (`ACCESS_TOKEN_MINUTES`, 60 minutes by
   default). When yours expires, the next request sends you back to the sign-in
   page.
-- **Sign out** in the header ends the session now.
-- **Change password** in the header changes your own password at any time.
+- **Sign out** in the header ends all of your signed-in sessions now. If the
+  server cannot be reached, an error is shown rather than claiming sign-out.
+- **Account security** in the header changes your own password, enrolls MFA
+  and replaces recovery codes after a fresh password/authenticator check.
+
+With MFA enabled, enter an authenticator code in the optional sign-in field.
+If you lose the device, a saved recovery code works there instead. Each recovery
+code works once; keep the ten codes shown during enrollment somewhere safe,
+outside this browser. An administrator can reset MFA if no recovery codes remain
+([recovery procedure](RUNBOOK.md#6-lost-mfa-device)). Always use HTTPS for remote
+access; plain-HTTP LAN addresses cannot carry these secure session cookies.
 
 ## 3. Finding your way around
 
@@ -103,13 +160,21 @@ The header holds the main navigation:
 
 | Link | Use it to |
 |---|---|
-| **Overview** | Check the account, open trades and recent alerts |
+| **Autopilot** | Pause/resume, check jobs, account risk and paper results, read today's explained fills and alerts |
+| **Positions** | Inspect broker-recorded protection, planned exit levels, risk multiple and daily price history |
+| **Journal** | Filter trades and read the complete recorded decision chain; explicitly select an archive or export a filtered page |
 | **Daily scanner** | See today's ranked setups and run the scanner |
 | **AI analysis** | Look up a symbol's model prediction and news sentiment |
 | **Trading activity** | Review trades, orders, reconciliations, notifications and worker jobs |
 | **Strategies** | Compare realized results and backtests per strategy |
 | **Risk** | See limits and risk decisions; use the kill switch |
-| **Configuration** | Read system settings; send a test e-mail |
+| **Settings** | Review paper limits, profiles, strategies and version history; reset a paper run; test e-mail |
+| **Market regime / Paper validation** | Read descriptive market policy and every minimum evidence criterion |
+| **System health / Reports** | Check exact-leader heartbeat, data freshness and job failures; read daily/weekly/monthly records |
+| **Connections / Users / Audit log** | Administrator-only encrypted connections, reasoned user management and read-only event history |
+| **Glossary / Help** | Explain trading terms and recover from common errors without a command line |
+
+Frequent pages stay visible; **More pages** opens the rest.
 
 On the right of the header:
 
@@ -117,7 +182,7 @@ On the right of the header:
   the system is configured for real money. If it reads `LIVE trading (orders
   blocked)`, live mode is set but the live-trading setting is off, so no orders go out.
 - **Username · role.**
-- **Change password** and **Sign out.**
+- **Account security**, a **Theme** choice (Device, Light, Dark) and **Sign out.**
 
 ### Reading the figures
 
@@ -126,67 +191,110 @@ On the right of the header:
   small samples with care.
 - Anything labelled **synthetic** comes from generated test data, not the
   market.
-- Most pages refresh by themselves every 30 to 60 seconds. Reload the browser
-  page to refresh now.
+- The header says **Live updates connected** when changes refresh automatically.
+  If the connection fails, pages fall back to their usual periodic refresh;
+  unsaved settings are not overwritten.
 
 ## 4. Daily routine
 
 A suggested routine for checking the system once a day after the US market
 close:
 
-1. **Overview.** Check the status badge at the top right. It should read
-   **New entries allowed**. If it reads **Kill switch on** or **Trading halted**,
-   go to [Risk](#10-risk-kill-switch-and-halts).
-2. **Overview → Recent notifications.** Look for `critical` or `warning`
-   entries, such as a broker failure, a risk breach or a stop-loss hit.
-3. **Daily scanner.** Confirm **Last successful scan** is for the
-   **Last completed session**. Review the top candidates.
-4. **Trading activity → Reconciliations.** The latest run should show status
-   `succeeded` with zero discrepancies.
-5. **Trading activity → Worker runs.** Look for any job with status `failed`
-   and read its error.
-6. **Risk → Recent risk decisions.** See which proposals were rejected and why.
+The paper worker now starts with the Docker stack automatically. An autopilot
+pause stops new entry submissions, not exits: the worker continues managing
+positions, reconciling and preparing reports. It survives worker restarts.
+The API's `running` state describes requested operation, not proof that the
+host is alive; check worker jobs and liveness too.
+`halted` means an existing risk halt or kill switch needs administrator review.
+Resume does not clear either. Already-submitted entry orders may still fill
+while paused; their protective stops stay active.
 
-## 5. Overview: account at a glance
+1. **Autopilot.** Read the large state card and next job. Market closed is
+   normal outside a session. A running request is not proof of worker health.
+   For a halt or kill switch, follow [Risk](#10-risk-kill-switch-and-halts).
+2. **What happened today.** Read fills, their strategy/risk explanation and
+   operational alerts. Check today's job timeline for failed or missed jobs.
+3. **Reports.** Read the daily digest, including P&L versus SPY, exits, failures
+   and the provisional next watchlist. Weekly/monthly digests summarize the same
+   evidence over their periods. Missing e-mail does not mean nothing happened:
+   reports remain viewable and downloadable here.
+4. **System health, when needed.** Check exact-leader progress, clean account
+   reconciliation, data freshness and job failures. Read an error's explanation
+   and linked runbook rather than repeatedly pressing Start or Resume.
 
-**Status badge** (top right of the page):
+The scanner, Journal and risk decisions provide detail when a trade needs
+investigation; they do not need daily manual approval. Routine host backups
+are automatic on the production stack. Their independent restore checks and
+off-site recovery procedures are in the [host guide](DEPLOYMENT_NUC.md#14-off-site-backups).
+
+## 5. Autopilot: account at a glance
+
+**State card:**
 
 | Badge | Meaning |
 |---|---|
-| **New entries allowed** | Normal. The system may open new trades. |
-| **New entries blocked** | A risk rule is blocking new trades. See the Risk page. |
-| **Trading halted: *reason*** | An automatic halt tripped (daily loss or drawdown limit). An admin must reset it. |
-| **Kill switch on** | Someone turned the kill switch on. An admin must turn it off. |
+| **Running** | Entries may be considered; every order still needs risk approval. |
+| **Paused** | New entries are paused. A trader can resume with a reason once setup is ready. |
+| **Halted** | Read the reason and Risk page. Resume never clears a halt or kill switch. |
+| **Market closed** | No entries now; the card shows the next open. |
+| **Stopped** | The worker cannot currently operate; read the reason and check setup/health. |
 
-In every blocked state, protective exits (stops and targets) keep working.
+**Pause entries** preserves managed exits and protective stops. Previously
+submitted orders may still fill. Use the separate kill switch for an emergency.
+Paper daily-loss halts may recover after clean next-open checks; drawdown and
+kill-switch recovery still require an administrator.
 
 **Tiles:**
 
 | Tile | Shows |
 |---|---|
 | Equity | Account value at the last broker snapshot, with its time |
-| Cash | Cash and buying power |
-| Daily loss | Loss against the previous session's close |
-| Drawdown from peak | Fall from the highest recorded equity |
-| Open trades | Open trades and open orders |
-| Broker | Which broker, and whether it is a paper or live account |
+| Today's P&L | Equity change from the stored daily reference |
+| Run P&L versus SPY | Current-run equity change, its return and SPY's comparable return |
+| Open risk / budget | Estimated loss to known stops plus pending entries, against the configured budget |
+| Open positions | Current positions out of the configured maximum |
+| Paper validation | Days and closed trades toward the program; simulator practice never counts |
 
-**Account equity chart.** Choose **30d**, **90d** or **365d** above the chart.
-Hover over the line for exact values. The figures come from the snapshots taken
-at each reconciliation.
+Unknown protection counts conservatively as full position value where priced.
+An uncertain or unpriced risk total is **missing**, never zero. Check the
+protection warning and trading records before interpreting it.
 
-**Open trades** lists each open position with its entry, stop and target.
-**Recent notifications** shows the last eight events and whether each was
-e-mailed (`sent`) or not (`skipped`, `suppressed`, `failed`).
+**Equity against SPY.** The solid line is this paper run; the dashed line is
+SPY scaled from the same first snapshot. Shading to the stored peak is drawdown.
+Hover or focus the chart, or open **Show as table**. Missing benchmark history
+stays missing, not zero. Deposits/withdrawals can affect equity P&L.
 
-The line at the bottom shows when the latest trading cycle and reconciliation
-ran.
+**Today's jobs** distinguishes done, running, failed, upcoming and missed slots,
+including retries. A missed slot is not a successful run. **What happened
+today** explains fills with strategy, scanner evidence where recorded, risk
+decision, planned stop/target and exit reason. Warnings can concern the whole
+paper service rather than only this account. No records yet means there is no
+evidence to show; the empty state gives the next scheduled cycle when known.
 
 ## 6. Daily scanner: ranked setups
 
 The scanner ranks up to 20 US stocks each day from completed daily bars. It is
-**analysis only**: it never places orders, and its suggestions are not trade
-recommendations.
+**analysis only**: it never places orders itself, and its suggestions are not
+trade recommendations.
+
+The separate paper autopilot now uses eligible scanner candidates in the
+**next session's watchlist**. The default combines them with the static universe,
+with at most 20 scanner symbols. Candidates must meet the scanner's minimum
+score, have explicit tradability evidence and no earnings exclusion. The risk
+engine still decides whether any new signal can become an order.
+
+The watchlist freezes once per session, before the first cycle's news refresh.
+Only a scan for the previous trading session completed before this session
+opened is eligible. A missing, failed, old or late scan causes a notification
+and a static-universe fallback; it never reuses a stale scan. A current scan
+with no eligible candidates leaves scanner-only mode empty. Existing positions,
+exits and protective stops are still managed, including symbols no longer on
+the watchlist. Intraday scans and universe setting changes cannot rewrite it.
+
+The read-only `/api/v1/autopilot/watchlist` endpoint exposes the frozen selection
+and reasons; entry orders and their protective legs include its ID and, when
+applicable, the scanner candidate ID. A dedicated dashboard control is still
+pending in this delivery series.
 
 ### Check that the scan is current
 
@@ -304,7 +412,29 @@ The result shows:
 - **News sentiment**: a summary of recent articles and detected events.
 
 If the model list is empty, no model has been trained or promoted to production.
-An administrator trains one with `trading ai train` (see [ML.md](ML.md)).
+Missing model advice never becomes a made-up prediction and does not bypass
+strategy or risk checks. In **Settings**, optional **weekly paper model research**
+trains the 2/5/10-session suite from fresh stored data after ingestion and reports.
+It is off by default. Every trained version starts as a challenger; missing data
+is reported, not invented. The job runs after the first session of each week
+(normally 18:15 New York time), or catches up after a later completed ingestion.
+
+**Automatic paper promotion** is a separate, default-off opt-in. It requires a
+human-established champion, real recognized market-provider provenance (CSV and
+unknown sources require human review), persistent artifact signing, passed
+validation, identical purged out-of-sample comparison data, and improvements
+**beyond** the configured margin in both calibration error and Brier score.
+The champion needs enough resolved monitoring observations; neither model may
+have a drift alert. Regression models remain challengers for human review because
+probability calibration and Brier score do not apply to them.
+
+An administrator can **Review** a model's validation, comparison and history,
+give a reason, approve a validated challenger, and promote it only after a won
+comparison. **Restore previous paper champion** is a one-click, audited rollback
+of the reviewed champion; a stale selection is refused. Paper controls refuse live
+mode. All model outputs stay advisory; promotion cannot change any risk limit.
+System health and the audit log explain skipped training or refused promotion.
+Advanced research details remain in [ML.md](ML.md).
 
 ### Models and events
 
@@ -334,17 +464,30 @@ and `suppressed` (duplicate or rate limit). See
 
 ## 9. Strategies: results and backtests
 
+The new paper-performance API also reports modeled after-cost expectancy,
+profit factor and realized drawdown with an honest sample count. Optional
+auto-bench (off by default) blocks new entries after at least 20 priced closed
+trades show negative expectancy or excessive drawdown; exits/stops continue.
+Traders and administrators can clear a bench, with an audited reason and a fresh review
+sample. The **After-cost paper evidence and auto-bench** panel shows these
+controls and keeps simulator practice separate from brokerage paper results. See
+[STRATEGIES.md](STRATEGIES.md#paper-performance-and-optional-auto-bench).
+
 - **Realized results** shows, per strategy, the number of trades, open and closed
   trades, win rate (with sample size), total and average P&L, and how trades
   exited. The panel title says whether the results are from paper or live trading.
 - **Backtests** lists simulation runs: period, total return, Sharpe ratio, max
   drawdown, trade count and verdict. Runs marked **synthetic** used generated
-  data and are not market results. To add backtests, run `trading backtest run`
-  (see [BACKTESTING.md](BACKTESTING.md)).
+  data and are not market results. Research backtests are separate from routine
+  autopilot operation; absent results are not replaced with sample profits.
 - **Strategies** lists each strategy, its version, whether it is **enabled**, its
   timeframes and a description.
 
-Strategies are enabled and disabled in `config/trading.yaml`, not here.
+Administrators can **Review: disable/enable** a strategy, inspect the exact
+versioned change, give a reason and save. This changes new signals, not existing
+protective exits. Enabling the configuration does not silently clear a bench;
+**Resume benched ...** is a separate, typed human review. Allocation and risk
+ceilings are never raised by a bench resume.
 
 ## 10. Risk: kill switch and halts
 
@@ -358,7 +501,7 @@ Strategies are enabled and disabled in `config/trading.yaml`, not here.
 | Daily loss, Drawdown | Current values against their reference |
 | Gross exposure | Total position value and number of positions |
 
-**Limits in force** shows the limits loaded from `config/trading.yaml`, with
+**Limits in force** shows the effective, hot-reloaded paper limits, with
 the config's fingerprint. **Recent risk decisions** lists every proposed order
 the risk engine checked: approved or rejected, the approved quantity against the
 requested one, the limit that cut the size (**Binding limit**) and any
@@ -373,15 +516,18 @@ problem.
 2. Type a **Reason** (at least 3 characters), for example `broker returning bad prices`.
 3. Click **Activate kill switch**.
 
-Every new entry is blocked at once. Protective stop and target orders keep
-working, so open trades are still protected. A critical notification is sent.
+All new orders are blocked, including application-submitted closes. Existing
+broker-held protective orders remain in place; verify them rather than assuming
+the account is protected. A critical notification is sent. To stop only entries
+while continuing managed exits, use **Pause entries** on Home.
 
 ### Resuming: turn the kill switch off (admin only)
 
 1. Go to **Risk → Controls**.
-2. Type a **Reason**.
-3. Type `RESUME TRADING` exactly in the confirmation box.
-4. Click **Turn kill switch off**.
+2. Click **Turn kill switch off** and read the modal's consequences.
+3. Give a **Reason** and type `RESUME TRADING` exactly.
+4. Click **Confirm action**. An error keeps the modal open; check the current
+   account/control state before retrying.
 
 Traders and viewers see *Only an administrator can turn the kill switch off*.
 
@@ -392,53 +538,170 @@ Find out why before resetting: check the halt reason on the Risk page, and the
 trades and notifications in Trading activity.
 
 1. Go to **Risk → Controls**.
-2. Type a **Reason** and `RESUME TRADING`.
-3. Click **Reset the halt**.
+2. Click **Reset the halt**, then give a **Reason** and type `RESUME TRADING`.
+3. Click **Confirm action**. Other controls and all risk checks still apply.
 
-## 11. Configuration: settings and test e-mail
+## 11. Settings: profiles, history and paper reset
 
-This page is read-only. It shows:
+**Settings** (`/config`) is readable by everyone. Only an administrator can save
+changes, roll back a version or reset a paper run. All changes require a reason
+and are audited. In live mode the editor is read-only; none of these actions
+changes trading mode or authorizes live orders.
 
-- **System**: version, environment, trading mode, whether the live-trading
-  setting is on, and the config fingerprint. Open **Dependencies** to check the
-  database, cache and data providers.
-- **Notifications**: whether e-mail is configured and the state of the delivery
-  circuit (`closed` is normal; `open` means delivery is paused after repeated
-  failures).
-- **Live-trading gate**: **Live orders blocked** or **Live orders allowed**, and
-  the paper track record checked before going live.
-- **Trading config**: the full contents of the loaded `config/trading.yaml`.
+### Choose and review settings
 
-### Send a test e-mail (admin only)
+Choose a preset or edit individual limits, strategy switches, the universe
+mode and scanner cap, trading hours, recovery/auto-bench options or notification
+filters. **Review changes** shows the old and new values. Check the diff,
+enter a reason and confirm. If someone saved another version, reload and
+review again rather than overwriting it.
 
-Click **Send a test notification**. The result reads either `Sent via email.`
-or `Not sent: ...` with the reason. If e-mail is not configured, see
-[DASHBOARD.md, Connecting e-mail](DASHBOARD.md#connecting-e-mail).
+| Preset | Risk per trade | Positions | Daily loss | Drawdown | Gross exposure |
+|---|---|---|---|---|---|
+| Conservative | 0.25% | 3 | 1% | 5% | 80% |
+| Balanced | 0.5% | 5 | 1.5% | 8% | 80% |
+| Active | 0.5% | 8 | 1.5% | 8% | 60% |
+
+Conservative reduces position risk and tolerates less loss; Balanced restores
+the installation defaults; Active allows more, smaller positions with a lower
+aggregate exposure cap. These are limits, not targets or promises of return.
+The page shows every preset's exact limits. A more restrictive installation
+caps presets and identifies the capped fields. The reviewed installation
+ceiling permits eight positions, while the default remains five.
+
+The worker uses a saved version at its next tick; work already in progress
+finishes with its recorded configuration. Today's frozen watchlist is not
+replaced midway through a session. Disabling a strategy stops its new entries,
+not management of existing positions or protective stops. Re-enabling an
+automatically benched strategy requires the explicit **resume benched** choice;
+a settings rollback alone never clears a bench.
+
+**Version history** keeps who changed what and why. Preview a rollback and
+confirm it with a new reason. A rollback creates another version; it does not
+erase history. Limits remain within installation and hard-coded ceilings.
+
+### Start a separate paper run
+
+This is not a way to undo losses or replenish broker cash. It closes the current
+paper episode and starts new measurements without mixing its results with the
+archived run.
+
+1. Review the paper account and halt reason. The kill switch must be reviewed
+   separately; reset cannot turn it off or bypass it.
+2. Open **Reset paper account**, supply a run label and reason, and read the
+   effects. Type `RESET PAPER ACCOUNT` exactly.
+3. Confirm. New entries are blocked while orders are cancelled, positions are
+   closed through the risk engine and the account is checked.
+4. After completion, review the new run and explicitly **Resume autopilot**.
+
+Existing records remain archived. Performance, equity, reports, strategy
+samples and paper-validation duration/trades start separately for the new run.
+Cash, configured limits and automatic strategy benches are not reset.
+Positions require an open market and accepted risk checks. Externally opened
+fractional or short positions must first be closed in the paper broker's
+dashboard; the app does not invent an entry or P&L for external positions.
+
+If reset stops, entries remain blocked and Settings shows the pending request
+and error. Review account protection and broker health, then retry that same
+request. Broker stop cancellation and closing submission are not atomic:
+an outage between them can leave a position without its stop and needs prompt
+review. A failed reset is not reported as completed, and retry after archival
+does not create another run. See [the reset incident runbook](RUNBOOK.md#11-paper-account-reset-is-unfinished).
+
+### Connect and test notification delivery (admin only)
+
+In **Connections**, save e-mail or open **Webhook delivery** for Slack, Discord,
+an ntfy topic URL, Pushover or a generic JSON receiver. Supply a reason. The
+entire replacement, including optional authorization, is encrypted; secrets
+are never loaded back into the form. Use a destination you trust with account
+and trade summaries. Pushover needs its application token and user key; ntfy
+uses the topic URL and optional `Bearer ...` authorization. Never enter broker
+or SMTP credentials as webhook authorization.
+
+Only public HTTPS destinations on port 443 are supported. Redirects,
+localhost/private/metadata addresses and DNS changes to a private address are
+refused. Send a test and check its destination. "Accepted" means the service
+accepted the request, not that a person read it. Partial delivery names the
+successful channels and reports the failed channel separately.
+
+In **Settings → Notification routing**, choose channels per event and review
+the difference before saving. An unchecked channel receives nothing for that
+event; a selected but unconnected channel cannot deliver. Missing overrides
+retain all configured channels. Tests check every configured channel,
+regardless of event routing. Each channel has its own outage circuit, so a
+failed webhook cannot prevent working e-mail.
 
 ## 12. What the dashboard cannot do
 
-These are deliberate. Use the CLI, the API or a config edit instead.
+The paper dashboard deliberately does not offer:
 
 | Task | Where to do it |
 |---|---|
 | Place, change or cancel an order | Not available. The system trades on its own, within the risk limits. |
-| Change risk limits, strategies or the trading mode | Edit `config/trading.yaml` or `.env` and restart |
-| Turn on live trading | `trading live authorize` plus the live settings at startup ([EXECUTION.md](EXECUTION.md#live-trading)) |
-| Create users or unlock an account | `trading create-user`, or the API ([SETUP.md](SETUP.md#users-and-roles)) |
-| Ingest data, train models, run backtests | CLI or API ([SETUP.md](SETUP.md)) |
+| Change trading mode | Not available in the paper settings editor |
+| Discretionary buy/sell buttons or raised risk ceilings | Not available |
+| Same-account broker key rotation while positions are open | Not supported by the flat-account connection activation flow |
+| Unrestricted model promotion | Not available. Optional paper promotion has strict evidence gates; it cannot establish the first champion or promote regression/unknown-source models automatically |
+
+### Read and recover from the browser
+
+**Positions** shows the last reconciled account, not live quotes. An original
+stop plan is not a confirmed working stop. A red protection warning, stale
+account check or ambiguous trade match requires review in the paper broker's
+dashboard. Mini charts have daily-close tables. The nearest price rule is not
+a prediction; earnings, time, regime or trend rules can exit earlier.
+
+**Journal** filters by symbol, strategy, state and entry dates. Each trade
+expands into its recorded scanner/watchlist, signal, every risk check and value,
+order/fill history and exit reason. Missing evidence is called missing. Choose
+an archived paper run explicitly; archives are never added to current results.
+CSV exports only the displayed filtered page, labeled with its run.
+
+**System health** distinguishes an active leader report from merely requesting
+Running. Its timestamp and exact current lease must both be valid. A closed
+broker circuit is not a new account check; an API provider circuit is not the
+worker's circuit. Check reconciliation discrepancies, per-symbol daily
+freshness and failed jobs as well. Unknown never means healthy.
+
+**Reports** opens stored daily reports or a weekly/monthly summary for a
+selected period. The daily report appears after its scheduled post-close job.
+Read or download the plain-language digest, or exact JSON for its evidence.
+It explains entries/exit reasons, linked scanner/risk decisions, rejected
+checks, alerts/jobs and the provisional next-session watchlist. SPY comparison
+uses matching observed account snapshots; missing or synthetic benchmarks
+are labeled. Current open risk uses the latest snapshot and working orders;
+historical working-order state is not invented. Daily digests are e-mailed
+after the report job; the last session of a week/month also sends that period's
+digest, subject to your routing and delivery limits. Short channel limits show
+a truncation notice pointing back to Reports. **Paper validation** displays every criterion,
+with honest missing-data/sample counts; simulator practice never counts.
+
+**Connections** lets an administrator replace encrypted provider, e-mail or webhook
+details and send a delivery test. Supply a reason; the worker reloads without
+a restart. Broker activation is more consequential: both old and new accounts
+must be flat, typed confirmation archives the old run and starts a new baseline.
+It is not a way to rotate keys around an open position.
+
+**Audit log** is administrator-only, filterable and read-only. Use **Glossary**
+or a term's question mark for definitions. **Help** explains failed requests,
+stale workers, conflicts and halts with links to the incident runbook.
 
 ## 13. Troubleshooting
 
 | Symptom | What to check |
 |---|---|
-| Page loads, every panel shows an error | The API is not reachable. Check that the `api` service is running (`docker compose ... ps`). For a local build, `BACKEND_URL` must be set when the frontend is **built**, not only when started. |
-| Sent back to the sign-in page | Your session expired, or you closed the tab. Sign in again. |
+| Page loads, every panel shows an error | The API may be unreachable. Open **Help**, then ask the installation owner to check the secure proxy and API. Do not retry unconfirmed destructive actions blindly. |
+| Sent back to the sign-in page | Your session expired or was revoked. Sign in again. |
 | "account is locked" on sign-in | Ten failed attempts. Ask an administrator to unlock the account. |
-| Stuck on **Choose a new password** | The account has a default or one-time password. Change it to continue, or click **Sign out**. |
-| Lots of "—" on the Overview | No reconciliation has run yet, so there is no account snapshot. Check **Trading activity → Worker runs**. |
+| Setup says the vault is unavailable | The host needs a persistent encryption key shared by API and worker. Ask the installation owner; do not enter credentials until this is fixed. |
+| Paper account will not connect | Use Alpaca paper keys and a flat paper account with no working orders. Read the refusal; nothing was automatically closed or cancelled. |
+| Setup reports a version conflict | Another operation changed the saved state. Reload and review the current choices before retrying. |
+| Stuck on **Password** or **Choose a new password** | The account has a default or one-time password. Change it to continue, or click **Sign out**. |
+| Lots of "—" on Autopilot | Current-run account or benchmark evidence is missing. Check reconciliation and **Trading activity → Worker runs**; missing never means zero. |
+| Header says live updates unavailable | Periodic refresh is active. If it persists, see [live dashboard updates](RUNBOOK.md#live-dashboard-updates). |
 | Scanner shows **No completed scan available** | No scan has run yet. Click **Run daily analysis** (trader or admin), or wait for the scheduled post-close run. |
 | **Run daily analysis** returns an old run number | A scan already exists for that session, so it is shown instead. Tick **Recompute existing daily session** to run again. |
-| AI analysis has no models | No model is in production. Train and promote one ([ML.md](ML.md)). |
+| AI analysis has no models | No model is in production. Missing advice is not a prediction; model research/maintenance is separate from the daily paper routine. |
 | Notifications show `skipped` | E-mail is not configured or the event kind is filtered out. See the **Reason** column. |
 | Buttons for the kill switch or scanner are missing | Your role is `viewer`. |
 

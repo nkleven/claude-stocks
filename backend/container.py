@@ -19,7 +19,10 @@ from backend.core.cache import Cache, build_cache
 from backend.core.calendar import TradingCalendar, get_calendar
 from backend.core.clock import Clock, SystemClock
 from backend.core.config import LoadedTradingConfig, Settings, load_trading_config
+from backend.core.credential_settings import saved_paper_settings
+from backend.core.credentials import CredentialSnapshot, PlatformCredentials
 from backend.core.enums import TradingMode
+from backend.core.errors import ConfigurationError
 from backend.core.jobs import JobManager
 from backend.core.logging import configure_logging, get_logger, register_secrets
 from backend.core.vault import Vault
@@ -30,13 +33,16 @@ from backend.data.service import MarketDataService
 from backend.data.universe import UniverseService
 from backend.database.repositories.system import AuditRepository
 from backend.database.session import Database
+from backend.execution.autopilot import AutopilotService
 from backend.execution.brokers import build_broker
 from backend.execution.live_gate import LiveGate
+from backend.execution.performance import PaperStrategyPerformance
 from backend.execution.records import TradingRecords
 from backend.execution.reports import DailyReporter, PeriodReporter
 from backend.execution.service import TradingService
 from backend.execution.validation import PaperValidation
-from backend.notifications.channels import EmailChannel
+from backend.execution.watchlist import PaperWatchlists
+from backend.notifications.channels import EmailChannel, WebhookChannel
 from backend.notifications.service import NotificationService
 from backend.regime.service import RegimeService
 from backend.risk.service import RiskService
@@ -100,10 +106,41 @@ class AppContainer:
     orgs: OrganizationService
     broker: Any = None  # the broker adapter, or None with BROKER=none
     trader: TradingService | None = None
+    deployment_settings: Settings | None = None
+    credential_versions: tuple[tuple[str, int], ...] = ()
+
+    @property
+    def autopilot(self) -> AutopilotService:
+        if self.trader is not None:
+            return self.trader.autopilot
+        return AutopilotService(
+            self.db,
+            self.trading,
+            self.clock,
+            self.calendar,
+            self.settings.trading_mode.value,
+            enabled=False,
+        )
 
     @property
     def period_reports(self) -> PeriodReporter:
         return PeriodReporter(self.reports)
+
+    @property
+    def strategy_performance(self) -> PaperStrategyPerformance:
+        if self.trader is not None:
+            return self.trader.performance
+        return PaperStrategyPerformance(
+            self.db, self.trading, self.clock, self.settings.trading_mode.value
+        )
+
+    @property
+    def watchlists(self) -> PaperWatchlists:
+        if self.trader is not None:
+            return self.trader.watchlists
+        return PaperWatchlists(
+            self.db, self.trading, self.clock, self.calendar, self.settings.trading_mode.value
+        )
 
     @classmethod
     def build(
@@ -117,7 +154,10 @@ class AppContainer:
         registry: ProviderRegistry | None = None,
         jobs: JobManager | None = None,
         broker: Any = None,
+        vault: Vault | None = None,
+        ai: AIService | None = None,
         configure_logs: bool = True,
+        credential_snapshot: CredentialSnapshot | None = None,
     ) -> AppContainer:
         if configure_logs:
             configure_logging(settings.log_level, settings.log_json)
@@ -126,6 +166,15 @@ class AppContainer:
         clock = clock or SystemClock()
         calendar = get_calendar()
         db = db or Database(settings.database_url, echo=settings.database_echo)
+        deployment_settings = settings
+        vault = vault or Vault.from_settings(settings)
+        if settings.trading_mode is TradingMode.PAPER:
+            credential_snapshot = (
+                credential_snapshot or PlatformCredentials(db, vault, clock, "paper").snapshot()
+            )
+            settings = saved_paper_settings(settings, credential_snapshot)
+        else:
+            credential_snapshot = CredentialSnapshot((), ())
         cache = cache or build_cache(settings.redis_url)
         registry = registry or build_registry(settings, trading.config, clock, calendar)
         edgar = edgar_factory(settings, trading)
@@ -144,16 +193,26 @@ class AppContainer:
             trading.config.notifications,
             clock,
             account_mode,
-            [c for c in (EmailChannel.from_settings(settings),) if c is not None],
+            [
+                c
+                for c in (
+                    EmailChannel.from_settings(settings),
+                    WebhookChannel.from_snapshot(credential_snapshot),
+                )
+                if c is not None
+            ],
         )
         risk = RiskService(db, trading, clock, calendar, account_mode, events=notifications)
-        key, key_persistent = settings.effective_model_signing_key()
-        if not key_persistent:
-            log.warning(
-                "MODEL_SIGNING_KEY is not set: models trained by this process cannot be "
-                "loaded after it exits"
+        if ai is None:
+            key, key_persistent = settings.effective_model_signing_key()
+            if not key_persistent:
+                log.warning(
+                    "MODEL_SIGNING_KEY is not set: models trained by this process cannot be "
+                    "loaded after it exits"
+                )
+            ai = AIService(
+                db, trading, clock, calendar, key, key_persistent, mode=settings.trading_mode
             )
-        ai = AIService(db, trading, clock, calendar, key, key_persistent)
         text = TextAnalysisService(db, trading, clock, edgar)
         live_gate = LiveGate(db, settings, trading, clock, calendar, events=notifications)
         regime = RegimeService(db, trading, clock, calendar)
@@ -170,7 +229,6 @@ class AppContainer:
             events=notifications,
         )
         validation = PaperValidation(db, trading, clock)
-        vault = Vault.from_settings(settings)
         orgs = OrganizationService(db, trading, clock, vault)
         if not vault.persistent:
             log.warning(
@@ -178,10 +236,17 @@ class AppContainer:
                 "(MFA seeds, broker credentials) cannot be read after it exits"
             )
         monitor = PredictionMonitor(db, trading, clock, calendar, events=notifications)
-        reports = DailyReporter(db, trading, clock, calendar, account_mode)
-        records = TradingRecords(db, account_mode)
         if broker is None:
             broker = build_broker(settings, trading, clock, calendar, db, market_data)
+        reports = DailyReporter(
+            db,
+            trading,
+            clock,
+            calendar,
+            account_mode,
+            broker=broker.name if broker else None,
+        )
+        records = TradingRecords(db, account_mode, broker=broker.name if broker else None)
         trader = (
             TradingService(
                 db=db,
@@ -196,6 +261,7 @@ class AppContainer:
                 live_gate=live_gate,
                 events=notifications,
                 regime=regime,
+                connection_version=dict(credential_snapshot.versions).get("paper-broker", 0),
             )
             if broker is not None
             else None
@@ -229,7 +295,53 @@ class AppContainer:
             orgs,
             broker,
             trader,
+            deployment_settings,
+            credential_snapshot.versions,
         )
+
+    def reconfigured(
+        self, trading: LoadedTradingConfig, *, credentials: CredentialSnapshot | None = None
+    ) -> AppContainer:
+        if self.settings.trading_mode is not TradingMode.PAPER:
+            raise ConfigurationError("Hot configuration changes are paper-only.")
+        credentials = (
+            credentials or PlatformCredentials(self.db, self.vault, self.clock, "paper").snapshot()
+        )
+        previous, current = dict(self.credential_versions), dict(credentials.versions)
+        broker_changed = previous.get("paper-broker", 0) != current.get("paper-broker", 0)
+        providers_changed = broker_changed or any(
+            previous.get(name, 0) != current.get(name, 0)
+            for name in previous.keys() | current.keys()
+            if name.startswith("provider.")
+        )
+        rebuild_broker = broker_changed or (
+            providers_changed and self.broker is not None and self.broker.name == "simulated"
+        )
+        if (
+            rebuild_broker
+            and not broker_changed
+            and self.settings.simulated_broker_state_path is None
+        ):
+            raise ConfigurationError(
+                "The simulator needs persistent account storage before changing data connections."
+            )
+        replacement = AppContainer.build(
+            self.deployment_settings or self.settings,
+            trading=trading,
+            clock=self.clock,
+            db=self.db,
+            cache=self.cache,
+            registry=None if providers_changed else self.registry,
+            jobs=self.jobs,
+            broker=None if rebuild_broker else self.broker,
+            vault=self.vault,
+            ai=self.ai.reconfigured(trading),
+            configure_logs=False,
+            credential_snapshot=credentials,
+        )
+        if self.trader is not None and replacement.trader is not None:
+            replacement.trader.sleep = self.trader.sleep
+        return replacement
 
     def record_startup(self, component: str) -> None:
         """Audit the start of a process with the exact rules (config hash) it runs under."""

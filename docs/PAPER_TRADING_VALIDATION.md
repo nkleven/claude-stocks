@@ -9,6 +9,10 @@ environment cannot host. Every trade the test suite produces runs against the in
 `SimulatedBroker` on synthetic bars. Those results are reported in their own
 `simulated` category, which this program never counts.
 
+The [historical worker replay](REPLAY.md) checks automation in an isolated
+simulated account, including transient outages and crash recovery. Even a
+passing 60-session replay contributes **zero** real paper days or trades here.
+
 Passing this program would not guarantee or predict live profitability. It does
 **not** enable live trading. Live trading needs all of the following:
 - the environment gates: `TRADING_MODE=live`, `LIVE_TRADING_ENABLED=true` and the
@@ -30,6 +34,16 @@ The system never moves from paper to live trading by itself.
 The evaluator (`backend/execution/validation.py`) separates trades by `mode` and
 by the broker of the entry order. Each category gets its own statistics. No
 figure adds them together.
+
+Within each paper broker, only its current paper run contributes to the active
+evaluation: snapshots, trades, filled-order audit completeness, reconciliations
+and worker stability are run-scoped. Simulated jobs do not count as real-paper
+stability evidence. An administrator's typed reset in **Settings** archives the
+old episode and starts duration and trade counts again; cash is not replenished,
+and old evidence is retained. Equal timestamps at the reset boundary cannot
+combine records. Historical results remain selectable by their positive
+`paper_run_id` in the trading record/report APIs. A reset does not alter the
+live authorization gate or make the new run validated.
 
 ## 2. Criteria (`paper_trading.validation` in `config/trading.yaml`)
 

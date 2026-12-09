@@ -7,10 +7,16 @@ import threading
 import urllib.error
 import urllib.request
 
+import httpx
 import pytest
 
 from backend.core.config import Settings
-from backend.execution.worker_health import WorkerHealthServer, WorkerHeartbeat
+from backend.execution.worker_health import (
+    ExternalHeartbeat,
+    WorkerHealthServer,
+    WorkerHeartbeat,
+    WorkerWatchdog,
+)
 
 
 def _get(port: int, path: str = "/health") -> tuple[int, dict]:
@@ -66,3 +72,50 @@ def test_settings_default_to_no_health_endpoint():
     s = Settings(_env_file=None)
     assert s.worker_health_port is None
     assert s.worker_health_max_stall_seconds == 3600
+
+
+def test_watchdog_exits_stalled_worker_but_not_clean_shutdown():
+    now = [0]
+    hb = WorkerHeartbeat(60, monotonic=lambda: now[0])
+    exits = []
+    watchdog = WorkerWatchdog(hb, fatal=exits.append)
+    assert watchdog.check() and exits == []
+    now[0] = 61
+    assert not watchdog.check() and exits == [1]
+    hb.stopped()
+    assert watchdog.check() and exits == [1]
+    watchdog.start()
+    watchdog.stop()
+
+
+def test_external_heartbeat_is_bounded_no_redirect_and_never_logs_url(caplog):
+    now, requests = [0], []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(503)
+
+    heartbeat = ExternalHeartbeat(
+        "https://monitor.example/private-secret-token",
+        monotonic=lambda: now[0],
+        transport=httpx.MockTransport(handle),
+    )
+    try:
+        heartbeat.ping()
+        heartbeat.ping()
+        assert len(requests) == 1
+        assert requests[0].content == b""
+        assert "private-secret-token" not in caplog.text
+        now[0] = 61
+        heartbeat.ping()
+        assert len(requests) == 2
+    finally:
+        heartbeat.close()
+
+
+@pytest.mark.parametrize(
+    "url", ["http://example.com/ping", "file:///etc/passwd", "https://user:pass@example.com/ping"]
+)
+def test_heartbeat_refuses_insecure_or_embedded_credentials(url):
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, heartbeat_url=url)

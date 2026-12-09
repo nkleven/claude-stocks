@@ -2,7 +2,8 @@
 
 Database: ``TEST_DATABASE_URL`` (e.g. PostgreSQL) if set, else a temporary SQLite file.
 Migrations run once per session through Alembic (so the migration itself is tested);
-every test starts with empty tables.
+every test starts with empty tables and an explicit completed synthetic setup.
+Setup tests remove that fixture state to exercise a genuinely fresh installation.
 
 Settings: every test starts from a clean environment. Variables that ``Settings``
 reads (provider/broker keys, SMTP, trading mode, ...) are removed and the ``.env``
@@ -24,6 +25,7 @@ from backend.core.calendar import TradingCalendar
 from backend.core.clock import FixedClock
 from backend.core.config import DEFAULT_TRADING_CONFIG, Settings, load_trading_config
 from backend.database.base import Base
+from backend.database.models import SetupState
 from backend.database.session import Database, run_migrations
 
 
@@ -84,7 +86,7 @@ def migrated_db(db_url):
 
 
 @pytest.fixture
-def db(migrated_db) -> Database:
+def db(migrated_db, clock) -> Database:
     tables = [t.name for t in reversed(Base.metadata.sorted_tables)]
     with migrated_db.engine.begin() as conn:
         if conn.dialect.name == "postgresql":
@@ -92,6 +94,17 @@ def db(migrated_db) -> Database:
         else:
             for t in tables:
                 conn.exec_driver_sql(f"DELETE FROM {t}")  # noqa: S608 - fixed table names
+    with migrated_db.session() as s:
+        s.add(
+            SetupState(
+                id=1,
+                version=1,
+                progress={},
+                completed_at=clock.now(),
+                updated_at=clock.now(),
+                updated_by="synthetic-test-fixture",
+            )
+        )
     return migrated_db
 
 

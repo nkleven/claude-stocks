@@ -1,0 +1,82 @@
+{
+  "__inputs": [
+    {"name": "DS_PROMETHEUS", "label": "Prometheus", "type": "datasource", "pluginId": "prometheus", "pluginName": "Prometheus"}
+  ],
+  "id": null,
+  "uid": "ats-paper-autopilot",
+  "title": "Paper autopilot operations",
+  "description": "Stored paper evidence, not broker probes. Empty series are unknown. Order outcomes are current-state gauges, not counters. Cycle latency is the last completed cycle, not a percentile.",
+  "tags": ["paper", "autopilot"],
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {"from": "now-24h", "to": "now"},
+  "templating": {"list": [
+    {"name": "instance", "type": "query", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "definition": "label_values(ats_build_info, instance)", "query": {"query": "label_values(ats_build_info, instance)", "refId": "instance"}, "refresh": 1}
+  ]},
+  "panels": [
+    {
+      "id": 1, "type": "stat", "title": "Autopilot state (1 = current)",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "ats_autopilot_state{instance=~\"$instance\"}", "legendFormat": "{{state}}", "instant": true}],
+      "fieldConfig": {"defaults": {"min": 0, "max": 1, "noValue": "Unknown"}, "overrides": []}
+    },
+    {
+      "id": 2, "type": "stat", "title": "Exact leader progress (1 = healthy)",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"refId": "A", "expr": "ats_worker_heartbeat_healthy{instance=~\"$instance\"}", "legendFormat": "Fresh exact-lease progress", "instant": true},
+        {"refId": "B", "expr": "ats_worker_leader_held{instance=~\"$instance\"}", "legendFormat": "Exact lease held", "instant": true},
+        {"refId": "C", "expr": "ats_worker_expected{instance=~\"$instance\"}", "legendFormat": "Worker expected", "instant": true}
+      ],
+      "fieldConfig": {"defaults": {"min": 0, "max": 1, "noValue": "Unknown"}, "overrides": []}
+    },
+    {
+      "id": 3, "type": "timeseries", "title": "Last completed cycle duration",
+      "gridPos": {"x": 0, "y": 5, "w": 12, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "ats_cycle_last_duration_seconds{instance=~\"$instance\"}", "legendFormat": "Last cycle"}],
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0, "noValue": "No completed cycle"}, "overrides": []}
+    },
+    {
+      "id": 4, "type": "timeseries", "title": "Current paper-run order states (not cumulative)",
+      "gridPos": {"x": 12, "y": 5, "w": 12, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "ats_order_outcomes{instance=~\"$instance\"}", "legendFormat": "{{broker}} run {{paper_run_id}}: {{status}}"}],
+      "fieldConfig": {"defaults": {"min": 0, "decimals": 0, "noValue": "Unknown"}, "overrides": []}
+    },
+    {
+      "id": 5, "type": "table", "title": "Daily data freshness per symbol (1 = current status)",
+      "gridPos": {"x": 0, "y": 12, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "ats_data_freshness{instance=~\"$instance\"} == 1", "format": "table", "instant": true}],
+      "fieldConfig": {"defaults": {"noValue": "Unknown"}, "overrides": []}
+    },
+    {
+      "id": 6, "type": "timeseries", "title": "Failed / partial jobs in the last hour (active run)",
+      "gridPos": {"x": 12, "y": 12, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "ats_worker_job_failures_last_hour{instance=~\"$instance\"}", "legendFormat": "{{kind}}"}],
+      "fieldConfig": {"defaults": {"min": 0, "decimals": 0, "noValue": "Unknown"}, "overrides": []}
+    },
+    {
+      "id": 7, "type": "timeseries", "title": "Broker recovery (1 = suspended / circuit not closed)",
+      "gridPos": {"x": 0, "y": 20, "w": 12, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"refId": "A", "expr": "ats_broker_entries_suspended{instance=~\"$instance\"}", "legendFormat": "Entries suspended"},
+        {"refId": "B", "expr": "ats_broker_circuit_open{instance=~\"$instance\"}", "legendFormat": "Reported worker circuit"}
+      ],
+      "fieldConfig": {"defaults": {"min": 0, "max": 1, "noValue": "Unknown"}, "overrides": []}
+    },
+    {
+      "id": 8, "type": "timeseries", "title": "Clean reconciliation fraction (up to 100 current-run checks)",
+      "gridPos": {"x": 12, "y": 20, "w": 12, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"refId": "A", "expr": "ats_reconciliation_clean_ratio{instance=~\"$instance\"}", "legendFormat": "Clean fraction"}],
+      "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0, "max": 1, "noValue": "No checks yet"}, "overrides": []}
+    }
+  ]
+}

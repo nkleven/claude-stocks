@@ -220,6 +220,15 @@ class IngestionRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
+class MfaRecoveryCode(Base):
+    __tablename__ = "mfa_recovery_codes"
+
+    user_id: Mapped[int] = mapped_column(BigIntPK, ForeignKey("users.id"), primary_key=True)
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -515,6 +524,7 @@ class AccountSnapshot(Base):
     ts: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
     session_date: Mapped[date] = mapped_column(Date, index=True)
     mode: Mapped[str] = mapped_column(String(8))
+    paper_run_id: Mapped[int | None] = mapped_column(ForeignKey("paper_runs.id"), index=True)
     source: Mapped[str] = mapped_column(String(32))
     equity: Mapped[float] = mapped_column(Float)
     cash: Mapped[float] = mapped_column(Float)
@@ -553,6 +563,7 @@ class RiskDecisionRecord(Base):
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
     mode: Mapped[str] = mapped_column(String(8), index=True)
+    paper_run_id: Mapped[int | None] = mapped_column(ForeignKey("paper_runs.id"), index=True)
     idempotency_key: Mapped[str] = mapped_column(String(128))
     symbol: Mapped[str] = mapped_column(String(16))
     side: Mapped[str] = mapped_column(String(8))
@@ -832,6 +843,7 @@ class Order(Base):
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
     mode: Mapped[str] = mapped_column(String(8))
     broker: Mapped[str] = mapped_column(String(16))
+    paper_run_id: Mapped[int | None] = mapped_column(ForeignKey("paper_runs.id"), index=True)
     client_order_id: Mapped[str] = mapped_column(String(128))
     broker_order_id: Mapped[str | None] = mapped_column(String(64))
     parent_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), index=True)
@@ -843,6 +855,12 @@ class Order(Base):
         ForeignKey("signals.id", ondelete="SET NULL"), index=True
     )
     signal_ref: Mapped[str | None] = mapped_column(String(200), index=True)
+    watchlist_id: Mapped[int | None] = mapped_column(
+        ForeignKey("session_watchlists.id"), index=True
+    )
+    scanner_candidate_id: Mapped[int | None] = mapped_column(
+        ForeignKey("scanner_candidates.id"), index=True
+    )
     # The trade an exit or a leg belongs to (no foreign key: trades reference their
     # entry order, and SQLite cannot add the second half of a cycle later).
     trade_id: Mapped[int | None] = mapped_column(BigIntPK, index=True)
@@ -892,6 +910,7 @@ class Trade(Base):
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
     mode: Mapped[str] = mapped_column(String(8))
+    paper_run_id: Mapped[int | None] = mapped_column(ForeignKey("paper_runs.id"), index=True)
     symbol: Mapped[str] = mapped_column(String(16))
     strategy: Mapped[str | None] = mapped_column(String(64), index=True)
     direction: Mapped[str] = mapped_column(String(8))
@@ -914,6 +933,150 @@ class Trade(Base):
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
 
 
+class SessionWatchlist(Base):
+    """Immutable paper-session selection; scanner inputs are from the prior session."""
+
+    __tablename__ = "session_watchlists"
+    __table_args__ = (
+        UniqueConstraint("session_date"),
+        CheckConstraint(
+            "universe_mode IN ('static', 'scanner', 'both')", name="valid_universe_mode"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    session_date: Mapped[date] = mapped_column(Date)
+    universe_mode: Mapped[str] = mapped_column(String(8))
+    scanner_run_id: Mapped[int | None] = mapped_column(ForeignKey("scanner_runs.id"))
+    entries: Mapped[list[dict[str, Any]]] = mapped_column(JSONType)
+    config_sha256: Mapped[str] = mapped_column(String(64))
+    details: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class PaperSettingsVersion(Base):
+    """Immutable human settings history; rollback appends a new version."""
+
+    __tablename__ = "paper_settings_versions"
+    __table_args__ = (CheckConstraint("id > 0", name="positive_version"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    base_sha256: Mapped[str] = mapped_column(String(64))
+    config_sha256: Mapped[str] = mapped_column(String(64))
+    overlay: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    actor: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(Text)
+    rollback_of: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class SetupState(Base):
+    """Non-secret first-run progress. A missing row is incomplete, never implicit consent."""
+
+    __tablename__ = "setup_state"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="singleton"),
+        CheckConstraint("version > 0", name="positive_version"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    version: Mapped[int] = mapped_column(Integer)
+    progress: Mapped[dict[str, bool]] = mapped_column(JSONType, default=dict)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    updated_by: Mapped[str] = mapped_column(String(64))
+
+
+class PlatformSecret(Base):
+    """Single-account application credentials; ciphertext is never an API response."""
+
+    __tablename__ = "platform_secrets"
+    __table_args__ = (CheckConstraint("version > 0", name="positive_version"),)
+
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer)
+    ciphertext: Mapped[str | None] = mapped_column(Text)
+    fingerprint: Mapped[str | None] = mapped_column(String(8))
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    updated_by: Mapped[str] = mapped_column(String(64))
+
+
+class PaperRun(Base):
+    """A retained account episode; closing one never deletes its evidence."""
+
+    __tablename__ = "paper_runs"
+    __table_args__ = (
+        Index(
+            "uq_paper_runs_active",
+            "broker",
+            unique=True,
+            postgresql_where=text("ended_at IS NULL"),
+            sqlite_where=text("ended_at IS NULL"),
+        ),
+        Index(
+            "uq_paper_runs_legacy",
+            "broker",
+            unique=True,
+            postgresql_where=text("is_legacy"),
+            sqlite_where=text("is_legacy"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    broker: Mapped[str] = mapped_column(String(16))
+    account_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    label: Mapped[str] = mapped_column(String(80))
+    is_legacy: Mapped[bool] = mapped_column(Boolean, default=False)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    ended_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    actor: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(Text)
+
+
+class PaperResetRequest(Base):
+    """Durable reset request; an unfinished request blocks new entries."""
+
+    __tablename__ = "paper_reset_requests"
+    __table_args__ = (
+        CheckConstraint("status IN ('pending', 'failed', 'completed')", name="valid_status"),
+        CheckConstraint("stage IN ('closing', 'archived', 'completed')", name="valid_stage"),
+        Index(
+            "uq_paper_reset_requests_unfinished",
+            "broker",
+            unique=True,
+            postgresql_where=text("status <> 'completed'"),
+            sqlite_where=text("status <> 'completed'"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    broker: Mapped[str] = mapped_column(String(16))
+    expected_run_id: Mapped[int] = mapped_column(BigIntPK)
+    label: Mapped[str] = mapped_column(String(80))
+    actor: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16))
+    stage: Mapped[str] = mapped_column(String(16))
+    new_run_id: Mapped[int | None] = mapped_column(ForeignKey("paper_runs.id"))
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class PaperStrategyControl(Base):
+    """Disable-only automatic strategy controls; human resume starts a new sample."""
+
+    __tablename__ = "paper_strategy_controls"
+
+    strategy: Mapped[str] = mapped_column(String(64), primary_key=True)
+    disabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    reason: Mapped[str] = mapped_column(Text)
+    updated_by: Mapped[str] = mapped_column(String(64))
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    review_since: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+
+
 class Reconciliation(Base):
     """One comparison of the broker's account, positions and orders with the
     journal. Discrepancies are reported, never silently corrected."""
@@ -927,6 +1090,7 @@ class Reconciliation(Base):
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
     mode: Mapped[str] = mapped_column(String(8))
     broker: Mapped[str] = mapped_column(String(16))
+    paper_run_id: Mapped[int | None] = mapped_column(ForeignKey("paper_runs.id"), index=True)
     status: Mapped[str] = mapped_column(String(16), index=True)
     account: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
     positions: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list)
@@ -941,6 +1105,29 @@ class Reconciliation(Base):
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
+class AutopilotState(Base):
+    """Paper-only singleton; risk halts overlay, never replace, the operator's intent."""
+
+    __tablename__ = "autopilot_state"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="singleton"),
+        CheckConstraint("state IN ('running', 'paused', 'halted', 'stopped')", name="valid_state"),
+        CheckConstraint(
+            "desired_state IN ('running', 'paused', 'stopped')", name="valid_desired_state"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    state: Mapped[str] = mapped_column(String(16))
+    desired_state: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str] = mapped_column(Text)
+    desired_reason: Mapped[str] = mapped_column(Text)
+    broker_paused: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    broker_reason: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    updated_by: Mapped[str] = mapped_column(String(64))
+
+
 class WorkerRun(Base):
     """One scheduled (or manually started) job: a trading cycle, daily ingestion
     or a daily report. ``slot`` is the decision time or session the job is for."""
@@ -949,7 +1136,8 @@ class WorkerRun(Base):
     __table_args__ = (
         CheckConstraint("mode IN ('paper', 'live')", name="valid_mode"),
         CheckConstraint(
-            "kind IN ('trading_cycle', 'ingestion', 'daily_report', 'market_analysis')",
+            "kind IN ('trading_cycle', 'ingestion', 'daily_report', 'market_analysis', "
+            "'news', 'earnings', 'instruments', 'model_maintenance')",
             name="valid_kind",
         ),
         CheckConstraint(
@@ -961,7 +1149,10 @@ class WorkerRun(Base):
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
     mode: Mapped[str] = mapped_column(String(8))
-    kind: Mapped[str] = mapped_column(String(16))
+    broker: Mapped[str | None] = mapped_column(String(16))
+    paper_run_id: Mapped[int | None] = mapped_column(ForeignKey("paper_runs.id"), index=True)
+    config_sha256: Mapped[str | None] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(32))
     slot: Mapped[datetime] = mapped_column(UTCDateTime())
     status: Mapped[str] = mapped_column(String(16))
     summary: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
@@ -974,12 +1165,15 @@ class WorkerRun(Base):
 class DailyReport(Base):
     __tablename__ = "daily_reports"
     __table_args__ = (
-        UniqueConstraint("mode", "session_date"),
+        UniqueConstraint("mode", "session_date", "paper_run_id", "broker"),
         CheckConstraint("mode IN ('paper', 'live')", name="valid_mode"),
+        CheckConstraint("paper_run_id >= 0", name="non_negative_run"),
     )
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
     mode: Mapped[str] = mapped_column(String(8))
+    paper_run_id: Mapped[int] = mapped_column(BigIntPK, default=0, server_default="0")
+    broker: Mapped[str] = mapped_column(String(16), default="", server_default="")
     session_date: Mapped[date] = mapped_column(Date)
     report: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime())

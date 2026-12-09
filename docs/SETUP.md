@@ -13,7 +13,9 @@
 ```bash
 cp .env.example .env
 # Edit .env: set POSTGRES_PASSWORD, JWT_SECRET and MODEL_SIGNING_KEY (each >= 32
-# chars, different values) and any provider keys.
+# chars, different values), plus a persistent CREDENTIAL_ENCRYPTION_KEYS value.
+# Generate the vault key separately; keep the same key on API and worker:
+python -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
 python -c "import secrets; print(secrets.token_urlsafe(48))"   # run once per secret
 
 docker compose --env-file .env -f docker/docker-compose.yml up -d --build
@@ -23,10 +25,15 @@ curl http://127.0.0.1:8000/ready
 Then open the dashboard at http://127.0.0.1:3000 and sign in as the default
 administrator ([First sign-in](#first-sign-in-the-default-administrator)).
 
-The stack runs PostgreSQL, Redis, a one-shot `migrate` service and the API (bound to
+The stack runs PostgreSQL, Redis, a one-shot `migrate` service, the paper worker,
+the dashboard and the API (bound to
 `127.0.0.1:8000`; put a TLS reverse proxy in front for remote access). The image runs
 as a non-root user with `ENVIRONMENT=production`, which refuses to start without
-`JWT_SECRET` and `MODEL_SIGNING_KEY`. Any CLI command can be run in the container:
+`JWT_SECRET` and `MODEL_SIGNING_KEY`. Browser credential storage also requires
+the persistent vault key. Keep its backup separate from encrypted database
+backups; losing it makes saved credentials and MFA seeds unrecoverable.
+Broker/provider/SMTP credentials can be saved through `/setup`, without
+restarting the API or worker. Any advanced CLI command can be run in the container:
 
 ```bash
 docker compose --env-file .env -f docker/docker-compose.yml run --rm api ingest bars --symbols SPY,AAPL
@@ -68,10 +75,16 @@ creates one administrator with a fixed, documented password:
 |---|---|
 | `admin` | `ChangeMe-Admin-1!` |
 
-The first sign-in with it must choose a new password: the dashboard opens
-**Choose a new password**, and the API answers every request except
-`POST /api/v1/auth/password`, `GET /api/v1/auth/me` and
-`POST /api/v1/auth/logout-all` with 403 `password_change_required` until it is
+The first admin sign-in opens the resumable **Set up paper autopilot** wizard at
+`/setup`, beginning with a required new password. Follow its password, MFA,
+paper-account, provider, e-mail, risk, strategy and review steps
+([walkthrough](USER_GUIDE.md#first-sign-in-on-a-new-install)). The worker waits
+for verified setup; it never replaces missing Alpaca credentials with a simulator.
+Other accounts with a required password change still use **Choose a new password**.
+The API answers protected requests except
+`POST /api/v1/auth/password`, `GET /api/v1/auth/me`, `GET /api/v1/auth/session` and
+`POST /api/v1/auth/logout-all` and read-only `GET /api/v1/setup`
+with 403 `password_change_required` until it is
 changed. The new password follows the usual rules (below) and can never be the
 default again; changing it signs out every other session of the account.
 
@@ -123,11 +136,39 @@ Set `BROKER=simulated` (no keys; set `SIMULATED_BROKER_STATE_PATH` to keep the
 account across restarts) or `BROKER=alpaca` with paper keys
 ([EXECUTION.md](EXECUTION.md#connecting-an-alpaca-paper-account)). Then:
 
+Compose starts the paper worker automatically (no `--profile trading` needed).
+It probes `/health` on internal port 8081 and restarts on process exit.
+The paper-only Docker command also runs a progress watchdog: a stalled loop
+exits the process, allowing Docker's restart policy to restart it and perform
+startup reconciliation. Docker alone does not restart unhealthy containers.
+Optionally set `HEARTBEAT_URL` to a private HTTPS health-monitor ping URL; the
+paper loop sends an empty request at most once a minute. Treat this URL as a
+secret. No trading data is sent, and redirects are refused.
+With `BROKER=none`, start only the analysis/dashboard services instead:
+`docker compose --env-file .env -f docker/docker-compose.yml up -d api frontend`.
+The fresh-install example uses `BROKER=simulated`; application Settings still
+default to `none`. No market data is bundled.
+
+Authenticated viewer API: `GET /api/v1/autopilot` (state/reason, next scheduled
+job, last run per job, NYSE clock). Traders may `POST /api/v1/autopilot/pause`
+or `/resume` with `{"reason": "your explanation"}`. These are paper-only,
+entry-only controls; exits and protective stops continue and resume never
+clears a halt or kill switch. Dashboard buttons arrive in a later PR.
+
+Paper recovery also runs news ingestion each cycle and earnings/instrument
+ingestion weekly. After daily bars, it checks the last 60 sessions for missing
+bars and attempts up to two bounded repairs. Symbols with unresolved gaps are
+excluded from entries, not exits. Unconfigured optional feeds are explicitly
+reported as unavailable, not fabricated. Broker outages pause entries; only
+a healthy clock and clean reconciliation release that automatic pause. A
+manual pause remains in force. See [RISK_POLICY.md](RISK_POLICY.md#5-halts-and-the-kill-switch)
+for the narrowly scoped paper daily-loss recovery rule.
+
 ```bash
 trading trade account          # the broker account (read-only)
 trading trade reconcile        # compare the journal with the broker; places nothing
 trading worker run --once      # run what is due now
-trading worker run             # the schedule (Docker: --profile trading)
+trading worker run --paper-only # the paper schedule (Docker starts this by default)
 trading trade status | orders | trades | runs | report --generate
 ```
 
@@ -150,6 +191,14 @@ step, with upgrades, restores and incident procedures: [RUNBOOKS.md](RUNBOOKS.md
   peer is trusted (`FORWARDED_ALLOW_IPS`); without a TLS proxy that overwrites
   the header, a client can choose its own address and evade the per-address
   limit (the per-username limit and the account lock still apply).
+* API-wide quotas: `API_REQUESTS_PER_IP` (600) and `API_REQUESTS_PER_USER` (300)
+  per `API_RATE_WINDOW_SECONDS` (60), including read-only requests. Health,
+  readiness and token-protected metrics are excluded. Redis counters are atomic
+  and shared. On cache outage, logged, stricter **per-process aggregate** budgets
+  replace shared counters (`X-RateLimit-Backend: degraded-local`); they are not
+  shared across replicas. Emergency kill-switch activation has independent
+  bounded quotas so normal traffic cannot exhaust its allowance. Worker
+  leadership still fails closed; this fallback does not authorize trading.
 
 ## Users and roles
 
@@ -170,6 +219,12 @@ Argon2id hashes. Ten consecutive failed logins lock an account until an admin ca
 Interactive documentation: `/docs` (OpenAPI). Authenticate with
 `POST /api/v1/auth/token` (form fields `username`, `password`) and send
 `Authorization: Bearer <token>`.
+
+The browser instead uses `POST /api/v1/auth/session`, same-origin secure cookies
+and session-bound CSRF headers. `GET /api/v1/auth/session` restores only metadata.
+Serve remote dashboard access over HTTPS; cookies never have an insecure mode.
+Both login forms accept `otp` or `recovery_code` for an MFA-enabled user, but not
+both. Migration 0020 invalidates existing tokens; sign in again after upgrading.
 
 | Endpoint | Role | Purpose |
 |---|---|---|

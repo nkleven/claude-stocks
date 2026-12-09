@@ -17,10 +17,71 @@ from __future__ import annotations
 import hashlib
 import math
 
+from fastapi import HTTPException, Request
+
 from backend.core.cache import Cache
+from backend.core.config import Settings
 from backend.core.logging import get_logger
 
 log = get_logger(__name__)
+
+
+class ApiThrottle:
+    """Shared limits, with stricter process-wide budgets during cache outages."""
+
+    def __init__(self, cache: Cache, settings: Settings):
+        self.cache, self.settings = cache, settings
+
+    def _check(self, request: Request, category: str, identity: str, limit: int) -> None:
+        key = f"api:{category}:{hashlib.sha256(identity.encode()).hexdigest()}"
+        count = self.cache.incr(key, self.settings.api_rate_window_seconds)
+        counters = self.cache
+        if count is None:
+            # Four aggregate keys bound memory and prevent rotating identities
+            # from evading the degraded per-process budget.
+            log.warning("Shared API throttle unavailable; stricter local budgets active")
+            counters = request.app.state.api_fallback
+            key = f"api-degraded:{category}"
+            count = counters.incr(key, self.settings.api_rate_window_seconds)
+            request.state.api_rate_degraded = True
+            assert count is not None
+        if count > limit:
+            wait = counters.ttl(key)
+            raise HTTPException(
+                429,
+                "Too many requests. Wait a moment and try again.",
+                headers={
+                    "Retry-After": str(
+                        max(
+                            1,
+                            math.ceil(
+                                wait if wait is not None else self.settings.api_rate_window_seconds
+                            ),
+                        )
+                    )
+                },
+            )
+
+    def ip(self, request: Request) -> None:
+        emergency = request.url.path == "/api/v1/risk/kill-switch/activate"
+        self._check(
+            request,
+            "emergency-ip" if emergency else "ip",
+            request.client.host if request.client else "unknown",
+            self.settings.api_requests_per_ip,
+        )
+
+    def user(self, request: Request, username: str) -> None:
+        if getattr(request.state, "api_user_counted", False):
+            return
+        emergency = request.url.path == "/api/v1/risk/kill-switch/activate"
+        self._check(
+            request,
+            "emergency-user" if emergency else "user",
+            username,
+            self.settings.api_requests_per_user,
+        )
+        request.state.api_user_counted = True
 
 
 def _user_key(username: str) -> str:

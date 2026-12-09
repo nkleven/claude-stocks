@@ -7,7 +7,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST
 
 from backend import __version__
 from backend.api.deps import CurrentUser, get_container, require_admin, require_viewer
@@ -55,7 +55,7 @@ def metrics(request: Request, container: AppContainer = Depends(get_container)) 
             "invalid metrics token",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    body = generate_latest(request.app.state.metrics.registry)
+    body = request.app.state.metrics.render(container)
     return Response(body, media_type=CONTENT_TYPE_LATEST)
 
 

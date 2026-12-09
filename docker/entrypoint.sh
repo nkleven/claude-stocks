@@ -3,6 +3,7 @@
 #   api      run the API server (migrations are applied by the separate `migrate` service)
 #   migrate  apply database migrations (and the app role, if configured) and exit
 #   worker   run the trading schedule (needs BROKER and REDIS_URL; see docs/SETUP.md)
+#   paper-worker  default Compose worker; refuses every non-paper mode
 #   *        any other `trading` CLI command, e.g. `ingest bars --symbols AAPL`
 set -eu
 case "${1:-api}" in
@@ -20,6 +21,9 @@ case "${1:-api}" in
     ;;
   worker)
     exec trading worker run
+    ;;
+  paper-worker)
+    exec trading worker run --paper-only
     ;;
   *)
     exec trading "$@"

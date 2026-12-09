@@ -36,6 +36,7 @@ class Bar:
     vwap: float | None = None
     trade_count: int | None = None
     feed_type: DataFeedType = DataFeedType.HISTORICAL
+    available_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +125,7 @@ class NewsItem:
     source: str | None = None
     author: str | None = None
     provider_sentiment: dict[str, Any] | None = None
+    available_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

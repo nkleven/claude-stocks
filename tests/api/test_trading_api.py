@@ -4,9 +4,11 @@ confirmations, records, reports, the live gate and broker errors."""
 from __future__ import annotations
 
 from datetime import timedelta
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import func, select
 
 from backend.api.app import create_app
 from backend.brokerages.simulated import SimulatedBroker
@@ -18,6 +20,7 @@ from backend.core.errors import BrokerAuthError
 from backend.core.jobs import JobManager
 from backend.core.security import hash_password
 from backend.data.providers.registry import ProviderRegistry
+from backend.database.models import PaperResetRequest, PaperRun
 from backend.database.repositories.system import UserRepository
 from tests.api.conftest import JWT, PASSWORDS, token
 from tests.fixtures import random_walk_frame, start_for, store_frame
@@ -51,6 +54,17 @@ def build(db, calendar, cache, *, broker_factory=None, regime=False):
         broker="simulated" if broker is not None else "none",
     )
     trading = load_trading_config(DEFAULT_TRADING_CONFIG)
+    trading = trading.model_copy(
+        update={
+            "config": trading.config.model_copy(
+                update={
+                    "universe": trading.config.universe.model_copy(
+                        update={"symbols": ["AAA", "BBB"]}
+                    )
+                }
+            )
+        }
+    )
     if not regime:
         # These tests exercise execution, not the regime policy: no index data is
         # stored, which (correctly) makes the regime unknown and blocks entries.
@@ -100,6 +114,91 @@ def test_without_a_broker_reads_work_and_actions_conflict(client):
     assert client.post(f"{T}/cycle", json=CONFIRM, headers=trader).status_code == 409
     assert client.get(f"{T}/orders", headers=viewer).json() == []
     assert client.get(f"{T}/status").status_code == 401
+
+
+def test_paper_reset_api_requires_admin_typed_confirmation_and_preserves_history(sim):
+    client, c, *_ = sim
+    admin, trader, viewer = (token(client, role) for role in ("admin", "trader", "viewer"))
+    assert client.post(f"{T}/cycle", json=CONFIRM, headers=trader).json()["submitted"] == 1
+    payload = {
+        "operation_id": str(uuid4()),
+        "expected_run_id": 0,
+        "label": "New paper experiment",
+        "reason": "Restart the separately measured validation program",
+        "confirmation": "RESET PAPER ACCOUNT",
+    }
+    for headers in (viewer, trader):
+        assert client.get("/api/v1/paper-runs", headers=headers).status_code == 200
+        assert (
+            client.post("/api/v1/paper-runs/reset", json=payload, headers=headers).status_code
+            == 403
+        )
+    assert client.post("/api/v1/paper-runs/reset", json=payload).status_code == 401
+    invalid = client.post(
+        "/api/v1/paper-runs/reset",
+        headers=admin,
+        json={**payload, "confirmation": "yes"},
+    )
+    assert invalid.status_code == 422
+    assert c.broker.get_positions()
+    with c.db.session() as s:
+        assert s.scalar(select(func.count()).select_from(PaperResetRequest)) == 0
+    reset = client.post("/api/v1/paper-runs/reset", headers=admin, json=payload)
+    assert reset.status_code == 200, reset.text
+    state = client.get("/api/v1/paper-runs", headers=viewer).json()
+    assert state["pending"] is None and len(state["runs"]) == 2
+    assert state["active"]["label"] == payload["label"]
+    old = next(row for row in state["runs"] if row["ended_at"])
+    assert client.get(f"{T}/trades", headers=viewer).json() == []
+    archived = client.get(f"{T}/trades?paper_run_id={old['id']}", headers=viewer).json()
+    assert archived and archived[0]["paper_run_id"] == old["id"]
+    assert archived[0]["exit_reason"] == "paper_reset"
+    assert client.get(f"{T}/performance", headers=viewer).json()["strategies"] == []
+    assert (
+        client.post("/api/v1/paper-runs/reset", headers=admin, json=payload).json() == reset.json()
+    )
+    assert client.get("/api/v1/autopilot", headers=viewer).json()["state"] == "paused"
+
+
+def test_paper_reset_refuses_a_valid_live_configuration_before_any_mutation(sim):
+    from backend.core.config import LIVE_TRADING_CONFIRMATION_PHRASE
+    from backend.core.errors import RiskControlStateError
+    from backend.execution.paper_reset import PaperAccountReset
+
+    client, c, *_ = sim
+    admin = token(client, "admin")
+    c.settings = load_settings(
+        _env_file=None,
+        environment="test",
+        database_url=c.db.url,
+        redis_url=None,
+        jwt_secret=JWT,
+        broker="alpaca",
+        trading_mode="live",
+        live_trading_enabled=True,
+        live_trading_confirmation=LIVE_TRADING_CONFIRMATION_PHRASE,
+        alpaca_live_api_key_id="synthetic-live-test-id",
+        alpaca_live_api_secret_key="synthetic-live-test-secret",
+    )
+    payload = {
+        "operation_id": str(uuid4()),
+        "expected_run_id": 0,
+        "label": "Must not start",
+        "reason": "Live must refuse paper automation",
+        "confirmation": "RESET PAPER ACCOUNT",
+    }
+    assert client.post("/api/v1/paper-runs/reset", headers=admin, json=payload).status_code == 403
+    c.trader.live_gate.settings = c.settings
+    with pytest.raises(RiskControlStateError, match=r"only.*paper"):
+        PaperAccountReset(c.trader, c.reports).run(**payload, actor="admin")
+    c.risk.account_mode = "live"
+    with c.db.session() as s:
+        with pytest.raises(RiskControlStateError, match="paper-only"):
+            c.risk.reset_paper_run(
+                s, broker="alpaca", snapshot_id=1, actor="admin", reason="No mutation"
+            )
+        assert s.scalar(select(func.count()).select_from(PaperRun)) == 0
+        assert s.scalar(select(func.count()).select_from(PaperResetRequest)) == 0
 
 
 def test_unknown_regime_blocks_entries_through_a_full_cycle(db, calendar, cache):

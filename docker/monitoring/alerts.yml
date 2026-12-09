@@ -1,8 +1,8 @@
 # Alerts for what the application cannot report about itself (it is down, its
 # database is gone, the worker stopped) plus the states an operator must act on.
 # The application also e-mails most of these itself (docs/DASHBOARD.md); these
-# rules are the independent second path. Times are UTC; the worker runs cycles
-# every 15 minutes between 09:45 and 15:45 New York time on trading days.
+# rules are the independent second path. Leader progress is checked at all times,
+# not inferred from UTC trading hours (which misclassify holidays and DST).
 groups:
   - name: ats
     rules:
@@ -34,7 +34,7 @@ groups:
         expr: ats_kill_switch_active == 1
         labels: {severity: warning}
         annotations:
-          summary: "Kill switch is on: no new entries"
+          summary: "Kill switch is on: no new orders, including closes"
           runbook: "docs/RUNBOOKS.md#kill-switch-and-halts"
 
       - alert: ATSTradingHalted
@@ -61,15 +61,36 @@ groups:
           runbook: "docs/RUNBOOKS.md#broker-unavailable"
 
       - alert: ATSWorkerStalled
-        # During the trading window on weekdays no trading cycle for 45 minutes.
-        # (Exchange holidays will fire this; silence it on those days.)
         expr: |
-          (time() - max(ats_worker_last_run_timestamp_seconds{kind="trading_cycle"}) > 2700)
-          and on() (hour() >= 14 and hour() < 20) and on() (day_of_week() >= 1 and day_of_week() <= 5)
+          (ats_worker_expected == 1) and on(job, instance) (ats_worker_heartbeat_healthy == 0)
         for: 5m
         labels: {severity: critical}
         annotations:
-          summary: "No trading cycle has started for 45 minutes during market hours"
+          summary: "Expected paper worker has no fresh progress from its exact leader lease"
+          runbook: "docs/RUNBOOKS.md#api-or-worker-down"
+
+      - alert: ATSRepeatedJobFailures
+        expr: ats_worker_job_failures_last_hour >= 3
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "At least three {{ $labels.kind }} jobs failed or partially failed in the last hour"
+          runbook: "docs/RUNBOOKS.md#api-or-worker-down"
+
+      - alert: ATSBrokerOutage
+        expr: ats_broker_entries_suspended == 1 or ats_broker_circuit_open == 1
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Paper broker recovery has paused entries or opened its circuit"
+          runbook: "docs/RUNBOOKS.md#broker-unavailable"
+
+      - alert: ATSMetricsIncomplete
+        expr: increase(ats_scrape_errors_total[5m]) > 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "A metrics probe failed; missing series are unknown, not healthy"
           runbook: "docs/RUNBOOKS.md#api-or-worker-down"
 
       - alert: ATSUnsettledOrders
@@ -85,7 +106,7 @@ groups:
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "E-mail notifications are failing"
+          summary: "E-mail or webhook notifications are failing"
           runbook: "docs/RUNBOOKS.md#notifications-failing"
 
       - alert: ATSHighErrorRate

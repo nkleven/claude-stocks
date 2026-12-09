@@ -42,20 +42,96 @@ specification, not the table above). Honest status in
 **Not production-ready for live trading.** There is no paper-trading track
 record, and nothing in this repository is evidence of profitability.
 
-No market data is bundled. Connect providers with your own API keys
+No market data is bundled. Connect providers in the setup wizard with your own API keys
 ([docs/DATA_PROVIDERS.md](docs/DATA_PROVIDERS.md)) or load your own CSV files.
 
 ## Quick start
 
 ```bash
-cp .env.example .env    # set POSTGRES_PASSWORD, JWT_SECRET, MODEL_SIGNING_KEY, provider keys
+cp .env.example .env    # set POSTGRES_PASSWORD, JWT_SECRET, MODEL_SIGNING_KEY, CREDENTIAL_ENCRYPTION_KEYS
 docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 open http://127.0.0.1:3000          # dashboard (API docs: http://127.0.0.1:8000/docs)
 ```
 
-Sign in as `admin` / `ChangeMe-Admin-1!` and choose a new password when asked
-([first sign-in](docs/SETUP.md#first-sign-in-the-default-administrator)).
-Then follow the [dashboard user guide](docs/USER_GUIDE.md).
+Sign in as `admin` / `ChangeMe-Admin-1!`. The resumable **/setup** wizard walks
+through a new password, optional MFA with recovery codes, an Alpaca **paper**
+connection, optional providers and e-mail/webhooks, a risk profile and reviewed strategy
+choices. Press **Start autopilot** after reviewing the account and limits.
+Broker/provider/SMTP/webhook secrets are encrypted in the existing vault, not written to
+YAML. API and worker must share the same persistent vault key; see
+[first sign-in](docs/SETUP.md#first-sign-in-the-default-administrator) and the
+[dashboard user guide](docs/USER_GUIDE.md).
+
+The **paper worker starts by default**, with a private liveness probe and
+`restart: unless-stopped`; no Compose profile is needed. The example environment
+uses the simulated broker. Choose and verify Alpaca paper keys in the wizard;
+the worker adopts saved connections without a restart. Missing keys leave it
+healthy and waiting, never silently using simulation. Incomplete setup blocks
+entries, not protective exits. Stored, fresh market data is still required;
+starting the worker is not evidence of profitability.
+After each session, **Reports** explains its trades, risk decisions, benchmark
+gaps and provisional next watchlist. Deliver daily/weekly/monthly digests by
+e-mail or Slack/Discord/ntfy/Pushover/generic webhook, with reviewed per-event
+channel routing in **Settings**. Test each destination in **Connections**.
+The authenticated `/api/v1/autopilot` API reports its schedule and supports
+trader pause/resume without changing risk halts or the kill switch.
+Browser sign-in uses Secure httpOnly cookies and session-bound CSRF checks,
+not browser-stored tokens. Use HTTPS for remote access (plain-HTTP LAN
+addresses cannot carry these cookies). MFA supports one-use recovery codes;
+API-wide quotas and dependency-audit CI are described in the
+[security review](docs/SECURITY_REVIEW.md). Upgrading through migration 0020
+requires signing in again.
+Paper recovery repairs bounded data gaps, skips affected symbols, suspends
+entries during broker outages, and requires clean reconciliation to recover.
+The paper worker watchdog exits a stalled process so Docker can restart it;
+optional `HEARTBEAT_URL` pings can detect a dead host. Guarded next-session
+daily-loss recovery never resets drawdown or the kill switch.
+Paper strategy evidence now includes modeled after-cost performance and an
+opt-in, disable-only auto-bench rule. None of the default strategies passed
+walk-forward; paper trading gathers evidence, not a promise of profit.
+Each paper session now freezes its watchlist from the static universe and
+eligible prior-session scanner candidates (default `both`, up to 20 scanner
+symbols). Missing or stale scans trigger an audited, notified static fallback.
+Every entry remains independently risk-approved; exits are not restricted by
+the new watchlist.
+Open **Settings** to choose a risk profile, tighten limits, enable or disable
+strategies, narrow trading hours and review notification filters. Review the
+diff and provide a reason before saving; the worker reloads at its next tick,
+without YAML edits or a restart. Version history supports reviewed rollback.
+Optional weekly model research and automatic paper promotion are **off by
+default**. Enable them separately in Settings; AI analysis shows challenger
+evidence and human registry controls, including one-click rollback. Automatic
+promotion requires a real-data established champion, improved out-of-sample
+calibration/Brier and no drift; models never gain order or risk-control authority.
+Administrators can also reset a paper run with typed confirmation: cancel
+working orders, risk-check position closes, retain the archived evidence, then
+start a separate validation clock. Cash is not replenished and trading stays
+paused until explicitly resumed. The kill switch cannot be bypassed.
+The **Autopilot** home page shows paper state and reasoned pause/resume,
+the next job and today's job history, stop-based open risk, current-run
+equity against SPY and plain-language fills and operational alerts.
+Authenticated live updates refresh the dashboard; automatic polling takes
+over if the stream is unavailable.
+**Positions** shows recorded broker protection and stored daily mini charts.
+The **Journal** explains each trade's scanner/signal/risk/order/exit chain and
+exports a filtered page; archives require explicit selection. **More pages**
+opens regime, paper validation, system health, reports, glossary and help.
+Administrators can manage users and encrypted connections in the browser.
+Strategies now pairs after-cost paper evidence with reviewed enable/disable and
+human bench resume. Theme selection supports light, dark or device defaults.
+For engineering acceptance without waiting for market sessions, the isolated
+`trading replay --start YYYY-MM-DD --end YYYY-MM-DD` command drives the real
+worker against stored history and a simulated account. See
+[replay evidence and limitations](docs/REPLAY.md); it never counts as real paper
+validation.
+
+For a persistent paper host, follow the [NUC deployment guide](docs/DEPLOYMENT_NUC.md).
+The production stack runs encrypted backups at startup and nightly at 07:00 UTC,
+checks each by restoring into an owned scratch database, and exposes backup health.
+Independent Prometheus rules cover exact-leader stalls, repeated job failures and
+broker outages; import the private Grafana dashboard in `docker/monitoring`.
+Host provisioning, off-site recovery and external notification delivery still require
+operator acceptance; local replay is not a real paper-trading track record.
 
 Local development, configuration, the live-trading gate, API overview and operations:
 [docs/SETUP.md](docs/SETUP.md).
@@ -121,6 +197,10 @@ The analysis-only `/scanner` dashboard publishes up to 20 objectively ranked
 setups with technicals, strategy explanations, reference-account sizing, events,
 forecast availability and historical audits. Manual and scheduled runs share
 completed-session validation and duplicate protection. Scanning never places orders.
+The separate paper execution worker may use those candidates in the next
+session's frozen watchlist, but only from a prior-session scan completed before
+the next open. Intraday scans cannot alter that session's selection. Entry and
+protective orders retain the watchlist/candidate IDs for explanation and audit.
 
 Provider-wide discovery must be configured; the default stored universe is
 explicitly reported as partial market coverage. Real-market/provider acceptance

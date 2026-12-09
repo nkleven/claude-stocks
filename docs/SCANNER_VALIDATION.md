@@ -82,5 +82,7 @@ operational acceptance:
 5. Verify configured event-feed coverage, actual SMTP delivery and a real browser
    session against the deployed authenticated API.
 
-Until then, retain analysis-only use and treat the milestone as awaiting
-external data/operational acceptance, not production/live-trading approval.
+The separate execution-side paper bridge now permits next-session candidate
+selection with independent sealed risk approvals. Its automated synthetic
+scanner-to-order evidence is not external data/operational acceptance or
+production/live-trading approval. Scanner code itself still cannot place orders.

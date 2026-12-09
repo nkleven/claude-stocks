@@ -4,6 +4,8 @@ import { Badge, DataTable, Loading, Panel } from "@/components/ui";
 import { money, num, pct, sessionPeriod, signedMoney } from "@/lib/format";
 import type { StrategyPerformance } from "@/lib/types";
 import { useApi } from "@/lib/useApi";
+import { PaperControls } from "./PaperControls";
+import { Term } from "@/components/Term";
 
 interface Strategy { name: string; version: string; description: string; enabled: boolean; timeframes: string[] }
 interface Backtest {
@@ -30,14 +32,15 @@ export default function Strategies() {
   return (
     <div className="stack">
       <div className="page-head"><h1>Strategy performance</h1></div>
+      <PaperControls />
       <Panel title={`Realized results (${perf.data?.mode ?? "…"} trading)`}>
         <Loading error={perf.error} loading={perf.loading && !perf.data} />
-        <DataTable rows={perf.data?.strategies} rowKey={(x) => x.strategy} empty="No trades yet." columns={[
+        <DataTable rows={perf.data?.strategies} rowKey={(x) => x.strategy} empty="No trades yet. This view fills after risk-approved entries fill; after-cost closed-trade evidence is shown above." columns={[
           { key: "s", label: "Strategy", render: (x) => <strong>{x.strategy}</strong> },
           { key: "t", label: "Trades", num: true, render: (x) => x.trades },
           { key: "o", label: "Open", num: true, render: (x) => x.open },
           { key: "c", label: "Closed (priced)", num: true, render: (x) => `${x.closed} (${x.closed_with_price})` },
-          { key: "w", label: "Win rate", num: true, render: (x) => x.win_rate === null ? "—" : `${pct(x.win_rate, 0)} of ${x.closed_with_price}` },
+          { key: "w", label: <Term name="win-rate" />, num: true, render: (x) => x.win_rate === null ? "—" : `${pct(x.win_rate, 0)} of ${x.closed_with_price}` },
           { key: "p", label: "Realized P&L", num: true, render: (x) => signedMoney(x.realized_pnl) },
           { key: "a", label: "Avg per trade", num: true, render: (x) => signedMoney(x.avg_pnl) },
           { key: "r", label: "Exits", wrap: true, render: (x) => Object.entries(x.exit_reasons).map(([k, v]) => `${k.replaceAll("_", " ")} ${v}`).join(", ") || "—" },
@@ -46,7 +49,7 @@ export default function Strategies() {
       </Panel>
       <Panel title="Backtests">
         <Loading error={backtests.error} loading={backtests.loading && !backtests.data} />
-        <DataTable rows={backtests.data} rowKey={(x) => x.backtest_id} empty="No backtests yet (trading backtest run)." columns={[
+        <DataTable rows={backtests.data} rowKey={(x) => x.backtest_id} empty="No stored backtests yet. Historical research is separate from ongoing paper results; see the setup strategy review for the documented baseline." columns={[
           { key: "id", label: "#", num: true, render: (x) => x.backtest_id },
           { key: "s", label: "Strategy", render: (x) => <strong>{x.strategy}</strong> },
           { key: "k", label: "Kind", render: (x) => x.kind.replaceAll("_", " ") },
@@ -59,7 +62,7 @@ export default function Strategies() {
           { key: "v", label: "Verdict", render: (x) => x.verdict ?? x.status },
           { key: "c", label: "Capital", num: true, render: (x) => money(x.initial_capital, 0) },
         ]} />
-        <p className="note">Backtests are simulations with estimated costs. Runs marked synthetic used generated test data and are not market results. Past or simulated performance does not predict future returns.</p>
+        <p className="note">None of the documented strategies passed walk-forward validation. Paper trading gathers evidence; it does not demonstrate profitability. Backtests include estimated costs. Synthetic runs are software fixtures, not market evidence.</p>
       </Panel>
       <Panel title="Strategies">
         <Loading error={strategies.error} />

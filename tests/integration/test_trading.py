@@ -446,9 +446,9 @@ def test_portfolio_counts_open_journal_orders_as_pending(world, db, calendar, ma
 # -- the position exit policy in the trading loop -------------------------------------------
 
 
-def _open_and_age(world, db, calendar, market, sessions_ago, **trade_updates):
+def _open_and_age(world, db, calendar, market, sessions_ago, *, strategy="s1", **trade_updates):
     """Open AAA through a cycle, then pretend the entry was ``sessions_ago`` sessions back."""
-    world.signals.signals = [sig(calendar, market, "AAA", "s1")]
+    world.signals.signals = [sig(calendar, market, "AAA", strategy)]
     env = world.make()
     env.svc.run_cycle()
     world.signals.signals = []
@@ -478,6 +478,32 @@ def test_time_exit_closes_a_position_past_the_hard_cap(world, db, calendar, mark
     # Decided once per completed candle: the next cycle does nothing more.
     world.clock.advance(timedelta(minutes=15))
     assert env.svc.run_cycle().summary()["proposals"] == []
+
+
+def test_disabling_a_strategy_does_not_disable_its_open_position_exit(
+    world,
+    db,
+    calendar,
+    market,
+    loaded,
+):
+    from backend.settings import PaperSettings
+
+    env = _open_and_age(world, db, calendar, market, 25, strategy="trend_following")
+    settings = PaperSettings(db, loaded, world.clock, "paper")
+    settings.save(
+        {"strategies": {"trend_following": {"enabled": False}}},
+        0,
+        "admin:test",
+        "Stop new entries while preserving position management",
+    )
+    env.svc.config = settings.effective().config
+    (proposal,) = env.svc.run_cycle().summary()["proposals"]
+    assert proposal["strategy"] == "trend_following"
+    assert proposal["outcome"] == "submitted" and proposal["exit_policy"] == "time_exit"
+    assert not env.broker.get_positions()
+    assert rows(db, Trade)[0].status == "closed"
+    assert rows(db, RiskDecisionRecord)[-1].approved
 
 
 def test_a_close_through_the_trailing_stop_exits(world, db, calendar, market):

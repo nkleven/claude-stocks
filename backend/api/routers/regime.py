@@ -40,7 +40,20 @@ def current(
         raise HTTPException(422, "as_of must include a timezone")
     when = ensure_utc(as_of) if as_of else None
     result, info = container.regime.compute(when)
-    return json_safe({**result.to_dict(), **info})
+    enabled = container.trading.config.regime.enabled
+    effective = info["policy"] if enabled else container.regime.current_action(when)
+    return json_safe(
+        {
+            **result.to_dict(),
+            **info,
+            "as_of": when or container.clock.now(),
+            "policy_enabled": enabled,
+            "effective_policy": {
+                key: effective[key]
+                for key in ("allow_new_entries", "exposure_multiplier", "exit_positions")
+            },
+        }
+    )
 
 
 @router.get("/history")

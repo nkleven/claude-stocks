@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api } from "./api";
+import { liveConnected, liveRevision, serverDisconnected, serverRevision, subscribeLive } from "./liveUpdates";
 
 export interface ApiState<T> {
   data: T | undefined;
@@ -10,12 +11,15 @@ export interface ApiState<T> {
   reload: () => void;
 }
 
-/** GET a path (null = don't fetch) and optionally refresh it every `refreshMs`. */
+/** Opt-in refreshing views use SSE invalidations, with polling while disconnected. */
 export function useApi<T>(path: string | null, refreshMs?: number): ApiState<T> {
   const [data, setData] = useState<T>();
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(path !== null);
   const seq = useRef(0);
+  const connected = useSyncExternalStore(subscribeLive, liveConnected, serverDisconnected);
+  const revision = useSyncExternalStore(subscribeLive, liveRevision, serverRevision);
+  const refresh = refreshMs ? revision : 0;
 
   const load = useCallback(() => {
     if (path === null) return;
@@ -34,10 +38,14 @@ export function useApi<T>(path: string | null, refreshMs?: number): ApiState<T> 
 
   useEffect(() => {
     load();
-    if (!refreshMs) return;
+    return () => { seq.current += 1; };
+  }, [load, refresh]);
+
+  useEffect(() => {
+    if (!refreshMs || connected) return;
     const id = window.setInterval(load, refreshMs);
     return () => window.clearInterval(id);
-  }, [load, refreshMs]);
+  }, [load, refreshMs, connected]);
 
   return { data, error, loading, reload: load };
 }

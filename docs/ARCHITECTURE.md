@@ -129,6 +129,87 @@ process.
   have hard bounds (e.g. risk per trade ≤ 2%). The file's SHA-256 is recorded
   in the audit log at startup so any change to the rules is traceable.
 
+Paper mode adds an allowlisted DB overlay (`backend/settings.py`, migration
+0018), not a mutable YAML file. Saves use optimistic versions, actor/reason and
+append-only rollback history. Credentials, broker/mode changes, execution gates,
+strategy parameters and risk-control mutations are not editable here. A reviewed
+eight-position installation ceiling is separate from the five-position default;
+other maxima use the YAML defaults, all within `RiskConfig` hard bounds.
+`PaperRuntime` atomically replaces an immutable service bundle at request/tick
+boundaries, preserving broker/provider transports, vault and signing keys. Cycles retain their
+config hash. In-flight work finishes on its captured bundle. Live mode neither
+applies this overlay nor accepts its mutations.
+
+Migration 0019 adds paper-run labels, resumable reset requests and run IDs on
+financial/validation evidence. Reset holds the normal cycle lock, pauses entries,
+cancels orders and obtains ordinary sealed approvals for closes. Only after a
+clean flat account does one transaction archive the old run, start the next,
+rebase paper risk references and persist the resumable stage. Final reconciliation
+establishes the new baseline; resume is a separate operator action. Unfinished
+requests block entries/resume across process reconstruction. No external
+position gets a fabricated trade.
+
+Current financial reads are run-scoped, not timestamp-partitioned. Positive
+`paper_run_id` query parameters select an archived run on orders, trades,
+performance, equity and report APIs. Daily reports have per-broker/per-run
+uniqueness. Migration 0021 separates legacy namespace zero by explicit broker
+provenance, including reports already in progress during a connection change.
+Reports without verifiable broker provenance stay preserved and audited in an
+unattributed namespace, outside connected accounts' report lists; no broker is
+guessed. Shared market/model/settings evidence and operational logs remain
+available. Before downgrading, back up/export these labels and histories:
+the older schema cannot represent multiple reports for the same date, and
+0019 and 0021 refuse lossy downgrades rather than delete evidence.
+
+Migration 0022 adds the platform setup credential store. Values are encrypted
+with the existing vault, bound to the credential name and version; plaintext
+is excluded from representations and audit details and registered for log
+redaction. Writes require paper mode, a persistent encryption key, a human
+actor/reason and an atomic expected-version match. Clearing retains a versioned
+tombstone so disconnect/reconnect cannot reuse a stale connection revision.
+This store does not select an account, create a broker or grant order approval.
+One database read binds credential values to their exact revisions. An outer
+activation transaction can include the credential write and its audit event,
+so a failed activation rolls both back. Paper runtime bundles resolve saved
+broker, data-provider and e-mail values over immutable deployment defaults;
+cleared credentials never restore those deployment values implicitly.
+Broker revision changes rebuild transports and stale trading services are
+fenced before reconciliation and submission. Paper cycle locks renew while
+held and are checked before side effects; live execution keeps its existing
+lock and authorization path.
+
+Migration 0023 persists non-secret setup acknowledgements with an expected
+version and audit trail. Missing or incomplete setup blocks entries and Resume,
+not exits or broker protective stops. Acknowledgements alone never complete
+setup or authorize trading. Synthetic test/replay bootstrap explicitly records
+completed setup rather than adding a production bypass. An unconfigured paper
+worker remains healthy while waiting for its saved connection and requires a
+fresh reconciliation when the connection appears or changes. Read-only Alpaca
+setup validation uses the fixed paper endpoint, rejects nonempty or blocked
+accounts, and cannot submit or cancel orders.
+
+Migration 0024 binds verified paper runs to a broker/account fingerprint;
+legacy identity stays unknown rather than being inferred. Downgrade refuses
+populated fingerprints instead of silently discarding attribution.
+`execution/setup_connection.py` activates only a flat paper account with typed
+human consent and a renewable operation lease. Old-account reconciliation,
+new-account verification, credential revisions, run archival, an explicit
+human-approved baseline and progress reset commit together. Ordinary
+reconciliation rejects an unexpected verified account before recording its
+equity. Lease ownership is context-local so an overlapping request cannot
+borrow another request's lock after losing its own.
+
+Authenticated `/api/v1/setup` routes expose non-secret resumable progress and
+admin-only paper mutations. `execution/setup_review.py` checks the real user,
+password/MFA policy, current credential revisions and config hash, configured
+bars/strategies, exact verified run and a fresh clean flat reconciliation.
+Completion and human autopilot resume share a transaction; acknowledgements
+cannot manufacture readiness. These new modules have broker/approval/control
+architecture boundaries. `/setup` performs actual password, MFA/recovery,
+paper-account, optional provider/e-mail and reviewed settings operations;
+secret inputs and recovery codes remain in component memory, never browser
+storage. The first unfinished step is reconstructed from persisted metadata.
+
 **Live-trading gate (enforced at config load):** `TRADING_MODE=live` is
 rejected unless `LIVE_TRADING_ENABLED=true` *and*
 `LIVE_TRADING_CONFIRMATION` equals the exact phrase
@@ -401,6 +482,20 @@ Details, validation rules and limitations: `docs/ML.md`.
   constraints repeat the rules (approved/production only if validated; one
   production model per family). Artifacts are pickled, HMAC-signed with
   `MODEL_SIGNING_KEY` and verified before loading.
+* **Optional paper lifecycle** (`execution/model_maintenance.py`): a weekly
+  `model_maintenance` slot follows completed ingestion and reports. Migration
+  0025 widens the job kind and retains evidence on downgrade. Stored bars must
+  include the last completed session; each suite fit remains a challenger.
+  Leader checks and progress marks separate fits/comparisons. Opt-in promotion
+  locks the family, verifies its current champion/comparison, then checks real
+  recognized provider provenance, signing, validation, matching fingerprint,
+  purged sample/fold counts, strictly better ECE/Brier and monitoring/drift
+  evidence in the same transaction as approval/replacement. Regression and
+  CSV/unknown-source models require human review; no automatic first champion.
+  New browser decisions/rollback are paper-only, with actor/reason audits and
+  expected-champion rollback. Defaults are off and hot settings can only tighten
+  the evidence margin. The orchestration's import closure cannot reach brokers,
+  risk controls or execution authority.
 * **Predictions** return a calibrated probability, a labelled score, or a value
   with an 80 % interval, plus staleness, feature values, an explanation,
   warnings and a disclaimer. Only production models are used by name.
@@ -442,6 +537,64 @@ Details: [EXECUTION.md](EXECUTION.md).
   an admin authorization bound to the trading-config hash, granted only with
   the paper track-record minimums. Nothing changes the mode automatically.
 
+#### Paper autopilot backbone
+
+Migration 0014 adds the paper-only `autopilot_state` singleton. It records both
+operator intent (`running`, `paused`, `stopped`) and effective state (also
+`halted`), with actor, reason and timestamp. Initialization, pause/resume,
+observed halt transitions and clean leader shutdowns have transactional audit
+events. Risk halts are overlaid, never reset; a halt does not erase an operator's
+pause. A clean shutdown records stopped without erasing intent, so restart
+restores it. Crash detection remains a liveness concern, not inferred from a
+stored running state.
+
+`execution/autopilot.py` can read risk state but cannot reach brokers, the
+gateway, live authorization or risk mutation/approval code (architecture tests).
+The trading service checks pause before proposing each entry and again before
+entry submission. Exits retain their normal sealed risk-approval path.
+`execution/schedule.py` shares NYSE timing, job deduplication and retry rules
+between the worker and the read-only schedule API, including holidays and early
+closes. The market clock is the exchange calendar, not a new broker request.
+
+`GET /api/v1/autopilot` is authenticated/read-only, including in live mode;
+`POST /pause` and `/resume` require a trader and a reason and refuse non-paper
+mode or an absent paper broker. Resume cannot clear a risk halt/kill switch.
+Default Compose starts `paper-worker` with `--paper-only`, before any broker
+is constructed for non-paper mode. The existing explicit worker command and
+live gate are unchanged.
+
+#### Paper self-healing
+
+Migration 0015 persists a broker suspension separately from manual intent and
+adds news, earnings and instrument worker-run kinds. Paper execution observes
+broker failures, suspends entries transactionally, and releases only after
+healthy broker clock reads and discrepancy-free reconciliation. Transitions
+are audited and notified without erasing any manual/risk controls.
+
+`execution/recovery.py` reuses gap reporting and bounded full-range ingestion
+to repair interior gaps after daily ingestion. Residual gaps gate entries per
+symbol. It has no broker or risk-control dependencies (architecture-tested).
+News runs each cycle; earnings and instruments weekly. Missing optional
+providers produce explicit partial records. All these mutation paths refuse
+non-paper mode.
+
+The risk service alone can clear a prior-session paper daily-loss halt after
+clean pre-open and current reconciliations, at session open and only while
+both loss limits are safe. Peak equity is retained; drawdown and kill-switch
+controls cannot be cleared automatically. The paper Docker command runs a
+separate progress watchdog that exits a stalled process for supervisor restart,
+and optionally sends empty, bounded HTTPS heartbeat pings. Neither mechanism
+retries an uncertain order submission.
+
+`execution/performance.py` derives per-strategy, per-broker evidence from the
+closed paper ledger using the same modeled round-trip costs as validation.
+Migration 0016 persists disable-only paper strategy controls. Optional review
+at each paper cycle audits its decision and can only disable entries after a
+minimum sample; manual resume starts a new sample. Entry gating rechecks the
+persisted control after sealed approval but before submission. No risk limits
+or allocations change, and exits retain sealed approvals. Architecture tests
+forbid this module from reaching brokers, the gateway or risk-control code.
+
 ### 4.10 Dashboard and notifications (Phase 7) — implemented
 
 * Events (`core/events.py`): an `EventSink` protocol (`emit(kind, title, body,
@@ -452,14 +605,58 @@ Details: [EXECUTION.md](EXECUTION.md).
   (`notifications` table, migration 0007) and routes it: disabled kinds and
   severities below the minimum are skipped, a de-duplication key sent within the
   window is suppressed, non-critical messages over the hourly cap are
-  suppressed, the rest go to the channels (SMTP e-mail; always the log) behind a
-  circuit breaker. Text is redacted of known secrets. Details:
+  suppressed, the rest go to the selected e-mail/webhook channels (always the
+  log). Each channel has an independent circuit; partial success preserves
+  the failed-channel reason. Text and nested details are redacted before
+  storage/delivery, and delivery decisions receive actor/reason audit events.
+  Versioned per-event routes live in the reviewed hot settings overlay;
+  webhook URL/auth/Pushover keys use the existing credential vault. Paper-only
+  webhook sends pin a freshly checked public DNS address while retaining the
+  original TLS hostname/Host. No redirects, ambient proxies, private or
+  translated/local targets; bounded responses and credential-free errors.
+  Native Slack/Discord/ntfy/Pushover payloads and generic JSON are supported. Details:
   [DASHBOARD.md](DASHBOARD.md#notifications).
+* Paper digests (`execution/digest.py`): stored-only run-scoped entry/exit
+  explanations, compact decision references, observed SPY intervals,
+  conservative current-order risk, labeled mode-wide alerts and no-write
+  next-session previews. Full checks/fills remain in the journal instead of
+  being copied into every report. Previews never freeze a future watchlist.
+  Historical protection is unknown rather than reconstructed from today's
+  orders. Daily reports persist the digest; weekly/monthly views reuse it.
 * Dashboard (`frontend/`): Next.js + TypeScript client of the API; the Next
   server forwards `/api/*` to the backend. It holds no logic the API does not
-  enforce; its only actions are the kill switch, halt reset and a test message,
-  under the API's role checks. Read-only dashboard endpoints added:
-  `/trading/performance`, `/trading/equity`, `/notifications`.
+  enforce. Setup, reviewed paper settings/reset, pause/resume and risk controls
+  retain API role, paper-mode, CSRF, audit and ceiling checks.
+* Control center (`execution/overview.py`): a stored-only projection of the
+  current explicit paper run/broker, with point-in-time SPY, stored peaks,
+  conservative stop/pending-entry risk, session jobs/retries and explained
+  fills. It reuses pure `risk.models.Holding`, never approval/control code.
+  Architecture tests forbid broker/gateway/engine/service access and writes.
+* Live updates (`execution/event_cursor.py`, `api/routers/events.py`): non-secret
+  revision-only authenticated SSE invalidations over stored record changes.
+  Connections are bounded to 55 seconds, re-authenticate each tick and reserve
+  capped expiring process-local slots. No-transform/no-buffer headers preserve
+  delivery through Next's proxy. The browser reconnects with backoff, restoring
+  polling on failures; static editable forms do not subscribe to invalidations.
+  These read paths cannot trade or modify controls, including in live mode.
+* Operator evidence (`execution/operator_records.py`, `operator_health.py`,
+  `api/routers/operator.py`): stored-only positions, explicitly run-scoped
+  journal/decision chains, daily freshness, job failures and reconciliation
+  clean rate. Working protection reuses the control center's conservative
+  normalized-stop selector. New boundary tests forbid broker, gateway, risk
+  service/control and database-write access in these projections.
+* Shared worker diagnostics: the paper leader publishes cache-only progress
+  and circuit status. Health compares the lease fingerprint to the exact
+  currently held lease and checks progress age. Raw tokens and fingerprints
+  are not returned to the browser; stale/absent memory-cache reports remain
+  uncertain, not healthy.
+* Browser operations: administrator invitations/unlock/role changes record
+  reasons. Role changes lock active administrators in stable order, recheck
+  the actor's current authority, retain an active admin and revoke the target's
+  sessions. The page never enables live automation. The production-browser
+  acceptance fixture uses a disposable database/vault/account and fixed
+  advisory strategy output, retaining real signal persistence, sealed risk
+  approval, broker execution and reconciliation.
 
 ### 4.11 Security hardening, monitoring, deployment (Phase 8) — implemented
 
@@ -501,8 +698,8 @@ database backups, health/readiness endpoints, error monitoring hook.
   common stock, exchange, price, liquidity, history, volatility, gaps, spread,
   earnings proximity), then a ranking score. The AI component counts only with
   a calibrated forecast. Runs, candidates and the logged predictions are
-  persisted. Scanner and regime code cannot import execution, brokers or risk
-  (architecture tests).
+  persisted. Scanner and regime code cannot import execution, brokers or
+  risk-control services (architecture tests).
 * **Exit policy** (`strategies/exits.py`, shared by the backtester and the
   trading loop): trailing, time, trend, regime and earnings exits on completed
   daily candles. A policy exit is a CLOSE order through the risk engine and the
@@ -512,7 +709,8 @@ database backups, health/readiness endpoints, error monitoring hook.
   and live results are kept in separate categories, and only paper results count.
 * **Model monitoring** (`ai/monitoring.py`): resolves logged predictions with the
   training labeller. Computes accuracy, calibration, by-regime performance and
-  feature PSI, and emits `model_drift`. Retraining and promotion stay manual.
+  feature PSI, and emits `model_drift`. Retraining and promotion remain manual
+  unless the guarded paper-only lifecycle above is explicitly enabled.
 * **Period reports** (`execution/reports.py`): weekly and monthly reports from
   stored records of one mode.
 * **Security**: TOTP MFA (`core/totp.py`); admin endpoints require an MFA
@@ -614,8 +812,8 @@ records retain scanner-only configuration revisions.
 
 `UniverseService` discovers current provider assets, enriches listing/tradability
 facts, optionally ingests completed bars and events, and reports scope/coverage.
-`ScannerService` screens validated history, runs the four existing swing
-strategies with scanner-only quality gates, calls the independent pure risk
+`ScannerService` screens validated history, runs enabled swing strategies
+with scanner-only quality gates, calls the independent pure risk
 engine, and objectively ranks qualifying setups. AI forecasts cannot change
 objective scores or bypass sizing. Missing forecasts remain unavailable.
 
@@ -631,6 +829,55 @@ and analysis after close; scanner exceptions remain retryable and terminal
 partial/failed results remain visible. Notification events use existing delivery
 and deduplication. No scanner dependency can submit orders or mint approvals.
 
+### Paper next-session bridge
+
+Migration 0017 adds immutable `session_watchlists` and nullable order foreign
+keys to the snapshot and scanner candidate. Legacy orders keep null IDs.
+`execution/watchlist.py` reads persisted scanner evidence, not scanner execution
+callbacks; architecture tests prohibit broker, gateway and risk-control access.
+Snapshot creation is paper-only and audited with actor/reason. Authenticated
+`GET /api/v1/autopilot/watchlist` is read-only, including in live mode, and
+does not create an empty snapshot.
+
+`autopilot.universe_mode` selects `static`, `scanner` or the default `both`;
+`max_scanner_symbols` defaults to 20. At the first cycle's news refresh (or the
+first direct cycle), selection is frozen for the exchange session. The latest
+completed or partial scan must be for exactly the previous exchange session,
+use that session's completed bar and have completed before the current open.
+The current versioned scanner minimum score, explicit published/tradable/not-
+halted evidence, active instrument and point-in-time earnings exclusions are
+checked before rank-order capping. Both-mode overlap retains candidate provenance.
+Snapshot details retain exclusions, scanner settings version and config hash.
+No eligible prior scan means a static fallback with one audit/notification;
+a valid scan with zero eligible candidates does not trigger fallback.
+
+Paper signal generation uses selected symbols plus held positions. An empty
+selection with no holdings skips signal generation rather than invoking its
+static-default behavior. Entry membership is checked before risk evaluation;
+every actual order still needs a sealed risk approval. The write-ahead entry
+journal and bracket legs retain watchlist/candidate IDs; exits remain linked
+through their trade's entry order. Daily ingestion, gap recovery and ancillary
+feeds include selected and held symbols outside the static universe. Snapshots
+cannot be rewritten by intraday scans or configuration changes.
+
 Integration is covered by automated synthetic-data workflows, not independently
 validated market results. See [DAILY_SCANNER.md](DAILY_SCANNER.md) and
 [SCANNER_VALIDATION.md](SCANNER_VALIDATION.md).
+
+## Isolated worker replay
+
+`execution/replay.py` composes the actual application services, `TradingWorker`
+and `SimulatedBroker` in a newly migrated database and durable account file.
+It refuses configured live mode before creating records, reads only source
+market tables, disables external delivery/heartbeats and never constructs an
+external broker. `execution/replay_data.py` is a network-free feed adapter with
+no broker or risk-control dependencies (architecture-tested). Existing
+scanner/AI/regime boundaries and gateway-only sealed submission remain intact.
+
+The injected clock runs scheduled jobs across exchange sessions; simulated
+protective stops process independently of API reachability. Oracle checks
+inspect local exchange state rather than treating an unavailable API as proof
+of protection. Effective configuration and input fingerprints, audit records,
+job completeness, protection/duplicate/approval checks and final reconciliation
+are persisted. Replay is always categorized as simulated, never real paper
+validation. See [REPLAY.md](REPLAY.md) for precise fidelity limits.

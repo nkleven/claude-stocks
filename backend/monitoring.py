@@ -20,8 +20,8 @@ from collections.abc import Iterator
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
-from prometheus_client import CollectorRegistry, Counter, Histogram
-from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
+from prometheus_client import CollectorRegistry, Counter, Histogram, generate_latest
+from prometheus_client.core import GaugeMetricFamily
 from sqlalchemy import func, select
 
 from backend import __version__
@@ -33,28 +33,37 @@ if TYPE_CHECKING:
 
 log = get_logger(__name__)
 
-WORKER_KINDS = ("trading_cycle", "ingestion", "daily_report")
-
 
 class Metrics:
-    """One registry per app (no global state, so tests can build many apps)."""
+    """App-local counters and a read-only container snapshot per scrape."""
 
-    def __init__(self, container: AppContainer):
-        self.registry = CollectorRegistry()
+    def __init__(self):
         self.requests = Counter(
             "ats_http_requests",
             "HTTP requests by route template and status code.",
             ["method", "route", "status"],
-            registry=self.registry,
+            registry=None,
         )
         self.latency = Histogram(
             "ats_http_request_duration_seconds",
             "HTTP request latency by route template.",
             ["method", "route"],
             buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10),
-            registry=self.registry,
+            registry=None,
         )
-        self.registry.register(TradingCollector(container))
+        self.scrape_errors = Counter(
+            "ats_scrape_errors",
+            "Metric probes that raised.",
+            registry=None,
+        )
+
+    def render(self, container: AppContainer) -> bytes:
+        registry = CollectorRegistry()
+        for metric in (self.requests, self.latency):
+            registry.register(metric)
+        registry.register(TradingCollector(container, self.scrape_errors))
+        registry.register(self.scrape_errors)
+        return generate_latest(registry)
 
     def observe(self, method: str, route: str, status: int, seconds: float) -> None:
         self.requests.labels(method, route, str(status)).inc()
@@ -69,23 +78,42 @@ def _gauge(name: str, doc: str, value: float | None, labels: dict[str, str] | No
 
 
 class TradingCollector:
-    def __init__(self, container: AppContainer):
+    def __init__(self, container: AppContainer, errors: Counter):
         self.c = container
-        self.errors = 0
+        self.errors = errors
 
     def describe(self) -> list:
         return []  # collected lazily; nothing to describe up front
 
     def collect(self) -> Iterator[Any]:
-        for probe in (self._system, self._risk, self._records, self._workers, self._notify):
+        for probe in (
+            self._system,
+            self._risk,
+            self._records,
+            self._workers,
+            self._notify,
+            self._paper,
+        ):
             try:
                 yield from probe()
             except Exception:
-                self.errors += 1
+                self.errors.inc()
                 log.exception("metrics probe failed", extra={"probe": probe.__name__})
-        errors = CounterMetricFamily("ats_scrape_errors", "Metric probes that raised.")
-        errors.add_metric([], self.errors)
-        yield errors
+
+    def _paper(self):
+        if self.c.settings.trading_mode.value != "paper":
+            return
+        from backend.execution.operator_metrics import paper_metrics
+
+        yield from paper_metrics(
+            self.c.db,
+            self.c.cache,
+            self.c.trading,
+            self.c.clock,
+            self.c.calendar,
+            self.c.trader.broker.name if self.c.trader is not None else None,
+            enabled=self.c.trader is not None,
+        )
 
     def _system(self):
         c = self.c
@@ -161,6 +189,7 @@ class TradingCollector:
 
     def _workers(self):
         from backend.database.repositories.trading import WorkerRunRepository
+        from backend.execution.schedule import JOB_KINDS
 
         g = GaugeMetricFamily(
             "ats_worker_last_run_timestamp_seconds",
@@ -169,7 +198,7 @@ class TradingCollector:
         )
         with self.c.db.session() as s:
             repo = WorkerRunRepository(s)
-            for kind in WORKER_KINDS:
+            for kind in JOB_KINDS:
                 run = repo.latest(self.c.settings.trading_mode.value, kind)
                 if run is not None:
                     g.add_metric([kind, run.status], run.started_at.timestamp())

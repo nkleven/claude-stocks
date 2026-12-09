@@ -133,12 +133,13 @@ case "$NUC_ACCESS" in
   public) ;;
   *) die "NUC_ACCESS must be tailscale or public, not '$NUC_ACCESS'" ;;
 esac
-COMPOSE+=(--profile trading)
 "${COMPOSE[@]}" config --quiet || die "the Compose configuration is invalid (see above)"
 
 broker=$(env_value BROKER)
-[[ -n $broker && $broker != none ]] \
-  || die "the worker does not start with BROKER=${broker:-none}: set BROKER=simulated or BROKER=alpaca in .env"
+[[ ${broker:-none} == none || $broker == simulated || $broker == alpaca ]] \
+  || die "unsupported paper broker: choose a paper connection in Setup"
+mode=$(env_value TRADING_MODE)
+[[ ${mode:-paper} == paper ]] || die "autopilot deployment refuses non-paper mode"
 printf 'Access: %s | Broker: %s | Trading mode: %s | Live enabled: %s\n' \
   "$NUC_ACCESS" "${broker:-none}" "$(env_value TRADING_MODE)" "$(env_value LIVE_TRADING_ENABLED)"
 
@@ -221,6 +222,8 @@ else
   backup_output=$("${COMPOSE[@]}" exec -T backup backup.sh /backups) \
     || { printf '%s\n' "$backup_output" >&2; die "the backup failed; nothing was changed"; }
   backup_path=$(printf '%s\n' "$backup_output" | tail -n 1)
+  "${COMPOSE[@]}" exec -T backup bash -s -- "$backup_path" < scripts/verify-backup.sh \
+    || die "the encrypted backup could not be restored; nothing was changed"
   printf 'Backup: %s (on the host: %s/%s)\n' "$backup_path" "$backup_dir" "$(basename "$backup_path")"
 fi
 
@@ -247,7 +250,7 @@ if ! "${COMPOSE[@]}" up -d --remove-orphans; then
 fi
 
 # ---- 7. Verify --------------------------------------------------------------------
-log "Waiting for the API and dashboard to become healthy"
+log "Waiting for the API, dashboard and worker to become healthy"
 health() {
   local id
   id=$("${COMPOSE[@]}" ps -q "$1" 2>/dev/null) || true
@@ -256,15 +259,15 @@ health() {
 }
 healthy=0
 for _ in $(seq 1 60); do
-  if [[ $(health api) == healthy && $(health frontend) == healthy ]]; then
+  if [[ $(health api) == healthy && $(health frontend) == healthy && $(health worker) == healthy ]]; then
     healthy=1; break
   fi
   sleep 5
 done
 if [[ $healthy -ne 1 ]]; then
   "${COMPOSE[@]}" ps >&2 || true
-  "${COMPOSE[@]}" logs --no-color --tail 40 api frontend >&2 || true
-  die "the API or dashboard did not become healthy within 5 minutes (status and logs above)"
+  "${COMPOSE[@]}" logs --no-color --tail 40 api frontend worker >&2 || true
+  die "the API, dashboard or worker did not become healthy within 5 minutes (status and logs above)"
 fi
 
 ready=$("${COMPOSE[@]}" exec -T api python -c "
@@ -273,16 +276,23 @@ print(urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=10).read().d
 " 2>&1) || die "/ready failed: $ready"
 printf '/ready: %s\n' "$ready"
 
-sleep 15   # give the worker time to start (or to crash and restart)
 worker_id=$("${COMPOSE[@]}" ps -q worker) || true
 [[ -n $worker_id ]] || die "the worker container does not exist"
 read -r worker_status worker_restarts < <(docker inspect -f '{{.State.Status}} {{.RestartCount}}' "$worker_id")
-if [[ $worker_status != running ]]; then
+if [[ $worker_status != running || $(health worker) != healthy ]]; then
   "${COMPOSE[@]}" logs --no-color --tail 40 worker >&2 || true
-  die "the worker is not running (state: $worker_status; logs above)"
+  die "the worker is not healthy (state: $worker_status; logs above)"
 fi
 [[ $worker_restarts == 0 ]] || warn "the worker has restarted $worker_restarts time(s); check: ats logs worker"
-printf 'Worker: running\n'
+printf 'Worker: healthy (waiting safely for Setup if no paper account is connected)\n'
+
+log "Waiting for an encrypted backup and isolated restore check"
+backup_healthy=0
+for _ in $(seq 1 60); do
+  if [[ $(health backup) == healthy ]]; then backup_healthy=1; break; fi
+  sleep 5
+done
+[[ $backup_healthy == 1 ]] || die "backup restore verification is not healthy; inspect backup logs"
 
 if [[ $NUC_ACCESS == tailscale ]]; then
   if command -v curl >/dev/null && ! curl -fsS -o /dev/null http://127.0.0.1:3000/login; then
@@ -299,6 +309,6 @@ printf '%s deployed %s (was %s) by %s; backup: %s\n' \
 
 log "Deployed $(git log -1 --format='%h %s' "$target")"
 if [[ $first_deploy -eq 1 ]]; then
-  echo "First deploy: create the administrator next (docs/DEPLOYMENT_NUC.md, step 10)."
+  echo "First deploy: open /setup, sign in as the default administrator and complete the wizard."
 fi
 echo "Roll back with: scripts/deploy-nuc.sh --ref $(git rev-parse --short "$current")"

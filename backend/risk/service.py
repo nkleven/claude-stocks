@@ -3,8 +3,8 @@ evaluations, all persisted and audited.
 
 Decisions are made only by the pure ``RiskEngine``. This module gathers the
 engine's inputs (the stored controls, stored bars) and records what it decided.
-It never changes a limit: limits come from the trading config, which is frozen
-for the life of the process.
+It never changes a limit: limits come from an immutable, validated config.
+Paper service bundles reload tighten-only operator settings between operations.
 
 * **Kill switch.** Blocks every order, exits included, until an administrator
   turns it off. Any trader may turn it on; turning it off needs an admin and a
@@ -14,7 +14,10 @@ for the life of the process.
   administrator resets it with a reason. A reset re-bases the daily-loss
   reference for the current session and the drawdown peak to the latest equity,
   so the loss already taken does not halt trading again at once; the limits
-  themselves do not change. Nothing resets a halt automatically.
+  themselves do not change. Paper-only daily-loss recovery may clear a prior
+  session's halt after clean reconciliation; it never resets drawdown or the
+  kill switch. A separately confirmed administrator paper-run reset may rebase
+  flat-account references and starts a new evidence namespace.
 * **Account snapshots.** Equity readings (Phase 6: from the broker after each
   reconciliation). Each one is checked against both loss limits.
 * **Dry runs.** A person describes a portfolio and an order; the engine
@@ -26,14 +29,17 @@ for the life of the process.
 from __future__ import annotations
 
 import math
+import re
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from enum import Enum
 from typing import Any
 
 import numpy as np
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from backend.core.calendar import NY, TradingCalendar
 from backend.core.clock import Clock, ensure_utc
@@ -43,8 +49,18 @@ from backend.core.errors import DuplicateOrderError, RiskControlStateError
 from backend.core.events import EventKind, EventSink, Severity, safe_emit
 from backend.core.logging import get_logger
 from backend.data.quality import bar_series_freshness
-from backend.database.models import RiskDecisionRecord, RiskState
+from backend.database.models import (
+    AccountSnapshot,
+    Order,
+    PaperRun,
+    PlatformSecret,
+    Reconciliation,
+    RiskDecisionRecord,
+    RiskState,
+    Trade,
+)
 from backend.database.repositories.market import BarRepository, InstrumentRepository
+from backend.database.repositories.paper_runs import active_run_id
 from backend.database.repositories.risk import (
     AccountSnapshotRepository,
     RiskDecisionRepository,
@@ -136,6 +152,21 @@ class SnapshotResult:
     halted: bool
     halt_reason: str | None
     extra: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class FlatPaperConnection:
+    broker: str
+    run_id: int
+    credential_version: int
+    account_fingerprint: str
+    equity: float
+    cash: float
+    buying_power: float
+    verified_at: datetime
+    positions: int
+    open_orders: int
+    gross_exposure: float
 
 
 # -- helpers -----------------------------------------------------------------------------
@@ -362,6 +393,205 @@ class RiskService:
 
     # -- halts -----------------------------------------------------------------------
 
+    def start_paper_connection(
+        self,
+        session: Session,
+        evidence: FlatPaperConnection,
+        *,
+        actor: str,
+        reason: str,
+    ) -> int:
+        """A human-authorized new run, using an actually verified empty paper account."""
+        now, verified_at = self.clock.now(), ensure_utc(evidence.verified_at)
+        if self.account_mode != "paper" or actor == "system" or not actor.strip():
+            raise RiskControlStateError("A human administrator must connect a paper-only account.")
+        text = _reason(reason)
+        run = session.get(PaperRun, evidence.run_id)
+        version = session.scalar(
+            select(PlatformSecret.version).where(PlatformSecret.name == "paper-broker")
+        )
+        if (
+            evidence.broker not in ("alpaca", "simulated")
+            or evidence.credential_version < 1
+            or version != evidence.credential_version
+            or re.fullmatch(r"[a-f0-9]{64}", evidence.account_fingerprint) is None
+            or run is None
+            or run.broker != evidence.broker
+            or run.account_fingerprint != evidence.account_fingerprint
+            or run.is_legacy
+            or run.actor != actor
+            or not now - timedelta(minutes=5) <= run.started_at <= now
+            or active_run_id(session, "paper", evidence.broker) != evidence.run_id
+            or not now - timedelta(minutes=5) <= verified_at <= now
+            or not all(
+                math.isfinite(value)
+                for value in (
+                    evidence.equity,
+                    evidence.cash,
+                    evidence.buying_power,
+                    evidence.gross_exposure,
+                )
+            )
+            or evidence.equity <= 0
+            or evidence.buying_power < 0
+            or evidence.positions != 0
+            or evidence.open_orders != 0
+            or not 0 <= evidence.gross_exposure <= 0.01
+            or session.scalar(select(Order.id).where(Order.paper_run_id == run.id).limit(1))
+            is not None
+            or session.scalar(select(Trade.id).where(Trade.paper_run_id == run.id).limit(1))
+            is not None
+            or session.scalar(
+                select(AccountSnapshot.id)
+                .where(
+                    AccountSnapshot.paper_run_id == run.id,
+                )
+                .limit(1)
+            )
+            is not None
+            or session.scalar(
+                select(Reconciliation.id)
+                .where(
+                    Reconciliation.paper_run_id == run.id,
+                )
+                .limit(1)
+            )
+            is not None
+        ):
+            raise RiskControlStateError(
+                "Fresh, account-bound paper connection evidence is required."
+            )
+        if RiskStateRepository(session).lock(now).kill_switch:
+            raise RiskControlStateError("Connecting a paper account cannot bypass the kill switch.")
+        snapshot = AccountSnapshotRepository(session).add(
+            ts=verified_at,
+            session_date=self.session_of(verified_at),
+            mode="paper",
+            paper_run_id=run.id,
+            source=f"broker:{evidence.broker}",
+            equity=evidence.equity,
+            cash=evidence.cash,
+            buying_power=evidence.buying_power,
+            gross_exposure=evidence.gross_exposure,
+            positions=evidence.positions,
+            daily_reference_equity=evidence.equity,
+            peak_equity=evidence.equity,
+            halt_triggered=None,
+            recorded_by=actor,
+            recorded_at=now,
+        )
+        rec = Reconciliation(
+            mode="paper",
+            broker=evidence.broker,
+            paper_run_id=run.id,
+            status="ok",
+            account={
+                "equity": evidence.equity,
+                "cash": evidence.cash,
+                "buying_power": evidence.buying_power,
+                "account_fingerprint": evidence.account_fingerprint,
+                "credential_version": evidence.credential_version,
+                "verification": "read-only flat-account setup",
+            },
+            positions=[],
+            orders_checked=0,
+            orders_updated=0,
+            discrepancies=[],
+            snapshot_id=snapshot.id,
+            triggered_by=actor,
+            started_at=verified_at,
+            finished_at=now,
+        )
+        session.add(rec)
+        session.flush()
+        self.reset_paper_run(
+            session,
+            broker=evidence.broker,
+            snapshot_id=snapshot.id,
+            actor=actor,
+            reason=text,
+        )
+        AuditRepository(session).record(
+            actor,
+            "risk.paper_connection_verified",
+            now,
+            "paper_run",
+            run.id,
+            {
+                "reason": text,
+                "account_fingerprint": evidence.account_fingerprint,
+                "credential_version": evidence.credential_version,
+                "reconciliation_id": rec.id,
+                "snapshot_id": snapshot.id,
+                "reference_equity": evidence.equity,
+            },
+        )
+        return rec.id
+
+    def reset_paper_run(
+        self,
+        session: Session,
+        *,
+        broker: str,
+        snapshot_id: int,
+        actor: str,
+        reason: str,
+    ) -> None:
+        """Explicit human admin reset, atomically with the paper-run rollover."""
+        if self.account_mode != "paper" or actor == "system":
+            raise RiskControlStateError("A human administrator must authorize a paper-only reset.")
+        text, now = _reason(reason), self.clock.now()
+        row = RiskStateRepository(session).lock(now)
+        if row.kill_switch:
+            raise RiskControlStateError(
+                "The paper reset cannot turn off or bypass the kill switch."
+            )
+        snapshot = session.get(AccountSnapshot, snapshot_id)
+        rec = session.scalar(
+            select(Reconciliation)
+            .where(
+                Reconciliation.mode == "paper",
+                Reconciliation.broker == broker,
+            )
+            .order_by(Reconciliation.id.desc())
+            .limit(1)
+        )
+        if (
+            snapshot is None
+            or rec is None
+            or rec.snapshot_id != snapshot_id
+            or rec.status != "ok"
+            or rec.positions
+            or snapshot.positions
+            or snapshot.mode != "paper"
+            or snapshot.source != f"broker:{broker}"
+            or snapshot.equity <= 0
+            or snapshot.gross_exposure > 0.01
+            or snapshot.ts < now - timedelta(minutes=5)
+            or snapshot.ts > now
+        ):
+            raise RiskControlStateError("A fresh, clean, flat paper reconciliation is required.")
+        before = json_safe(self._state_dict(row))
+        row.daily_reference_session = self.session_of(now)
+        row.daily_reference_equity = row.peak_equity = snapshot.equity
+        row.halted, row.halt_reason, row.halted_at, row.halt_details = False, None, None, {}
+        row.last_reset_at, row.last_reset_by, row.last_reset_reason = now, actor, text
+        row.updated_at = now
+        AuditRepository(session).record(
+            actor,
+            "risk.paper_run_reset",
+            now,
+            "risk_state",
+            row.id,
+            {
+                "reason": text,
+                "previous": before,
+                "snapshot_id": snapshot.id,
+                "reference_equity": snapshot.equity,
+                "kill_switch_unchanged": True,
+            },
+        )
+
     def session_of(self, ts: datetime) -> date:
         """The trading day a timestamp belongs to: the latest session that has opened
         (after the close it is still that day, until the next open)."""
@@ -425,6 +655,99 @@ class RiskService:
         )
         return {**self.status(), "changed": True}
 
+    def auto_clear_daily_loss_halt(self) -> bool:
+        """Paper only: next session, clean pre-open and fresh current reconciliations.
+
+        Unlike an admin reset, this never rebases the drawdown high-water mark.
+        """
+        if self.account_mode != "paper" or not self.config.autopilot.auto_clear_daily_loss_halt:
+            return False
+        now = self.clock.now()
+        day = self.calendar.local_date(now)
+        if not self.calendar.is_session(day):
+            return False
+        session = self.calendar.session(day)
+        if not session.open <= now < session.close:
+            return False
+        with self.db.session() as s:
+            row = RiskStateRepository(s).lock(now)
+            if (
+                not row.halted
+                or row.halt_reason != "daily_loss"
+                or row.kill_switch
+                or row.halted_at is None
+                or self.session_of(row.halted_at) >= day
+            ):
+                return False
+            preopen = s.scalar(
+                select(Reconciliation)
+                .where(
+                    Reconciliation.mode == "paper",
+                    Reconciliation.status == "ok",
+                    Reconciliation.started_at >= session.open - timedelta(minutes=30),
+                    Reconciliation.started_at < session.open,
+                    Reconciliation.finished_at <= session.open,
+                )
+                .order_by(Reconciliation.id.desc())
+                .limit(1)
+            )
+            latest = s.scalar(
+                select(Reconciliation)
+                .where(Reconciliation.mode == "paper")
+                .order_by(Reconciliation.id.desc())
+                .limit(1)
+            )
+            snapshot = AccountSnapshotRepository(s).latest("paper")
+            if (
+                preopen is None
+                or preopen.discrepancies
+                or latest is None
+                or latest.status != "ok"
+                or latest.broker != preopen.broker
+                or latest.discrepancies
+                or latest.started_at < max(session.open, now - timedelta(minutes=5))
+                or latest.snapshot_id is None
+                or snapshot is None
+                or snapshot.id != latest.snapshot_id
+                or snapshot.equity <= 0
+                or snapshot.ts < session.open
+                or row.peak_equity is None
+                or (_loss(row.peak_equity, snapshot.equity) or 0)
+                >= self.config.risk.max_drawdown_pct
+                or (_loss(snapshot.daily_reference_equity, snapshot.equity) or 0)
+                >= self.config.risk.max_daily_loss_pct
+            ):
+                return False
+            reason = (
+                f"Next paper session {day}: clean pre-open reconciliation #{preopen.id} "
+                f"and current reconciliation #{latest.id}; drawdown reference unchanged."
+            )
+            row.halted = False
+            row.halt_reason = None
+            row.halted_at = None
+            row.halt_details = {}
+            row.last_reset_at = now
+            row.last_reset_by = "system"
+            row.last_reset_reason = reason
+            row.updated_at = now
+            AuditRepository(s).record(
+                "system",
+                "risk.daily_loss_auto_cleared",
+                now,
+                "risk_state",
+                1,
+                {"reason": reason, "peak_equity": row.peak_equity},
+            )
+        safe_emit(
+            self.events,
+            EventKind.RISK_BREACH,
+            "Yesterday's paper daily-loss halt cleared",
+            reason,
+            severity=Severity.INFO,
+            dedup_key=f"daily-halt-reset:paper:{day}",
+        )
+        return True
+
     def record_account_snapshot(
         self,
         *,
@@ -477,11 +800,24 @@ class RiskService:
                 peak_equity=peak if peak is not None else math.nan,
             )
             breach = self.engine.loss_limits(pf)
-            triggered = breach if breach is not None and not row.halted else None
+            triggered = (
+                breach
+                if breach is not None
+                and (
+                    not row.halted
+                    or (row.halt_reason == "daily_loss" and breach is HaltReason.DRAWDOWN)
+                )
+                else None
+            )
             snap = snaps.add(
                 ts=ts,
                 session_date=session,
                 mode=self.account_mode,
+                paper_run_id=active_run_id(
+                    s,
+                    self.account_mode,
+                    source.removeprefix("broker:") if source.startswith("broker:") else None,
+                ),
                 source=source,
                 equity=equity,
                 cash=cash,
@@ -846,6 +1182,8 @@ class RiskService:
         market: MarketState,
         market_info: Mapping[str, Any],
         actor: str = "system",
+        *,
+        broker: str | None = None,
     ) -> tuple[dict[str, Any], ApprovedOrder | None]:
         """Evaluate a real order proposal against the live controls, store the
         decision (mode ``paper`` or ``live``) with every check, and return a sealed
@@ -865,6 +1203,7 @@ class RiskService:
             decision = self.engine.evaluate(proposal, portfolio, market, controls)
             record = repo.add(
                 **self._record_fields(decision, self.account_mode, now, actor),
+                paper_run_id=active_run_id(s, self.account_mode, broker),
                 portfolio=json_safe(_portfolio_info(portfolio)),
                 market=json_safe(dict(market_info)),
                 controls=json_safe(controls.__dict__),

@@ -3,7 +3,8 @@
 * ``plan`` validates a training request; ``train`` loads the stored bars that
   were available at the planning time, evaluates the specification walk-forward
   against its baseline, validates it, fits the deployable model, signs it and
-  stores it as a **candidate**. Nothing is used automatically.
+  stores it as a **candidate**. Default-off paper automation adds stricter
+  promotion gates; it never establishes the first champion.
 * ``approve`` (administrator) needs a model that passed every validation check.
 * ``compare`` evaluates a challenger and the current champion on identical rows
   and folds. ``promote`` (administrator) needs an approved model and a won
@@ -18,6 +19,7 @@ a broker or the risk controls, and it never changes a risk limit or a rule.
 
 from __future__ import annotations
 
+import math
 import threading
 from collections import Counter
 from collections.abc import Sequence
@@ -27,6 +29,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from sqlalchemy.orm import Session
 
 from backend.ai import artifacts
 from backend.ai.features import (
@@ -39,6 +42,7 @@ from backend.ai.features import (
 )
 from backend.ai.forecast import HorizonForecast, best_horizon, combine, family
 from backend.ai.labels import TARGETS, Target, parse_target
+from backend.ai.monitoring import PredictionMonitor
 from backend.ai.sentiment import LEXICON, article_text, combined_score, provider_score
 from backend.ai.training import (
     TrainedModel,
@@ -51,7 +55,8 @@ from backend.ai.training import (
 from backend.core.calendar import TradingCalendar
 from backend.core.clock import Clock
 from backend.core.config import LoadedTradingConfig, normalize_symbol
-from backend.core.errors import ModelRegistryError
+from backend.core.enums import TradingMode
+from backend.core.errors import ModelArtifactError, ModelRegistryError
 from backend.core.logging import get_logger
 from backend.core.provenance import data_fingerprint, is_synthetic, json_safe
 from backend.database.models import MLModel, MLModelComparison
@@ -154,6 +159,7 @@ def model_summary(m: MLModel) -> dict[str, Any]:
         "approved_by": m.approved_by,
         "promoted_by": m.promoted_by,
         "promoted_at": m.promoted_at,
+        "replaces_id": m.replaces_id,
         "retired_at": m.retired_at,
     }
 
@@ -240,6 +246,8 @@ class AIService:
         calendar: TradingCalendar,
         signing_key: bytes,
         key_persistent: bool,
+        *,
+        mode: TradingMode | None = None,
     ):
         self.db = db
         self.trading = trading
@@ -249,8 +257,20 @@ class AIService:
         self.calendar = calendar
         self._key = signing_key
         self.key_persistent = key_persistent
+        self.mode = mode
         self._loaded: dict[int, tuple[str, TrainedModel]] = {}
         self._lock = threading.Lock()
+
+    def reconfigured(self, trading: LoadedTradingConfig) -> AIService:
+        return AIService(
+            self.db,
+            trading,
+            self.clock,
+            self.calendar,
+            self._key,
+            self.key_persistent,
+            mode=self.mode,
+        )
 
     # -- planning ------------------------------------------------------------------------
 
@@ -467,6 +487,7 @@ class AIService:
                     "version": m.version,
                     "validation_passed": validation["passed"],
                     "synthetic_data": info["synthetic_data"],
+                    "reason": "Train a signed advisory challenger with purged evaluation.",
                 },
             )
             out = model_dict(m, ModelEventRepository(s).list(m.id))
@@ -691,11 +712,155 @@ class AIService:
                 now,
                 entity_type="ml_model",
                 entity_id=challenger_id,
-                details={"comparison_id": comparison.id, "champion_id": champion_id},
+                details={
+                    "comparison_id": comparison.id,
+                    "champion_id": champion_id,
+                    "reason": "Compare both specifications on identical purged folds.",
+                },
             )
             return comparison_dict(comparison)
 
-    def promote(self, model_id: int, actor: str, reason: str) -> dict[str, Any]:
+    def promote_paper_challenger(self, model_id: int) -> dict[str, Any]:
+        self._paper_automation_allowed()
+        try:
+            return self.promote(
+                model_id,
+                "system",
+                "Opt-in paper challenger cleared real-data, walk-forward, calibration/Brier "
+                "margin and no-drift gates against the locked champion.",
+                _paper_auto=True,
+            )
+        except (ModelRegistryError, ModelArtifactError) as exc:
+            with self.db.session() as s:
+                AuditRepository(s).record(
+                    "system",
+                    "ai.paper_promotion_refused",
+                    self.clock.now(),
+                    "ml_model",
+                    model_id,
+                    {"reason": str(exc)},
+                )
+            raise
+
+    def _paper_automation_allowed(self) -> None:
+        if (
+            self.mode is not TradingMode.PAPER
+            or not self.ai.auto_promote_in_paper
+            or not self.ai.weekly_maintenance_enabled
+        ):
+            raise ModelRegistryError(
+                "Automatic promotion is opt-in and paper-only; live is refused."
+            )
+
+    def _paper_promotion_checks(
+        self,
+        s: Session,
+        model: MLModel,
+        champion: MLModel | None,
+        comparison: MLModelComparison,
+    ) -> None:
+        if not self.key_persistent or not model.signing_key_persistent:
+            raise ModelRegistryError("Automatic paper promotion needs persistent model signing.")
+        if champion is None:
+            raise ModelRegistryError("A human must establish the first real-data paper champion.")
+        if not model.validation_passed or not model.calibrated or model.kind != "classification":
+            raise ModelRegistryError(
+                "Automatic paper promotion needs a validated calibrated classification model; "
+                "regression challengers remain for human review."
+            )
+        for data, needs_providers in (
+            (model.data, True),
+            (champion.data, True),
+            (comparison.data, False),
+        ):
+            providers = data.get("providers")
+            # Comparison provenance has a data fingerprint, not provider counts.
+            if data.get("synthetic_data") is not False or (
+                needs_providers and (not providers or is_synthetic(providers))
+            ):
+                raise ModelRegistryError(
+                    "Automatic paper promotion refuses synthetic/unknown data."
+                )
+            if needs_providers and any(
+                provider not in {"alpaca", "polygon", "alpha_vantage", "finnhub"}
+                for provider in providers
+            ):
+                raise ModelRegistryError(
+                    "Automatic paper promotion needs recognized market-provider provenance; "
+                    "CSV uploads and unknown sources require human review."
+                )
+        fingerprint = model.data.get("fingerprint_sha256")
+        if not fingerprint or comparison.data.get("fingerprint_sha256") != fingerprint:
+            raise ModelRegistryError(
+                "Comparison data changed after training; human review required."
+            )
+        if comparison.details.get("notes"):
+            raise ModelRegistryError("Comparison has data revision notes; human review required.")
+        if comparison.rows < self.ai.validation.min_oos_samples or comparison.folds < 2:
+            raise ModelRegistryError("Insufficient purged out-of-sample comparison evidence.")
+        if any(
+            value is None or value > self.clock.now()
+            for value in (
+                model.created_at,
+                model.trained_as_of,
+                comparison.created_at,
+                champion.promoted_at,
+                champion.created_at,
+                champion.trained_as_of,
+            )
+        ):
+            raise ModelRegistryError(
+                "Future or missing model provenance cannot authorize promotion."
+            )
+        for metric in ("ece", "brier"):
+            new = (
+                comparison.details.get("challenger", {})
+                .get("pooled", {})
+                .get("model", {})
+                .get(metric)
+            )
+            old = (
+                comparison.details.get("champion", {})
+                .get("pooled", {})
+                .get("model", {})
+                .get(metric)
+            )
+            if (
+                not isinstance(new, int | float)
+                or not isinstance(old, int | float)
+                or isinstance(new, bool)
+                or isinstance(old, bool)
+                or not math.isfinite(new)
+                or not math.isfinite(old)
+                or new < 0
+                or old <= 0
+                or new >= old * (1 - self.ai.paper_promotion_margin)
+            ):
+                raise ModelRegistryError(
+                    f"Challenger {metric} must improve beyond the configured paper margin."
+                )
+        monitor = PredictionMonitor(self.db, self.trading, self.clock, self.calendar)
+        champion_report = monitor.report(champion.id, session=s)[0]
+        candidate_report = monitor.report(model.id, session=s)[0]
+        if champion_report["resolved"] < self.ai.monitoring.min_observations:
+            raise ModelRegistryError(
+                "Champion drift evidence is insufficient; human review required."
+            )
+        if champion_report["drift"] or candidate_report["drift"]:
+            raise ModelRegistryError(
+                "A model has a drift alert; automatic paper promotion refused."
+            )
+
+    def promote(
+        self,
+        model_id: int,
+        actor: str,
+        reason: str,
+        *,
+        _paper_auto: bool = False,
+    ) -> dict[str, Any]:
+        if _paper_auto:
+            self._paper_automation_allowed()
         reason = _reason(reason)
         self._artifact(model_id)
         now = self.clock.now()
@@ -706,7 +871,7 @@ class AIService:
                 raise LookupError("model not found")
             family = repo.lock_family(first.name)
             m = next(x for x in family if x.id == model_id)
-            if m.status != "approved":
+            if m.status != "approved" and not (_paper_auto and m.status == "candidate"):
                 raise ModelRegistryError(
                     f"only approved models can be promoted; model is {m.status}"
                 )
@@ -727,6 +892,24 @@ class AIService:
                     f"the model did not beat {against} in comparison {comparison.id}"
                 )
             events = ModelEventRepository(s)
+            if _paper_auto:
+                self._paper_promotion_checks(s, m, champion, comparison)
+                if m.status == "candidate":
+                    m.status, m.approved_by, m.approved_at, m.approval_reason = (
+                        "approved",
+                        actor,
+                        now,
+                        reason,
+                    )
+                    events.add(m.id, "approved", "candidate", "approved", actor, now, reason)
+                    AuditRepository(s).record(
+                        actor,
+                        "ai.model_approved",
+                        now,
+                        "ml_model",
+                        m.id,
+                        {"reason": reason, "automatic_paper": True},
+                    )
             if champion is not None:
                 champion.status = "retired"
                 champion.retired_by, champion.retired_at = actor, now
@@ -771,7 +954,26 @@ class AIService:
             s.flush()
             return model_dict(m, events.list(m.id))
 
-    def rollback(self, name: str, actor: str, reason: str) -> dict[str, Any]:
+    def rollback_paper(
+        self,
+        name: str,
+        actor: str,
+        reason: str,
+        *,
+        expected_model_id: int,
+    ) -> dict[str, Any]:
+        if self.mode is not TradingMode.PAPER:
+            raise ModelRegistryError("The paper rollback control refuses live or unknown mode.")
+        return self.rollback(name, actor, reason, expected_model_id=expected_model_id)
+
+    def rollback(
+        self,
+        name: str,
+        actor: str,
+        reason: str,
+        *,
+        expected_model_id: int | None = None,
+    ) -> dict[str, Any]:
         """Retire the production model of ``name`` and restore the one it replaced."""
         reason = _reason(reason)
         with self.db.session() as s:
@@ -779,6 +981,8 @@ class AIService:
             if current is None:
                 raise ModelRegistryError(f"{name} has no production model")
             current_id, previous_id = current.id, current.replaces_id
+            if expected_model_id is not None and current_id != expected_model_id:
+                raise ModelRegistryError("The paper champion changed. Reload before rolling back.")
         if previous_id is not None:
             self._artifact(previous_id)  # the model to restore must still load
         now = self.clock.now()

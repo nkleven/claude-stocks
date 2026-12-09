@@ -152,6 +152,45 @@ def test_only_the_execution_package_imports_broker_code():
     assert "backend.risk.approval" in GRAPH["backend.execution.gateway"]
 
 
+@pytest.mark.parametrize(
+    "module",
+    [
+        "backend.execution.autopilot",
+        "backend.execution.schedule",
+        "backend.execution.recovery",
+        "backend.execution.worker_health",
+        "backend.execution.performance",
+        "backend.execution.watchlist",
+        "backend.execution.replay_data",
+        "backend.settings",
+        "backend.database.repositories.paper_runs",
+        "backend.api.browser_session",
+        "backend.core.recovery_codes",
+        "backend.core.credentials",
+        "backend.core.setup",
+        "backend.core.credential_settings",
+        "backend.execution.fencing",
+        "backend.execution.event_cursor",
+    ],
+)
+def test_autopilot_controls_cannot_reach_orders_or_modify_risk(module):
+    forbidden = (
+        "backend.brokerages",
+        "backend.execution.gateway",
+        "backend.execution.live_gate",
+        "backend.risk",
+        "backend.database.repositories.risk",
+    )
+    assert not {d for d in closure(module) if in_package(d, *forbidden)}
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
+    } & set(calls(module))
+
+
 def test_strategy_code_cannot_reach_a_broker_or_the_risk_controls():
     """Transitively: no chain of imports from strategy (or future AI) code reaches
     the gateway, a broker, the approval minting or the risk service."""
@@ -167,6 +206,221 @@ def test_strategy_code_cannot_reach_a_broker_or_the_risk_controls():
     for module in sources:
         bad = {d for d in closure(module) if in_package(d, *forbidden)}
         assert not bad, f"{module} can reach {bad}"
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "backend.execution.overview",
+        "backend.execution.operator_records",
+        "backend.execution.operator_health",
+        "backend.execution.operator_metrics",
+        "backend.execution.digest",
+    ],
+)
+def test_operator_projections_cannot_trade_or_modify_database_or_risk(module):
+    forbidden = (
+        "backend.brokerages",
+        "backend.execution.gateway",
+        "backend.execution.service",
+        "backend.execution.live_gate",
+        "backend.risk.service",
+        "backend.risk.engine",
+        "backend.risk.approval",
+        "backend.database.repositories.risk",
+    )
+    assert not {dep for dep in closure(module) if in_package(dep, *forbidden)}
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
+        "add",
+        "add_all",
+        "delete",
+        "commit",
+        "record",
+    } & set(calls(module))
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "backend.notifications.channels",
+        "backend.notifications.outbound",
+        "backend.notifications.service",
+    ],
+)
+def test_notification_delivery_has_no_trading_or_model_authority(module):
+    forbidden = (
+        "backend.brokerages",
+        "backend.execution",
+        "backend.risk",
+        "backend.ai",
+        "backend.settings",
+        "backend.database.repositories.risk",
+    )
+    assert not {dep for dep in closure(module) if in_package(dep, *forbidden)}
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
+    } & set(calls(module))
+
+
+@pytest.mark.parametrize("module", ["backend.api.routers.events", "backend.api.routers.operator"])
+def test_operator_routers_do_not_trade_change_settings_or_expose_token_payloads(module):
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
+        "change",
+        "record",
+        "create_access_token",
+    } & set(calls(module))
+
+
+def test_replay_composes_only_the_simulator_and_never_submits_or_approves_directly():
+    module = "backend.execution.replay"
+    assert {
+        dependency for dependency in GRAPH[module] if in_package(dependency, "backend.brokerages")
+    } == {"backend.brokerages.simulated"}
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
+        "authorize",
+    } & set(calls(module))
+
+
+def test_paper_runtime_only_composes_services_and_never_sends_or_approves_orders():
+    module = "backend.execution.runtime"
+    assert not {d for d in GRAPH[module] if in_package(d, "backend.brokerages")}
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
+        "authorize",
+    } & set(calls(module))
+
+
+def test_paper_connection_validation_has_no_order_or_risk_control_path():
+    module = "backend.execution.paper_connection"
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "reset_paper_run",
+        "deactivate_kill_switch",
+        "authorize",
+        "rollover",
+    } & set(calls(module))
+    assert not {
+        dependency
+        for dependency in closure(module)
+        if in_package(dependency, "backend.risk", "backend.execution.live_gate")
+    }
+
+
+def test_model_maintenance_cannot_reach_brokers_or_risk_controls():
+    module = "backend.execution.model_maintenance"
+    assert not {
+        dependency
+        for dependency in closure(module)
+        if in_package(
+            dependency,
+            "backend.risk",
+            "backend.brokerages",
+            "backend.execution.gateway",
+            "backend.execution.service",
+            "backend.execution.live_gate",
+        )
+    }
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "reset_halt",
+        "deactivate_kill_switch",
+        "authorize",
+    } & set(calls(module))
+
+
+def test_paper_setup_connection_never_places_cancels_or_approves_orders_or_changes_risk_state():
+    module = "backend.execution.setup_connection"
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
+        "authorize",
+        "RiskState",
+    } & set(calls(module))
+    assert "backend.risk.approval" not in GRAPH[module]
+    assert "RiskState" not in {n.id for n in ast.walk(TREES[module]) if isinstance(n, ast.Name)}
+    assert {m for m in MODULES if "start_paper_connection" in set(calls(m))} == {module}
+
+
+@pytest.mark.parametrize("module", ["backend.execution.setup_review", "backend.api.routers.setup"])
+def test_setup_review_and_api_never_trade_or_reset_risk_controls(module):
+    assert not {d for d in GRAPH[module] if in_package(d, "backend.brokerages")}
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "run_cycle",
+        "_submit",
+        "reset_halt",
+        "reset_paper_run",
+        "start_paper_connection",
+        "deactivate_kill_switch",
+        "authorize",
+        "RiskState",
+    } & set(calls(module))
+
+
+def test_paper_reset_never_mints_approvals_or_changes_the_live_gate_or_kill_switch():
+    module = "backend.execution.paper_reset"
+    assert not {
+        "submit_order",
+        "approve",
+        "deactivate_kill_switch",
+        "authorize",
+        "RiskEngine",
+        "RiskState",
+        "reset_halt",
+    } & set(calls(module))
+    assert "backend.risk.approval" not in GRAPH[module]
+    assert "RiskState" not in {n.id for n in ast.walk(TREES[module]) if isinstance(n, ast.Name)}
+    assert {m for m in MODULES if "reset_paper_run" in set(calls(m))} == {
+        module,
+        "backend.risk.service",
+    }
+
+
+def test_advisory_sources_cannot_request_settings_or_account_resets():
+    for module in MODULES:
+        if in_package(
+            module, "backend.ai", "backend.scanner", "backend.regime", "backend.strategies"
+        ):
+            assert not {
+                "rollover",
+                "reset_paper_run",
+                "start_paper_connection",
+                "PaperAccountReset",
+                "PaperSettings",
+                "deactivate_kill_switch",
+            } & set(calls(module)), module
 
 
 def test_ai_code_cannot_reach_risk_controls_strategies_or_the_api():

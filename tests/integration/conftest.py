@@ -34,6 +34,17 @@ def market(db, calendar):
 
 @pytest.fixture
 def world(db, calendar, loaded, market):
+    loaded = loaded.model_copy(
+        update={
+            "config": loaded.config.model_copy(
+                update={
+                    "universe": loaded.config.universe.model_copy(
+                        update={"symbols": ["AAA", "BBB"]}
+                    )
+                }
+            )
+        }
+    )
     clock = FixedClock(NOW)
     prices = Prices(market)
     broker = SimulatedBroker(clock=clock, calendar=calendar, price_of=prices, starting_cash=100_000)

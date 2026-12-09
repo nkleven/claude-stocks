@@ -100,6 +100,16 @@ class Settings(BaseSettings):
     # unhealthy when its schedule loop makes no progress for the stall limit.
     worker_health_port: int | None = Field(default=None, ge=1, le=65535)
     worker_health_max_stall_seconds: int = Field(default=3600, ge=60, le=86_400)
+    heartbeat_url: SecretStr | None = None
+
+    @field_validator("heartbeat_url")
+    @classmethod
+    def _heartbeat_https(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None:
+            parts = urlsplit(value.get_secret_value())
+            if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
+                raise ValueError("HEARTBEAT_URL must be HTTPS without embedded credentials")
+        return value
 
     # Auth
     jwt_secret: SecretStr | None = None
@@ -111,6 +121,9 @@ class Settings(BaseSettings):
     login_attempts_per_ip: int = Field(default=20, ge=1, le=10_000)
     login_failures_per_user: int = Field(default=5, ge=1, le=1000)
     login_window_seconds: int = Field(default=900, ge=10, le=86_400)
+    api_requests_per_ip: int = Field(default=600, ge=1, le=100_000)
+    api_requests_per_user: int = Field(default=300, ge=1, le=100_000)
+    api_rate_window_seconds: int = Field(default=60, ge=1, le=3600)
 
     # Monitoring. /metrics is served only when METRICS_TOKEN is set, and only to
     # requests that send it as a bearer token. SENTRY_DSN turns on error reporting.
@@ -797,7 +810,8 @@ class ModelMonitoringConfig(_Strict):
 class AIConfig(_Strict):
     """Prediction models and text analysis. Model outputs are inputs to strategies
     (features and filters) only; every order still passes the risk engine, and no
-    model is used for anything until an administrator promotes it."""
+    model is used until explicitly promoted. Optional paper promotion has stricter
+    evidence gates and is off by default."""
 
     feature_set: Literal["tech-v1", "tech-sent-v1"] = "tech-v1"
     default_horizons: dict[
@@ -814,6 +828,10 @@ class AIConfig(_Strict):
         }
     )
     horizon_suite: HorizonSuiteConfig = Field(default_factory=lambda: HorizonSuiteConfig())
+    weekly_maintenance_enabled: bool = False
+    maintenance_lookback_sessions: int = Field(default=756, ge=252, le=1260)
+    auto_promote_in_paper: bool = False
+    paper_promotion_margin: float = Field(default=0.02, ge=0.01, le=0.5)
     max_training_symbols: int = Field(default=500, ge=1, le=5000)
     seed: int = Field(default=7, ge=0, le=2**31 - 1)
     walk_forward: AIWalkForwardConfig = Field(default_factory=AIWalkForwardConfig)
@@ -1038,6 +1056,7 @@ NotificationKindName = Literal[
     "risk_breach",
     "emergency_shutdown",
     "broker_failure",
+    "autopilot",
     "provider_failure",
     "reconciliation",
     "job_failure",
@@ -1067,6 +1086,26 @@ class NotificationsConfig(_Strict):
     dedup_minutes: int = Field(default=60, ge=0, le=24 * 60)
     # At most this many non-critical messages per hour; critical ones always go.
     max_per_hour: int = Field(default=30, ge=1, le=1000)
+    # Missing event routes retain delivery to every configured channel.
+    routes: dict[NotificationKindName, list[Literal["email", "webhook"]]] = Field(
+        default_factory=dict, max_length=64
+    )
+
+
+class AutopilotConfig(_Strict):
+    universe_mode: Literal["static", "scanner", "both"] = "both"
+    max_scanner_symbols: int = Field(default=20, ge=1, le=100)
+    auto_clear_daily_loss_halt: bool = True
+    gap_backfill_attempts: int = Field(default=2, ge=0, le=3)
+    gap_lookback_sessions: int = Field(default=60, ge=1, le=252)
+    auto_disable_strategy: bool = False
+    strategy_min_closed_trades: int = Field(default=20, ge=20, le=10000)
+    strategy_max_drawdown_pct: float = Field(default=0.08, gt=0, le=0.08)
+
+
+class PaperSettingsCeilings(_Strict):
+    # Optional reviewed UI ceiling, distinct from the Balanced position default.
+    max_open_positions: int | None = Field(default=None, ge=1)
 
 
 class TradingConfig(_Strict):
@@ -1083,6 +1122,17 @@ class TradingConfig(_Strict):
     scanner: ScannerConfig = Field(default_factory=ScannerConfig)
     exits: ExitPolicyConfig = Field(default_factory=ExitPolicyConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
+    autopilot: AutopilotConfig = Field(default_factory=AutopilotConfig)
+    paper_settings_ceilings: PaperSettingsCeilings = Field(default_factory=PaperSettingsCeilings)
+
+    @model_validator(mode="after")
+    def _paper_settings_ceiling(self) -> Self:
+        positions = self.paper_settings_ceilings.max_open_positions
+        if positions is not None:
+            RiskConfig.model_validate({**self.risk.model_dump(), "max_open_positions": positions})
+            if positions < self.risk.max_open_positions:
+                raise ValueError("risk.max_open_positions exceeds the installation ceiling.")
+        return self
 
 
 class LoadedTradingConfig(BaseModel):

@@ -1,10 +1,19 @@
 # Risk Policy
 
 Applies to the paper account today and to any live account later. The limits
-live in `config/trading.yaml` (`risk:`). They are read once at start-up, frozen,
-and fingerprinted (`config_sha256`) on every decision, order and backtest.
-Changing a limit means editing the file, reviewing the change and restarting.
-That restart also voids any live-trading authorization (see `LiveGate`).
+live in `config/trading.yaml` (`risk:`). Each immutable service bundle is
+fingerprinted (`config_sha256`) on decisions, orders, backtests and cycle jobs.
+Paper administrators may save a versioned, audited settings overlay; the worker
+reloads it between ticks. Already-running work retains its original bundle.
+UI risk maxima cannot exceed installation ceilings or the unchanged hard bounds
+in `backend/core/config.py`; minimum liquidity can only increase. Trading hours
+can only narrow. The reviewed `paper_settings_ceilings.max_open_positions: 8`
+permits the Active preset without changing Balanced's five-position default.
+All other risk ceilings use the YAML defaults.
+
+Live mode ignores the overlay and refuses settings/reset writes. Its startup
+configuration and authorization gate are unchanged; changes still require the
+existing review/restart/authorization procedure.
 
 **Nothing that predicts can change a limit.** The risk engine
 (`backend/risk/engine.py`) is a pure function of the proposal, portfolio,
@@ -35,6 +44,13 @@ engine.
 
 Validators reject inconsistent configurations: for example, portfolio risk
 below per-trade risk, or a position cap above the gross cap.
+
+An explicitly confirmed administrator **paper-run reset** closes positions only
+with sealed risk approvals and requires a clean flat account before archival.
+It may rebase paper loss references and clear its halt as a separately audited
+human action. It cannot change limits or clear/bypass the kill switch. The new
+run has separate evidence and remains manually paused. This is distinct from
+automatic next-session daily-loss recovery, which never rebases drawdown.
 
 ### How open risk is counted
 For each holding: `(market price − active stop) × qty`. A holding or pending
@@ -90,13 +106,44 @@ and a `market_data_failure` notification is sent.
 
 | Control | Set by | Blocks | Cleared by |
 |---|---|---|---|
-| Daily-loss halt | automatic, at reconciliation | new entries | administrator (reason + confirm) |
+| Daily-loss halt | automatic, at reconciliation | new entries | administrator, or guarded next-session recovery in paper only |
 | Drawdown halt | automatic, at reconciliation | new entries | administrator (reason + confirm) |
 | Kill switch | trader or administrator | **every order**, exits included | administrator (reason + confirm) |
 
-Nothing resets a halt automatically. After a reset, the reference equity is
-re-based so that the loss already taken does not re-trigger the halt at once.
-The limits themselves do not change.
+An **administrator** reset re-bases reference equity; limits do not change.
+Paper-only `autopilot.auto_clear_daily_loss_halt` defaults to true. At the next
+session's open, it clears only an earlier session's daily-loss halt after a
+discrepancy-free reconciliation in the preceding 30 minutes and a fresh,
+clean current-session reconciliation with the same broker. Current daily loss
+and drawdown must both be below their limits. This automatic recovery **never
+re-bases peak equity**, clears a drawdown halt, changes limits, or turns off the
+kill switch. A daily-loss halt escalates to drawdown if subsequent snapshots
+breach that limit. Recovery is audited and notified; it is refused in live mode.
+
+### Paper autopilot pause
+
+Autopilot pause is a separate, persistent **entry-only** control. Traders and
+administrators may pause or resume through `/api/v1/autopilot/pause` and
+`/resume`, with a reason. Resume cannot clear a halt or the kill switch.
+The worker keeps reconciling, generating exit decisions, ingesting data,
+analyzing the market and reporting while paused. Every submitted exit still
+needs the risk engine's sealed approval.
+
+Pause is checked before an entry proposal and immediately before submission.
+It does not cancel broker orders already submitted: in-flight/resting entries
+may fill, and their broker-side protective stops and targets remain active.
+Use the existing emergency procedure for an emergency, not autopilot pause.
+Risk halts always take precedence in the displayed state. Clearing a halt does
+not erase a previously requested pause. The autopilot controls refuse live
+mode; they never modify risk limits.
+
+Broker failures add a separate persisted entry suspension. Retries use the
+existing exponential-backoff circuit breaker for safe reads, not blind order
+resubmission. Entries resume only after broker clock health and a clean
+reconciliation; discrepancies alone cannot release an existing suspension.
+Only transitions send the separate `autopilot` notification. Manual pause,
+drawdown halt and kill switch always retain precedence. Missing daily bars
+block only the affected symbol's new entries after bounded backfill attempts.
 
 ## 6. Emergency procedure
 

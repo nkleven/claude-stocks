@@ -9,9 +9,10 @@ model procedures.
 `ats exec api trading …` runs the CLI inside the deployment (alias in
 RUNBOOKS.md). On Azure: `az containerapp exec -n ats-<env>-worker --command "trading …"`.
 
-**First rule: if in doubt, turn the kill switch on.**
-`trading risk kill-switch on --reason "…"`. It blocks every order. Broker-side
-stops keep protecting positions.
+**For uncertain entry conditions, pause Autopilot while investigating.** Pause
+blocks new entries while exit management continues. For an emergency, use
+**Risk → Kill switch** and give a reason. The kill switch blocks every new order,
+including automated closes; existing broker-side orders remain in place.
 
 | Situation | Section |
 |---|---|
@@ -28,6 +29,10 @@ stops keep protecting positions.
 | Organization broker credential compromise | §8 |
 | Database role setup | §9 |
 | Live trading | RUNBOOKS.md: Live trading; §10 |
+| Paper account reset is unfinished | §11 |
+| First-run setup cannot finish | §12 |
+| Dashboard evidence or health is missing | §13 |
+| Notifications are missing or partially delivered | §14 |
 
 ## 1. Emergency procedure fired (`emergency_shutdown` notification)
 
@@ -46,12 +51,14 @@ Your steps:
 3. **Unprotected positions** have no working stop at the broker. Place a stop
    at the broker by hand, or close the position by hand while the market is
    open. Record what you did in the halt-reset reason later.
-4. Find the cause: daily-loss or drawdown halt (`trading risk status`),
-   operator kill switch, or reconciliation discrepancy
-   (`trading trade reconciliations`).
-5. Clearing: an administrator with an MFA session runs `trading risk reset-halt`
-   or turns the kill switch off. This needs a reason and confirmation. Do it
-   only after the cause is understood. Nothing clears automatically.
+4. Find the cause in **Risk** and **System health**: daily-loss or drawdown halt,
+   operator kill switch, or reconciliation discrepancy.
+5. Clearing: an administrator uses **Risk** to reset a halt or deactivate the
+   kill switch, with a reason and the displayed typed confirmation. Existing
+   MFA requirements still apply. Do it only after the cause is understood.
+   The optional paper-only daily-loss recovery can clear that specific halt at
+   the next session's open after a clean pre-open reconciliation. Drawdown
+   halts and the kill switch never clear automatically.
 
 ## 2. Order rejected or partial fill
 - `order_rejected`: the broker refused an order the risk engine approved.
@@ -105,11 +112,22 @@ before counting further days. On `criteria_met`, archive the report with
 `config_sha256`. Live trading still needs the separate procedure (§10).
 
 ## 6. Lost MFA device
+First try a saved one-use recovery code in the sign-in form, with the password.
+Using a recovery code revokes older sessions and is audited without recording the
+code. Enrollment shows ten codes only once. The database holds only user-bound
+hashes; neither an administrator nor a database restore can recover their plaintext.
+To replace a lost authenticator, disabling MFA requires the password and another
+unused recovery code; then enroll again. Regenerating codes instead requires the
+password and a fresh authenticator code (`POST /api/v1/auth/mfa/recovery-codes`),
+revokes old codes and sessions, and shows the new codes once.
+
+If no codes are available:
+
 1. The user asks an administrator, who verifies the user's identity outside the
    system.
 2. The administrator (with their own MFA session) calls
    `POST /api/v1/users/{username}/mfa/reset`. This disables MFA, clears the
-   seed, revokes all the user's tokens, and is audited.
+   seed and recovery hashes, revokes all the user's tokens, and is audited.
 3. The user signs in with the password and enrols again.
 
 If the **only** administrator lost their device: from the host, run
@@ -154,6 +172,111 @@ Never automatic and never part of a deploy or incident fix. Requirements:
 
 Any configuration change voids the authorization. To stop: kill switch on,
 `trading live revoke`, then restart in paper mode.
+
+## 11. Paper account reset is unfinished
+
+New entries and resume are blocked until the pending request completes. This is
+intentional; do not start a second request or delete history to make it disappear.
+
+1. Read the error in **Settings → Paper runs and account reset** and inspect
+   **Trading activity**. Confirm that you are looking at the paper broker.
+2. Check open positions and stop coverage in the broker's paper dashboard.
+   Cancelling a protective stop and submitting the close are separate calls:
+   if the broker failed between them, a position may be unprotected. Restore
+   protection or close it at the paper broker while the market is open, and
+   record the intervention. Do not assume that a failed close kept the stop.
+3. Resolve the specific cause: wait for the market to open, restore broker/data
+   connectivity, review a rejected risk check, or close unsupported external
+   fractional/short positions. An uncertain submission must reconcile before
+   any new close is attempted.
+4. Choose **Retry pending paper reset**, using the same operation and typed
+   confirmation. A request already archived resumes its final account check,
+   without archiving another run. A kill switch requires separate review and
+   is never cleared by reset.
+5. After completed status, review the new run's baseline and explicitly resume.
+   Cash is unchanged; archived results do not count toward the new validation.
+
+If reconciliation still cannot settle, leave entries paused and investigate.
+The [paper reset guide](USER_GUIDE.md#start-a-separate-paper-run) describes the
+normal flow.
+
+## 12. First-run setup cannot finish
+
+Start at `/setup` while signed in as an administrator. A missing or unfinished
+setup blocks entries and Resume, not existing protective exits or broker stops.
+Never delete setup/credential/run rows or loosen risk limits to bypass a refusal.
+
+| Refusal | Action |
+|---|---|
+| Vault is not persistent | The installation owner must supply the same persistent `CREDENTIAL_ENCRYPTION_KEYS` to API and worker, then restart those services. Do not lose or log the existing key when correcting deployment configuration. |
+| Paper credentials rejected | Use keys from Alpaca's paper dashboard. The validator uses only the fixed paper endpoint, never a live fallback. |
+| Positions or orders already exist | Review protection in the old and proposed paper accounts. Wait for normal exits or explicitly manage them in the paper broker's dashboard. Connection does not flatten or cancel for you. |
+| Account, configuration or version changed | Reload the wizard, review the current account and diff, then retry. Do not blindly retry a stale review. |
+| Another operation owns the account | Wait for its reconciliation/cycle/reset to finish. A lost lease fails closed; do not remove shared locks manually. |
+| E-mail test not sent | Read its delivery reason. Correct the complete SMTP connection, including optional credentials, then test again. Skipping is explicit and means no e-mail outage alert. |
+| Start refuses readiness | Finish required password/MFA and saved choices; check provider routing, pending reset, account reconciliation, kill switch and halts. Acknowledgements alone are not authorization. |
+
+Upgrades with existing positions also preserve exits while setup is unfinished.
+Previously unattributed report/account evidence is not guessed or attached to a
+newly connected account. Keep it for investigation. See the
+[setup walkthrough](USER_GUIDE.md#first-sign-in-on-a-new-install).
+
+## 13. Dashboard evidence or health is missing
+
+Start with **System health**, then **Positions** and **Trade journal**. Health
+separates the actual worker heartbeat/provider circuits from those of the API
+process. An expired or mismatched leader lease is not a healthy worker, and an
+in-process cache cannot prove another process is alive. Infrastructure recovery
+is covered in [RUNBOOKS.md](RUNBOOKS.md); do not clear a trading halt merely to
+hide a health warning.
+
+An unconfirmed protective stop is a warning, not proof of protection. Compare
+the recorded order and reconciliation with the paper broker's dashboard.
+Missing prices, exit rules or decision links stay explicitly missing. The
+nearest displayed price threshold does not promise that a time-, earnings- or
+trend-based exit cannot happen first.
+
+Journal and report views default to the current paper run. Select an archived
+label explicitly for older results; they are not added to current validation.
+Exports are disabled while their selected scope is loading or has failed.
+For routine changes use **Settings**, **Connections**, **Users** and **Account
+security**, rather than editing YAML or using the CLI. Broker replacement is a
+flat-account/new-run operation, not key rotation with open positions.
+
+## 14. Notifications are missing or partially delivered
+
+Open **Activity → Notifications** and read the channel names and reason.
+`sent` means at least one channel accepted the request; another channel can
+still have failed. A missing destination or explicit empty event route is
+`skipped`; duplicates and hourly limits are `suppressed`.
+
+Use **Connections** to review/replace the complete encrypted destination,
+then send its channel-specific test. Private-network URLs, redirects and
+non-HTTPS endpoints are deliberately refused. Check the trusted receiver's
+public HTTPS address and credentials without copying secret URLs into logs,
+chat or tickets. Three failures open only that channel's circuit for five
+minutes; other configured channels can still deliver. Reviewed routing is in
+**Settings**. A test ignores ordinary event filters/routes but not an open
+circuit, and service acceptance does not prove a person read the message.
+
+A dead host cannot send its own outage alert. The independent optional
+heartbeat monitor described in [RUNBOOKS.md](RUNBOOKS.md) is still necessary
+for that failure mode.
+
+## Live dashboard updates
+
+If the header reports unavailable live updates, automatic polling remains
+active; do not pause/restart trading just to repair the browser stream. Reload
+once and check the API and TLS reverse proxy. The SSE response at
+`/api/v1/events/stream` must keep `Cache-Control: no-store, no-transform` and
+`X-Accel-Buffering: no`, without gzip buffering or a short proxy read timeout.
+Normal streams close after 55 seconds and reconnect. Too many open tabs can
+receive 429; close unused tabs and allow reconnect backoff.
+
+A revoked/expired session must return to sign-in. A green live-update label
+only confirms browser/API connectivity, not a healthy worker or broker. For
+missed jobs, stale snapshots or unpriced protection, inspect worker runs and
+reconciliation separately; never treat missing risk as zero.
 
 ## Daily market scanner operations
 

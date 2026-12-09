@@ -3,6 +3,17 @@
 # audit log on every load so any change to these rules is traceable.
 # Risk limits can be tightened freely; ceilings are enforced in backend/core/config.py.
 
+autopilot:
+  universe_mode: both
+  max_scanner_symbols: 20
+  # Paper only. Drawdown halts and the kill switch always need an administrator.
+  auto_clear_daily_loss_halt: true
+  gap_backfill_attempts: 2       # bounded repair after ingestion; hard maximum 3
+  gap_lookback_sessions: 60      # bounded recent history; hard maximum 252
+  auto_disable_strategy: false
+  strategy_min_closed_trades: 20
+  strategy_max_drawdown_pct: 0.08  # additionally capped by risk.max_drawdown_pct      # bounded recent history; hard maximum 252
+
 universe:
   name: us_large_cap_core
   # Static list => backtests over it carry survivorship bias. See docs/DATA_PROVIDERS.md.
@@ -62,6 +73,11 @@ data:
     large_move_warning_pct: 0.25
     wide_spread_warning_pct: 0.02
     allow_extended_hours: false
+
+paper_settings_ceilings:
+  # Balanced keeps 5 positions. Only an explicit human setting/profile may use 8.
+  # This is still validated against RiskConfig's hard ceiling; UI cannot edit it.
+  max_open_positions: 8
 
 risk:
   # Phase 10 initial configuration (MAX_RISK_PER_TRADE=0.005, MAX_OPEN_POSITIONS=5,
@@ -207,7 +223,8 @@ execution:
 # startup (unknown keys or out-of-range values stop the process) and hashed into
 # every stored signal. All values below are the documented defaults, listed
 # explicitly so changes are deliberate and visible in review. None of these
-# defaults has been shown to be profitable; Phase 3 backtests evaluate them.
+# defaults has been shown to be profitable. None passed walk-forward
+# (docs/BACKTEST_RESULTS.md); paper trading gathers evidence, not guaranteed profit.
 strategies:
   momentum:
     enabled: true
@@ -234,7 +251,7 @@ strategies:
       stop_atr: 3.0
       reward_risk: 2.0
   ma_crossover:
-    enabled: true
+    enabled: false
     params:
       fast: 20
       slow: 50
@@ -255,7 +272,7 @@ strategies:
       stop_atr: 2.0
       reward_risk: 2.0
   mean_reversion:
-    enabled: true
+    enabled: false
     params:
       bb_period: 20
       bb_k: 2.0
@@ -278,7 +295,7 @@ strategies:
       stop_atr: 2.5
       reward_risk: 2.0
   pullback:
-    enabled: true
+    enabled: false
     params:
       fast: 50
       slow: 200
@@ -346,6 +363,11 @@ backtest:
 # still passes the risk engine, and nothing here can change a risk limit.
 # Training never changes this file. See docs/ML.md.
 ai:
+  # Optional paper-only weekly research. New models are challengers, never orders.
+  weekly_maintenance_enabled: false
+  maintenance_lookback_sessions: 756
+  auto_promote_in_paper: false
+  paper_promotion_margin: 0.02     # ECE AND Brier must each improve by MORE than 2%
   feature_set: tech-v1             # tech-v1 | tech-sent-v1 (adds news sentiment features)
   default_horizons:                # sessions ahead, per target
     direction: 5

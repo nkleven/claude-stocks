@@ -41,19 +41,21 @@ import statistics
 from collections import Counter
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
+from backend.backtesting.costs import modeled_round_trip_cost
 from backend.core.clock import Clock
 from backend.core.config import LoadedTradingConfig
 from backend.core.provenance import json_safe
 from backend.database.models import (
+    AccountSnapshot,
     Backtest,
     Order,
     Reconciliation,
     Trade,
     WorkerRun,
 )
-from backend.database.repositories.trading import broker_snapshots
+from backend.database.repositories.paper_runs import current_run_clause
 from backend.database.session import Database
 
 DISCLAIMER = (
@@ -62,7 +64,6 @@ DISCLAIMER = (
     "trading: an administrator must authorize live trading explicitly."
 )
 SIMULATED_BROKERS = {"simulated"}
-BPS = 1e-4
 
 
 def _drawdown(values: list[float]) -> float | None:
@@ -85,17 +86,9 @@ class PaperValidation:
         self.clock = clock
 
     def _modeled_cost(self, t: Trade) -> float:
-        c = self.costs
-        qty = abs(t.qty)
-        cost = 0.0
-        for price in (t.entry_price, t.exit_price or t.entry_price):
-            notional = qty * price
-            cost += max(
-                c.commission_min_per_order,
-                c.commission_per_share * qty + c.commission_pct * notional,
-            )
-            cost += notional * (c.half_spread_bps + c.slippage_bps) * BPS
-        return cost
+        return modeled_round_trip_cost(
+            self.costs, t.qty, t.entry_price, t.exit_price or t.entry_price
+        )
 
     def _trade_stats(self, trades: list[Trade]) -> dict[str, Any]:
         gross = [t.realized_pnl for t in trades if t.realized_pnl is not None]
@@ -135,7 +128,14 @@ class PaperValidation:
             trades = list(
                 s.scalars(
                     select(Trade)
+                    .join(Order, Order.id == Trade.entry_order_id)
                     .where(Trade.status == "closed", Trade.exit_price.is_not(None))
+                    .where(
+                        or_(
+                            Trade.mode == "live",
+                            current_run_clause(Trade.paper_run_id, Order.broker),
+                        )
+                    )
                     .order_by(Trade.closed_at)
                 )
             )
@@ -157,11 +157,19 @@ class PaperValidation:
             stats = {k: self._trade_stats(v) for k, v in categories.items()}
             backtests = s.scalar(select(func.count()).select_from(Backtest)) or 0
 
-            snaps = [
-                x
-                for x in broker_snapshots(s, "paper")
-                if x.source.removeprefix("broker:") not in SIMULATED_BROKERS
-            ]
+            source_broker = func.substr(AccountSnapshot.source, len("broker:") + 1)
+            snaps = list(
+                s.scalars(
+                    select(AccountSnapshot)
+                    .where(
+                        AccountSnapshot.mode == "paper",
+                        AccountSnapshot.source.like("broker:%"),
+                        source_broker.not_in(SIMULATED_BROKERS),
+                        current_run_clause(AccountSnapshot.paper_run_id, source_broker),
+                    )
+                    .order_by(AccountSnapshot.ts, AccountSnapshot.id)
+                )
+            )
             first, last = (snaps[0].ts, snaps[-1].ts) if snaps else (None, None)
             days = (last - first).days if snaps else 0
             drawdown = _drawdown([x.equity for x in snaps])
@@ -172,6 +180,7 @@ class PaperValidation:
                     .where(
                         Reconciliation.mode == "paper",
                         Reconciliation.broker.not_in(SIMULATED_BROKERS),
+                        current_run_clause(Reconciliation.paper_run_id, Reconciliation.broker),
                     )
                     .order_by(Reconciliation.id)
                 )
@@ -190,6 +199,7 @@ class PaperValidation:
                         Order.broker.not_in(SIMULATED_BROKERS),
                         Order.leg.in_(("entry", "exit")),
                         Order.filled_qty > 0,
+                        current_run_clause(Order.paper_run_id, Order.broker),
                     )
                 )
             )
@@ -197,7 +207,17 @@ class PaperValidation:
                 o.id for o in filled if o.decision_id is None or not o.strategy or not o.signal_ref
             ]
 
-            runs = list(s.scalars(select(WorkerRun).where(WorkerRun.mode == "paper")))
+            runs = list(
+                s.scalars(
+                    select(WorkerRun).where(
+                        WorkerRun.mode == "paper",
+                        or_(WorkerRun.broker.is_(None), WorkerRun.broker.not_in(SIMULATED_BROKERS)),
+                        current_run_clause(
+                            WorkerRun.paper_run_id, func.coalesce(WorkerRun.broker, "alpaca")
+                        ),
+                    )
+                )
+            )
             failed_runs = sum(1 for r in runs if r.status == "failed")
             job_rate = failed_runs / len(runs) if runs else None
 

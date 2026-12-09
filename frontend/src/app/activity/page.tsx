@@ -5,6 +5,7 @@ import { dateTime, money, num, signedMoney } from "@/lib/format";
 import type { Notification, Order, ReconciliationSummary, Trade, WorkerRun } from "@/lib/types";
 import { useApi } from "@/lib/useApi";
 import { useState } from "react";
+import Link from "next/link";
 
 const TABS = ["Trades", "Orders", "Reconciliations", "Notifications", "Worker runs"] as const;
 type Tab = (typeof TABS)[number];
@@ -14,7 +15,7 @@ function Trades() {
   return (
     <>
       <Loading error={q.error} loading={q.loading && !q.data} />
-      <DataTable rows={q.data} rowKey={(x) => x.id} empty="No trades yet." columns={[
+      <DataTable rows={q.data} rowKey={(x) => x.id} empty="No trades yet. Risk-approved fills appear after a trading cycle; see Autopilot for the next scheduled cycle." columns={[
         { key: "id", label: "#", num: true, render: (x) => x.id },
         { key: "s", label: "Symbol", render: (x) => <strong>{x.symbol}</strong> },
         { key: "st", label: "Strategy", render: (x) => x.strategy ?? "—" },
@@ -35,7 +36,7 @@ function Orders() {
   return (
     <>
       <Loading error={q.error} loading={q.loading && !q.data} />
-      <DataTable rows={q.data} rowKey={(x) => x.id} empty="No orders yet." columns={[
+      <DataTable rows={q.data} rowKey={(x) => x.id} empty="No orders yet. Orders appear after a trading cycle proposes an entry or exit and the risk engine approves it." columns={[
         { key: "t", label: "Created", render: (x) => dateTime(x.created_at) },
         { key: "s", label: "Symbol", render: (x) => <strong>{x.symbol}</strong> },
         { key: "side", label: "Side", render: (x) => `${x.side} (${x.intent})` },
@@ -56,7 +57,7 @@ function Reconciliations() {
   return (
     <>
       <Loading error={q.error} loading={q.loading && !q.data} />
-      <DataTable rows={q.data} rowKey={(x) => x.id} empty="No reconciliations yet." columns={[
+      <DataTable rows={q.data} rowKey={(x) => x.id} empty="No account checks yet. They appear when the worker connects and at its next reconciliation." columns={[
         { key: "t", label: "Started", render: (x) => dateTime(x.started_at) },
         { key: "status", label: "Status", render: (x) => <StatusBadge status={x.status} /> },
         { key: "eq", label: "Equity", num: true, render: (x) => money(x.equity) },
@@ -86,7 +87,7 @@ function Notifications() {
         </div>
       </div>
       <Loading error={q.error} loading={q.loading && !q.data} />
-      <DataTable rows={q.data} rowKey={(x) => x.id} empty="No notifications." columns={[
+      <DataTable rows={q.data} rowKey={(x) => x.id} empty="No matching notifications. Trading events, delivery tests and operational alerts will populate this history." columns={[
         { key: "t", label: "Time", render: (x) => dateTime(x.created_at) },
         { key: "k", label: "Kind", render: (x) => x.kind.replaceAll("_", " ") },
         { key: "sv", label: "Severity", render: (x) => <StatusBadge status={x.severity} /> },
@@ -103,7 +104,7 @@ function WorkerRuns() {
   return (
     <>
       <Loading error={q.error} loading={q.loading && !q.data} />
-      <DataTable rows={q.data} rowKey={(x) => x.id} empty="No worker runs yet." columns={[
+      <DataTable rows={q.data} rowKey={(x) => x.id} empty="No worker jobs recorded yet. Check the next job on Autopilot and the shared heartbeat in System health." columns={[
         { key: "t", label: "Started", render: (x) => dateTime(x.started_at) },
         { key: "k", label: "Job", render: (x) => x.kind.replaceAll("_", " ") },
         { key: "slot", label: "Slot", render: (x) => x.slot },
@@ -119,7 +120,7 @@ export default function Activity() {
   const [tab, setTab] = useState<Tab>("Trades");
   return (
     <div className="stack">
-      <div className="page-head"><h1>Trading activity</h1></div>
+      <div className="page-head"><h1>Trading activity</h1><Link href="/journal">Read full trade explanations in the journal</Link></div>
       <div className="tabs" role="tablist">
         {TABS.map((t) => (
           <button key={t} role="tab" aria-selected={t === tab} className={t === tab ? "active" : undefined} onClick={() => setTab(t)}>{t}</button>

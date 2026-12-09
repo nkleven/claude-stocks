@@ -1,11 +1,10 @@
 // Backend API client. The browser calls /api/* on this origin; the Next server
-// forwards it to the backend. The access token lives in sessionStorage (gone when
-// the tab closes) and is sent only as an Authorization header.
+// forwards it to the backend. Credentials are host-only httpOnly cookies;
+// JavaScript keeps only non-sensitive session metadata in memory.
 
 export type Role = "viewer" | "trader" | "admin";
 
 export interface Session {
-  token: string;
   role: Role;
   username: string;
   expiresAt: string;
@@ -22,47 +21,45 @@ export class ApiError extends Error {
   }
 }
 
-const KEY = "ats.session";
+let currentSession: Session | null = null;
 /** The API's 403 detail while the account must change its password. */
 export const PASSWORD_CHANGE_REQUIRED = "password_change_required";
 
-interface TokenBody {
-  access_token: string;
+interface SessionBody {
+  username: string;
   role: Role;
   expires_at: string;
   password_change_required?: boolean;
 }
 
-function store(username: string, body: TokenBody): Session {
+function store(body: SessionBody): Session {
   const session: Session = {
-    token: body.access_token,
     role: body.role,
-    username,
+    username: body.username,
     expiresAt: body.expires_at,
     mustChangePassword: Boolean(body.password_change_required),
   };
-  window.sessionStorage.setItem(KEY, JSON.stringify(session));
+  currentSession = session;
   return session;
 }
 
 export function getSession(): Session | null {
   if (typeof window === "undefined") return null;
-  try {
-    const raw = window.sessionStorage.getItem(KEY);
-    if (!raw) return null;
-    const s = JSON.parse(raw) as Session;
-    if (!s.token || new Date(s.expiresAt).getTime() <= Date.now()) {
-      window.sessionStorage.removeItem(KEY);
-      return null;
-    }
-    return s;
-  } catch {
-    return null;
-  }
+  if (currentSession && new Date(currentSession.expiresAt).getTime() <= Date.now()) clearSession();
+  return currentSession;
 }
 
 export function clearSession(): void {
-  if (typeof window !== "undefined") window.sessionStorage.removeItem(KEY);
+  currentSession = null;
+}
+
+export async function restoreSession(): Promise<Session> {
+  return store(await api<SessionBody>("/api/v1/auth/session"));
+}
+
+export async function logout(): Promise<void> {
+  await post("/api/v1/auth/logout-all");
+  clearSession();
 }
 
 export function canTrade(role: Role | undefined): boolean {
@@ -83,36 +80,44 @@ function detail(body: unknown, fallback: string): string {
   return fallback;
 }
 
-export async function login(username: string, password: string): Promise<Session> {
-  const res = await fetch("/api/v1/auth/token", {
+export async function login(username: string, password: string, code = ""): Promise<Session> {
+  const form = new URLSearchParams({ username, password });
+  if (code.trim()) form.set(/^[0-9 ]{6,8}$/.test(code.trim()) ? "otp" : "recovery_code", code.trim());
+  const res = await fetch("/api/v1/auth/session", {
     method: "POST",
+    credentials: "same-origin",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ username, password }),
+    body: form,
   });
   const body = await res.json().catch(() => null);
-  if (!res.ok) throw new ApiError(res.status, detail(body, "login failed"));
-  return store(username, body as TokenBody);
+  if (!res.ok) {
+    const message = detail(body, "Sign-in failed. Check your connection and try again.");
+    throw new ApiError(res.status, message === "mfa_required" ? "Enter your authenticator code or one of your saved recovery codes." : message);
+  }
+  return store(body as SessionBody);
 }
 
-/** Change the signed-in user's password; the API revokes the old token and
- *  returns a new one, which replaces the stored session. */
+/** Rotate the password and secure cookie; other sessions are revoked. */
 export async function changePassword(currentPassword: string, newPassword: string): Promise<Session> {
   const session = getSession();
   if (!session) throw new ApiError(401, "not signed in");
-  const body = await post<TokenBody>("/api/v1/auth/password", {
+  const body = await post<SessionBody>("/api/v1/auth/password", {
     current_password: currentPassword,
     new_password: newPassword,
   });
-  return store(session.username, body);
+  return store(body);
 }
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const session = getSession();
-  if (!session) throw new ApiError(401, "not signed in");
   const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${session.token}`);
+  headers.delete("Authorization");
+  if (!["GET", "HEAD", "OPTIONS"].includes((init.method ?? "GET").toUpperCase())) {
+    const csrf = document.cookie.split("; ").find((value) => value.startsWith("__Host-ats_csrf="))?.split("=")[1];
+    if (!csrf) throw new ApiError(403, "Session safety check is missing. Reload the page and sign in again.");
+    headers.set("X-CSRF-Token", csrf);
+  }
   if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-  const res = await fetch(path, { ...init, headers, cache: "no-store" });
+  const res = await fetch(path, { ...init, headers, credentials: "same-origin", cache: "no-store" });
   const body = res.status === 204 ? null : await res.json().catch(() => null);
   if (res.status === 401) {
     clearSession();

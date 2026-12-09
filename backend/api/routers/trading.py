@@ -136,6 +136,7 @@ def list_orders(
     leg: LegName | None = None,
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    paper_run_id: int | None = Query(default=None, ge=1),
     _: CurrentUser = Depends(require_viewer),
     container: AppContainer = Depends(get_container),
 ):
@@ -146,6 +147,7 @@ def list_orders(
         leg=leg,
         limit=limit,
         offset=offset,
+        run_id=paper_run_id,
     )
 
 
@@ -168,6 +170,7 @@ def list_trades(
     strategy: str | None = Query(default=None, max_length=64),
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    paper_run_id: int | None = Query(default=None, ge=1),
     _: CurrentUser = Depends(require_viewer),
     container: AppContainer = Depends(get_container),
 ):
@@ -178,6 +181,7 @@ def list_trades(
         strategy=strategy,
         limit=limit,
         offset=offset,
+        run_id=paper_run_id,
     )
 
 
@@ -217,7 +221,16 @@ def get_reconciliation(
 
 @router.get("/worker-runs", response_model=list[WorkerRunOut])
 def list_worker_runs(
-    kind: Literal["trading_cycle", "ingestion", "daily_report"] | None = None,
+    kind: Literal[
+        "trading_cycle",
+        "ingestion",
+        "market_analysis",
+        "daily_report",
+        "news",
+        "earnings",
+        "instruments",
+    ]
+    | None = None,
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     _: CurrentUser = Depends(require_viewer),
@@ -228,22 +241,24 @@ def list_worker_runs(
 
 @router.get("/performance")
 def performance(
+    paper_run_id: int | None = Query(default=None, ge=1),
     _: CurrentUser = Depends(require_viewer),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
     """Realized results per strategy from the trades ledger (with sample sizes)."""
-    return container.records.performance()
+    return _bad_request(container.records.performance, run_id=paper_run_id)
 
 
 @router.get("/equity")
 def equity(
     days: int = Query(default=90, ge=1, le=3650),
+    paper_run_id: int | None = Query(default=None, ge=1),
     _: CurrentUser = Depends(require_viewer),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, Any]]:
     """Broker account equity over time (one point per reconciliation)."""
     since = container.clock.now() - timedelta(days=days)
-    return container.records.equity(since=since)
+    return _bad_request(container.records.equity, since=since, run_id=paper_run_id)
 
 
 # -- actions -------------------------------------------------------------------------------
@@ -279,32 +294,40 @@ def run_cycle(
 def list_reports(
     limit: int = Query(default=30, ge=1, le=365),
     offset: int = Query(default=0, ge=0),
+    paper_run_id: int | None = Query(default=None, ge=1),
     _: CurrentUser = Depends(require_viewer),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, Any]]:
-    return container.reports.list(limit=limit, offset=offset)
+    return _bad_request(
+        container.reports.list,
+        limit=limit,
+        offset=offset,
+        run_id=paper_run_id,
+    )
 
 
 @router.get("/reports/period/{period}")
 def period_report(
     period: Literal["weekly", "monthly"],
     on: date | None = Query(default=None, description="Any date in the period (default: today)"),
+    paper_run_id: int | None = Query(default=None, ge=1),
     _: CurrentUser = Depends(require_viewer),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
     """Weekly or monthly report for this deployment's account mode, built from the
     stored records. Never combined with other modes or with backtests."""
     today = container.calendar.local_date(container.clock.now())
-    return container.period_reports.build(period, on or today)
+    return _bad_request(container.period_reports.build, period, on or today, run_id=paper_run_id)
 
 
 @router.get("/reports/{session_date}")
 def get_report(
     session_date: date,
+    paper_run_id: int | None = Query(default=None, ge=1),
     _: CurrentUser = Depends(require_viewer),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    out = container.reports.get(session_date)
+    out = _bad_request(container.reports.get, session_date, run_id=paper_run_id)
     if out is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no report stored for that date")
     return out

@@ -22,6 +22,14 @@ class TokenResponse(BaseModel):
     password_change_required: bool = False
 
 
+class BrowserSession(BaseModel):
+    username: str
+    expires_at: datetime
+    role: Role
+    mfa: bool = False
+    password_change_required: bool = False
+
+
 class PasswordChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
     current_password: str = Field(min_length=1, max_length=256)
@@ -43,7 +51,7 @@ class MfaCode(BaseModel):
 class MfaDisable(BaseModel):
     model_config = ConfigDict(extra="forbid")
     password: str = Field(min_length=1, max_length=256)
-    code: str = Field(min_length=6, max_length=8, pattern=r"^[0-9 ]+$")
+    code: str = Field(min_length=6, max_length=64)
 
 
 class UserOut(BaseModel):
@@ -57,6 +65,15 @@ class UserOut(BaseModel):
     last_login_at: datetime | None
     mfa_enabled: bool = False
     must_change_password: bool = False
+    failed_login_count: int = 0
+
+
+class MfaEnabledOut(UserOut):
+    recovery_codes: list[str]
+
+
+class RecoveryCodesOut(BaseModel):
+    recovery_codes: list[str]
 
 
 class UserCreate(BaseModel):
@@ -64,6 +81,24 @@ class UserCreate(BaseModel):
     password: str = Field(min_length=12, max_length=256)
     role: Role = Role.VIEWER
     email: str | None = Field(default=None, max_length=256)
+    reason: str = Field(default="Administrator invited this user.", min_length=3, max_length=500)
+    must_change_password: bool = False
+
+    @field_validator("reason")
+    @classmethod
+    def nonblank_reason(cls, value: str) -> str:
+        if len(value.strip()) < 3:
+            raise ValueError("Give a reason of at least 3 characters.")
+        return value.strip()
+
+
+class UserReasonRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class UserRoleChange(UserReasonRequest):
+    role: Role
 
 
 class SessionOut(BaseModel):
@@ -864,6 +899,7 @@ class ModelSummaryOut(BaseModel):
     approved_by: str | None
     promoted_by: str | None
     promoted_at: datetime | None
+    replaces_id: int | None = None
     retired_at: datetime | None
 
 
@@ -992,6 +1028,10 @@ class ModelDecisionRequest(BaseModel):
     )
 
 
+class PaperModelRollbackRequest(ModelDecisionRequest):
+    expected_model_id: int = Field(gt=0)
+
+
 class DetectEventsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1031,6 +1071,7 @@ class OrderOut(BaseModel):
     id: int
     mode: str
     broker: str
+    paper_run_id: int | None = None
     client_order_id: str
     broker_order_id: str | None
     parent_id: int | None
@@ -1038,6 +1079,8 @@ class OrderOut(BaseModel):
     decision_id: int | None
     signal_id: int | None
     signal_ref: str | None
+    watchlist_id: int | None
+    scanner_candidate_id: int | None
     trade_id: int | None
     strategy: str | None
     symbol: str
@@ -1067,6 +1110,7 @@ class OrderDetailOut(OrderOut):
 class TradeOut(BaseModel):
     id: int
     mode: str
+    paper_run_id: int | None = None
     symbol: str
     strategy: str | None
     direction: str
@@ -1094,6 +1138,7 @@ class ReconciliationSummaryOut(BaseModel):
     id: int
     mode: str
     broker: str
+    paper_run_id: int | None = None
     status: str
     equity: float | None
     positions_count: int
@@ -1131,6 +1176,9 @@ class ReconcileResultOut(BaseModel):
 class WorkerRunOut(BaseModel):
     id: int
     mode: str
+    config_sha256: str | None = None
+    broker: str | None = None
+    paper_run_id: int | None = None
     kind: str
     slot: datetime
     status: str
@@ -1268,3 +1316,5 @@ class NotificationStatusOut(BaseModel):
     dedup_minutes: int
     max_per_hour: int
     circuit: str
+    channel_circuits: dict[str, str] = Field(default_factory=dict)
+    routes: dict[str, list[str]] = Field(default_factory=dict)

@@ -8,8 +8,8 @@ dashboard is reachable **only over Tailscale** (a private network between your
 own devices), so no router ports are opened and the server is invisible from
 the internet.
 
-**Paper trading only.** Nothing here enables live trading. Going live is a
-separate, deliberate procedure ([RUNBOOKS.md](RUNBOOKS.md#live-trading)).
+**Paper trading only.** Nothing here enables or authorizes live trading.
+Deployment refuses a non-paper mode.
 
 What you end up with:
 
@@ -20,14 +20,15 @@ Your laptop / phone ──(Tailscale, HTTPS)──▶ NUC: tailscale serve :443
              Docker Compose project "ai-trading-system"
                frontend (dashboard) ─▶ api ─▶ postgres, redis
                worker (paper trading schedule)    migrate (runs before each start)
-               backup (daily, encrypted)          prometheus + alertmanager (e-mail alerts)
+               backup (nightly, restore-checked)   prometheus + alertmanager (e-mail alerts)
                                                │
                                                ▼ nightly copy (rclone)
                                          off-site storage
 ```
 
-Plan on about two hours for the first setup, most of it waiting for installs
-and the first image build.
+Host provisioning can take about two hours, mostly installs and image builds.
+After that, setup and normal operation happen in the browser. The under-ten-minute
+browser setup goal has not been timed on a deployed host.
 
 ---
 
@@ -84,7 +85,7 @@ sudo apt update && sudo apt full-upgrade -y
 ```
 
 ```bash
-sudo apt install -y git curl jq qrencode rclone unattended-upgrades
+sudo apt install -y git curl jq rclone unattended-upgrades
 ```
 
 Set the time zone to New York, so the server's clock matches market hours.
@@ -229,7 +230,7 @@ Add a shortcut for the Compose command. Every later command in this guide uses
 
 ```bash
 cat >> ~/.bashrc <<'EOF'
-alias ats='docker compose --env-file ~/claude-stocks/.env -f ~/claude-stocks/docker/docker-compose.yml -f ~/claude-stocks/docker/docker-compose.prod.yml -f ~/claude-stocks/docker/docker-compose.nuc.yml --profile trading'
+alias ats='docker compose --env-file ~/claude-stocks/.env -f ~/claude-stocks/docker/docker-compose.yml -f ~/claude-stocks/docker/docker-compose.prod.yml -f ~/claude-stocks/docker/docker-compose.nuc.yml'
 EOF
 ```
 
@@ -264,20 +265,14 @@ set_env LIVE_TRADING_ENABLED false
 set_env BROKER simulated
 ```
 
-`BROKER=simulated` is deliberate for the first start. It is a paper broker
-built into the system: no account or keys, and no orders leave the NUC. You
-switch to the Alpaca paper account in step 13, once everything checks out. (The
-worker refuses to start with `BROKER=none`.)
-
-Now open `.env` (`nano .env`) and fill in the rest by hand:
-
-| Setting | Value |
-|---|---|
-| `ALPACA_API_KEY_ID`, `ALPACA_API_SECRET_KEY` | From <https://app.alpaca.markets>: switch to the **Paper** account and generate API keys. These keys serve both market data and, from step 13, the paper account. Leave `ALPACA_DATA_FEED=iex` (free). |
-| `POLYGON_API_KEY`, `FINNHUB_API_KEY`, `ALPHA_VANTAGE_API_KEY` | Optional extra providers ([DATA_PROVIDERS.md](DATA_PROVIDERS.md)). Leave empty if you have none. |
-| `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM` | The mail account that sends notifications. With most providers this is an app password, not your normal password. |
-| `NOTIFY_EMAIL_TO` | Where notifications go (comma-separated). |
-| `SEC_EDGAR_USER_AGENT` | Your name and an e-mail address, e.g. `Jane Doe jane@example.com` (the SEC requires it; filings are skipped when empty). |
+`BROKER=simulated` uses a local paper broker; no orders leave the NUC.
+Alternatively use `BROKER=none` to wait safely for setup. The worker starts
+by default in either case. **Setup → Paper account** connects Alpaca paper
+keys without environment edits or restarts. Add data-provider and SMTP
+credentials in **Connections**, which stores them in the encrypted vault;
+do not put them in `.env`. Leave `ALPACA_DATA_FEED=iex` for the free feed.
+If you use SEC filings, set `SEC_EDGAR_USER_AGENT` to the identification and
+contact address required by the SEC; otherwise filings are skipped.
 
 Leave `DATABASE_URL` and `REDIS_URL` as they are: Compose replaces them with the
 right values for the containers. Never set the `ALPACA_LIVE_*` keys or
@@ -372,72 +367,34 @@ On your laptop or phone (with Tailscale connected), open
 should see the sign-in page. The first visit can take a few seconds while the
 certificate is issued.
 
-## 10. Create users and turn on MFA
+## 10. Complete setup in the browser
 
-The first start created one administrator, `admin`, with the documented default
-password `ChangeMe-Admin-1!`. **Do this straight away**, because until you do,
-anyone who reaches the site can sign in with it: open the dashboard, sign in as
-`admin` with that password, and choose a new one when asked (12 or more
-characters, from at least three character classes). Nothing else works for that
-account until you have.
+Open `/setup` over HTTPS. Sign in as `admin` with the bootstrap password
+`ChangeMe-Admin-1!` and immediately replace it with a strong unique password.
+Keep access private until that password has been replaced.
 
-Then create your everyday account; you type its password at the prompt:
+The resumable wizard takes you through:
 
-```bash
-ats run --rm api create-user me --role trader
-```
+1. Password and MFA enrollment. Save the single-use recovery codes away from
+   the host. This production configuration requires admin MFA.
+2. Alpaca **paper** connection, validated read-only before vault storage, or
+   local simulated practice. Account replacement requires a flat account.
+3. Optional data providers and e-mail/webhook delivery, including a test.
+4. A risk profile with exact limits and strategies with honest backtest caveats.
+5. Review and **Start autopilot**.
 
-* **`me` (trader)**: your everyday dashboard account. It can see everything and
-  can turn the kill switch **on**.
-* **`admin`**: administrator actions (users, kill switch **off**, halt resets).
-  Production requires a session that passed MFA for these.
-
-> **Current limitation:** the dashboard's sign-in page has no field for an MFA
-> code. Once MFA is on, `admin` can sign in only through the API, not the
-> dashboard. Use `me` in the dashboard. Do administrator actions with the
-> `trading` CLI on the NUC (for example
-> `ats exec api trading risk kill-switch off --reason "..."`), which needs no
-> web sign-in because only someone logged into the NUC can run it.
-
-Enrol `admin` in MFA through the API. Run this on the NUC:
-
-```bash
-read -rsp "admin password: " PW && echo
-TOKEN=$(curl -fsS http://127.0.0.1:3000/api/v1/auth/token --data-urlencode username=admin --data-urlencode "password=$PW" | jq -r .access_token)
-curl -fsS -X POST http://127.0.0.1:3000/api/v1/auth/mfa/setup -H "Authorization: Bearer $TOKEN" | jq -r .provisioning_uri | qrencode -t ansiutf8
-```
-
-Scan the QR code with an authenticator app (Google Authenticator, Microsoft
-Authenticator, 1Password and so on). Then confirm with the current 6-digit code:
-
-```bash
-read -rp "6-digit code: " CODE && curl -fsS -X POST http://127.0.0.1:3000/api/v1/auth/mfa/enable -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "{\"code\": \"$CODE\"}" | jq .
-```
-
-```bash
-unset PW TOKEN CODE
-```
-
-If you lose the authenticator, follow "MFA loss" in [RUNBOOK.md](RUNBOOK.md).
+Sign-in supports authenticator codes and recovery codes. Use **Users** to
+create an everyday trader account, unlock users or change roles; use **Account**
+to maintain MFA. Browser sessions use httpOnly Secure SameSite cookies and
+CSRF protection. HTTP over a LAN address is not a supported production login.
 
 ## 11. Check the installation
 
-Each of these should succeed:
-
-```bash
-ats exec api trading config-check
-```
-
-```bash
-ats exec api trading providers
-```
-
-```bash
-ats exec api trading notify test
-```
-
-The last one sends a test e-mail to `NOTIFY_EMAIL_TO`. Then check the backup
-and monitoring:
+In **System health**, check the shared worker heartbeat and exact leader lease,
+broker recovery status, data freshness and reconciliation results. Unknown is
+not healthy. In **Connections**, send a test notification and verify receipt.
+In **Home**, confirm the setup checklist is complete and the next job is shown.
+For host-level backup and monitoring checks:
 
 ```bash
 ats logs backup
@@ -451,74 +408,49 @@ sudo ls -l ~/claude-stocks/docker/backups
 ats exec prometheus wget -qO- localhost:9090/api/v1/targets | jq -r '.data.activeTargets[] | "\(.labels.job): \(.health)"'
 ```
 
-The backup log should end with an archive path ending in `.tar.gpg`. The
-folder should hold that archive and a `.sha256` file. Every Prometheus target
-should show `up`.
+The backup log must include successful **encrypted restore verification**, not
+just an archive path. The folder should hold `.tar.gpg` and `.sha256` files;
+the backup container must be healthy. Every Prometheus target should show `up`.
+Import `docker/monitoring/autopilot-dashboard.json` into your own private
+Grafana and select its Prometheus data source. No public Grafana service or
+default Grafana credentials are added by this stack.
 
-## 12. Load market data and train models
+## 12. Let scheduled jobs collect evidence
 
-The worker ingests new data every weekday at 17:00 New York time, but the
-first history load is a manual step. It can take an hour or more, so run it
-inside `tmux`; the load then continues if your SSH session drops:
+The worker ingests historical bars, detects/backfills gaps, refreshes news each
+cycle and earnings/instruments weekly, and runs analysis, trading and reports
+on the exchange calendar. Initial history can take substantial time and provider
+quotas; **System health** explains unavailable data. Missing or poor-quality data
+blocks the affected entries rather than pretending it is ready.
 
-```bash
-tmux new -s ingest
-```
+Models are advisory, not required to bypass a missing signal or risk refusal.
+Weekly challenger maintenance and paper auto-promotion are separate, default-off
+options in **Settings**. Review evidence and rollback in **AI analysis**.
+No strategy passed walk-forward; simulated practice is not Alpaca validation.
 
-```bash
-ats exec api trading ingest bars
-```
+## 13. Daily operation
 
-```bash
-ats exec api trading coverage
-```
+Glance at **Home**, read the **Reports** digest, and investigate **System health**
+only when needed. **Pause** stops entries but preserves exit management. The kill
+switch blocks all new orders, including closes; broker-held protection remains.
+Clean paper daily-loss halts can clear next session; drawdown and kill-switch
+resets require an MFA-authenticated administrator and a reason.
 
-`ingest bars` loads daily bars for the universe in `config/trading.yaml` from
-`data.history_start` (2015 by default). `coverage` shows what is stored.
-Detach from tmux with `Ctrl-b d`; reattach with `tmux attach -t ingest`. Other
-ingestion commands (news, earnings, filings) are in
-[SETUP.md](SETUP.md#ingesting-data).
-
-Then train and check the prediction models as described in [ML.md](ML.md)
-(`ats exec api trading ai train …`, `ats exec api trading ai models`). Run a
-backtest ([BACKTESTING.md](BACKTESTING.md)) before you trust any strategy,
-even on paper.
-
-## 13. Start paper trading
-
-When the data, models and checks look right, switch from the simulated broker
-to the Alpaca paper account:
-
-```bash
-cd ~/claude-stocks && sed -i 's|^BROKER=.*|BROKER=alpaca|' .env
-```
-
-```bash
-ats up -d
-```
-
-```bash
-ats exec api trading trade account
-```
-
-```bash
-ats exec api trading trade reconcile
-```
-
-Compose recreates the containers with the new setting. `trade account` should
-show the Alpaca **paper** account. `trade reconcile` compares the system's
-order journal with the broker and places nothing: review any difference it
-reports (orders from the simulated period exist only in the journal). Watch the worker during the next trading session:
-
-```bash
-ats logs -f worker
-```
-
-It trades only between 09:45 and 15:45 New York time
-(`schedule:` in `config/trading.yaml`). From here, follow the paper-trading
-validation program in [PAPER_TRADING_VALIDATION.md](PAPER_TRADING_VALIDATION.md).
+Use **Settings** for reviewed, audited changes and rollback, **Connections** for
+credentials, **Users** for accounts, and **Paper validation** for current-run
+evidence. None of these normal tasks requires a CLI, YAML edit or restart.
+See [USER_GUIDE.md](USER_GUIDE.md) and [PAPER_TRADING_VALIDATION.md](PAPER_TRADING_VALIDATION.md).
 
 ## 14. Off-site backups
+
+An encrypted backup is made at container startup, then at **07:00 UTC**
+(02:00/03:00 New York across DST). Each archive is restored into a uniquely
+created scratch database on the same PostgreSQL server. The checker verifies
+the migration and core tables, removes only its owned scratch database, and
+audits success/failure in the source database. No application or broker process
+runs against the scratch database. Failures retry after five minutes; health
+requires a verified backup younger than 25 hours. Allow disk/CPU capacity for
+the temporary second database. Never remove backups just because health is red.
 
 The backups in `docker/backups` are on the same disk as the database, so a disk
 failure or theft loses both. Copy them somewhere else every night. They are
@@ -538,15 +470,20 @@ Test it:
 sudo rclone copy /home/$USER/claude-stocks/docker/backups offsite:ats-backups --include 'ats-*' -v
 ```
 
-Schedule it for 03:30 every night:
+Schedule it for 04:30 New York every night, after the backup slot:
 
 ```bash
-echo "30 3 * * * root rclone copy /home/$USER/claude-stocks/docker/backups offsite:ats-backups --include 'ats-*' >> /var/log/ats-offsite.log 2>&1" | sudo tee /etc/cron.d/ats-offsite
+echo "30 4 * * * root rclone copy /home/$USER/claude-stocks/docker/backups offsite:ats-backups --include 'ats-*' >> /var/log/ats-offsite.log 2>&1" | sudo tee /etc/cron.d/ats-offsite
 ```
 
 Backups older than `BACKUP_KEEP_DAYS` (14) are deleted from the NUC; the
 off-site copies stay until you remove them. Once a month, restore a backup on
 another machine to prove it works ([RUNBOOKS.md](RUNBOOKS.md#backups-and-restore)).
+Keep `.env`, the vault/signing keys and backup passphrase in separate secure
+off-host custody. Database restore checks do not prove off-site delivery, key
+recovery or model-artifact usability. The simulated-account file and SQL dump
+are not a cross-store atomic snapshot: after any real recovery, keep entries
+paused and complete a clean reconciliation before resuming.
 
 ---
 
@@ -566,13 +503,14 @@ The script, in order:
 2. Refuses to run on weekdays between 09:00 and 16:30 New York time.
 3. Fetches `origin/main` and shows the new commits and any new database
    migrations, then asks for confirmation.
-4. Takes an encrypted database backup with the running backup service.
+4. Takes an encrypted database backup and verifies an isolated restore before
+   changing code or building.
 5. Checks out the new commit and builds the images. **If the build fails, it
    restores the previous checkout and leaves the running system untouched.**
 6. Starts the new version. The `migrate` service applies migrations first; if
    it fails, the API and worker do not start.
-7. Waits for the API and dashboard to be healthy, checks `/ready`, the worker
-   and the trading status, and appends a line to `docker/deploy-history.log`.
+7. Waits for the API, dashboard, worker and verified-backup health, checks `/ready`
+   and trading status, and appends a line to `docker/deploy-history.log`.
 
 It never changes trading mode, live authorization, the kill switch or halts.
 
@@ -625,15 +563,12 @@ backup taken before it.
 
   Details and safety checks: [RUNBOOKS.md](RUNBOOKS.md#backups-and-restore).
 
-## Day-to-day commands
+## Host maintenance commands
 
 | Task | Command |
 |---|---|
 | Status of every service | `ats ps` |
 | Follow a service's log | `ats logs -f worker` (or `api`, `frontend`, `backup`) |
-| Trading status, orders, runs | `ats exec api trading trade status` (`orders`, `trades`, `runs`) |
-| **Emergency: block all new orders** | `ats exec api trading risk kill-switch on --reason "..."` |
-| Allow trading again (admin) | `ats exec api trading risk kill-switch off --reason "..."` |
 | Restart one service | `ats restart worker` |
 | Stop everything | `ats down` (data volumes are kept) |
 | Disk usage | `df -h /` and `docker system df` |
@@ -656,7 +591,7 @@ The full incident procedures are in [RUNBOOKS.md](RUNBOOKS.md) and
 | API not healthy | `ats logs api`. Most often a missing or invalid setting in `.env`; `ats run --rm api config-check` explains which. |
 | Worker restarting | `ats logs worker`. In production it refuses to start without Redis or with an invalid broker setting. |
 | Dashboard unreachable | On your device: is Tailscale connected? On the NUC: `tailscale serve status`, and `curl -I http://127.0.0.1:3000/login` should answer `200`. |
-| Admin actions refused in the dashboard | Expected with MFA on (step 10): use the CLI on the NUC. |
+| Admin actions refused in the dashboard | Sign in with an admin authenticator/recovery code; replace the bootstrap password and finish Setup. Check the displayed explanation and role in Users. |
 | Disk filling up | `docker image prune -f` removes old images; check `docker/backups` and `BACKUP_KEEP_DAYS`. |
 
 ## Optional: public access instead of Tailscale

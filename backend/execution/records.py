@@ -10,7 +10,9 @@ from typing import Any
 
 from sqlalchemy import select
 
+from backend.core.provenance import json_document as json_safe
 from backend.database.models import AccountSnapshot, Order, Reconciliation, Trade, WorkerRun
+from backend.database.repositories.paper_runs import resolve_scope
 from backend.database.repositories.trading import (
     OrderRepository,
     ReconciliationRepository,
@@ -18,7 +20,6 @@ from backend.database.repositories.trading import (
     WorkerRunRepository,
 )
 from backend.database.session import Database
-from backend.risk.service import json_safe
 
 MAX_LIMIT = 500
 
@@ -37,6 +38,7 @@ def order_dict(row: Order) -> dict[str, Any]:
             "id": row.id,
             "mode": row.mode,
             "broker": row.broker,
+            "paper_run_id": row.paper_run_id,
             "client_order_id": row.client_order_id,
             "broker_order_id": row.broker_order_id,
             "parent_id": row.parent_id,
@@ -44,6 +46,8 @@ def order_dict(row: Order) -> dict[str, Any]:
             "decision_id": row.decision_id,
             "signal_id": row.signal_id,
             "signal_ref": row.signal_ref,
+            "watchlist_id": row.watchlist_id,
+            "scanner_candidate_id": row.scanner_candidate_id,
             "trade_id": row.trade_id,
             "strategy": row.strategy,
             "symbol": row.symbol,
@@ -74,6 +78,7 @@ def trade_dict(row: Trade) -> dict[str, Any]:
             "id": row.id,
             "mode": row.mode,
             "symbol": row.symbol,
+            "paper_run_id": row.paper_run_id,
             "strategy": row.strategy,
             "direction": row.direction,
             "status": row.status,
@@ -99,6 +104,7 @@ def reconciliation_dict(row: Reconciliation, *, full: bool = True) -> dict[str, 
         "id": row.id,
         "mode": row.mode,
         "broker": row.broker,
+        "paper_run_id": row.paper_run_id,
         "status": row.status,
         "equity": (row.account or {}).get("equity"),
         "positions_count": len(row.positions or []),
@@ -126,6 +132,9 @@ def worker_run_dict(row: WorkerRun) -> dict[str, Any]:
         {
             "id": row.id,
             "mode": row.mode,
+            "config_sha256": row.config_sha256,
+            "broker": row.broker,
+            "paper_run_id": row.paper_run_id,
             "kind": row.kind,
             "slot": row.slot,
             "status": row.status,
@@ -139,9 +148,13 @@ def worker_run_dict(row: WorkerRun) -> dict[str, Any]:
 
 
 class TradingRecords:
-    def __init__(self, db: Database, mode: str):
+    def __init__(self, db: Database, mode: str, *, broker: str | None = None):
         self.db = db
         self.mode = mode
+        self.broker = broker
+
+    def _scope(self, s, run_id: int | None = None):
+        return resolve_scope(s, self.broker, run_id) if self.mode == "paper" else None
 
     def orders(
         self,
@@ -151,6 +164,7 @@ class TradingRecords:
         leg: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        run_id: int | None = None,
     ) -> list[dict[str, Any]]:
         limit, offset = _limit(limit, offset)
         with self.db.session() as s:
@@ -161,6 +175,7 @@ class TradingRecords:
                 leg=leg,
                 limit=limit,
                 offset=offset,
+                scope=self._scope(s, run_id),
             )
             return [order_dict(r) for r in rows]
 
@@ -180,6 +195,7 @@ class TradingRecords:
         strategy: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        run_id: int | None = None,
     ) -> list[dict[str, Any]]:
         limit, offset = _limit(limit, offset)
         with self.db.session() as s:
@@ -190,6 +206,7 @@ class TradingRecords:
                 strategy=strategy,
                 limit=limit,
                 offset=offset,
+                scope=self._scope(s, run_id),
             )
             return [trade_dict(r) for r in rows]
 
@@ -224,11 +241,23 @@ class TradingRecords:
             )
             return [worker_run_dict(r) for r in rows]
 
-    def performance(self) -> dict[str, Any]:
+    def performance(self, *, run_id: int | None = None) -> dict[str, Any]:
         """Realized results per strategy from the trades ledger. Win rates and
         averages come with their sample size: a handful of trades says little."""
         with self.db.session() as s:
-            rows = list(s.scalars(select(Trade).where(Trade.mode == self.mode)))
+            scope = self._scope(s, run_id)
+            q = (
+                select(Trade)
+                .join(Order, Order.id == Trade.entry_order_id)
+                .where(
+                    Trade.mode == self.mode,
+                )
+            )
+            if scope is not None:
+                q = q.where(scope.clause(Trade.paper_run_id))
+                if scope.broker is not None:
+                    q = q.where(Order.broker == scope.broker)
+            rows = list(s.scalars(q))
         by: dict[str, dict[str, Any]] = defaultdict(
             lambda: {
                 "trades": 0,
@@ -269,6 +298,7 @@ class TradingRecords:
         return json_safe(
             {
                 "mode": self.mode,
+                "paper_run": scope.document() if scope else None,
                 "strategies": out,
                 "note": (
                     "Realized results of closed trades only (paper fills are simulated). "
@@ -277,15 +307,26 @@ class TradingRecords:
             }
         )
 
-    def equity(self, since: datetime | None = None, limit: int = 5000) -> list[dict[str, Any]]:
+    def equity(
+        self,
+        since: datetime | None = None,
+        limit: int = 5000,
+        *,
+        run_id: int | None = None,
+    ) -> list[dict[str, Any]]:
         """Broker account snapshots (one point per reconciliation), oldest first."""
         q = select(AccountSnapshot).where(
             AccountSnapshot.mode == self.mode, AccountSnapshot.source.like("broker:%")
         )
         if since is not None:
             q = q.where(AccountSnapshot.ts >= since)
-        q = q.order_by(AccountSnapshot.ts.desc(), AccountSnapshot.id.desc()).limit(limit)
         with self.db.session() as s:
+            scope = self._scope(s, run_id)
+            if scope is not None:
+                q = q.where(scope.clause(AccountSnapshot.paper_run_id))
+                if scope.broker is not None:
+                    q = q.where(AccountSnapshot.source == f"broker:{scope.broker}")
+            q = q.order_by(AccountSnapshot.ts.desc(), AccountSnapshot.id.desc()).limit(limit)
             rows = list(s.scalars(q))
         return json_safe(
             [

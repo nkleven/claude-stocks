@@ -1,0 +1,41 @@
+export type SetupSection = "mfa" | "broker" | "providers" | "notifications" | "risk" | "strategies";
+
+export interface SetupStatus {
+  version: number;
+  progress: Partial<Record<SetupSection, boolean>>;
+  completed_at: string | null;
+  mode: string;
+  writable: boolean;
+  password_change_required: boolean;
+  mfa_enabled: boolean;
+  mfa_required: boolean;
+  vault_ready: boolean;
+  credential_versions: Record<string, number>;
+  broker: string | null;
+  connection_saved: boolean;
+  simulator_available: boolean;
+  paper_run_id: number;
+  equity: number | null;
+  active_runs: Record<string, number>;
+  config_sha256: string;
+  data_routing: Record<string, string | null>;
+  providers: { name: string; capabilities: string[]; latency: string }[];
+  notifications: { enabled: boolean; email_configured: boolean; channels: string[] };
+}
+
+export const SETUP_STEPS = [
+  "Your password", "Account security", "Paper account", "Market data",
+  "Notifications", "Risk profile", "Strategies", "Review and start",
+] as const;
+export const SETUP_SECTIONS: SetupSection[] = ["mfa", "broker", "providers", "notifications", "risk", "strategies"];
+export const SETUP_REASON = "Review and confirm this first-run paper configuration.";
+
+export function firstIncomplete(status: SetupStatus): number {
+  if (status.password_change_required) return 0;
+  if (status.mfa_required && !status.mfa_enabled) return 1;
+  for (let i = 0; i < SETUP_SECTIONS.length; i++) {
+    const section = SETUP_SECTIONS[i];
+    if (!(section in status.progress) || (section === "broker" && !status.connection_saved)) return i + 1;
+  }
+  return 7;
+}

@@ -7,7 +7,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -15,19 +15,27 @@ from backend import __version__
 from backend.api.routers import (
     ai,
     auth,
+    autopilot,
     backtests,
+    events,
     ingestion,
     market_data,
     notifications,
+    operator,
     orgs,
+    paper_runs,
     regime,
     risk,
     scanner,
+    settings,
+    setup,
     signals,
     system,
     trading,
 )
+from backend.api.throttle import ApiThrottle
 from backend.container import AppContainer
+from backend.core.cache import MemoryCache
 from backend.core.config import get_settings
 from backend.core.errors import (
     BrokerError,
@@ -38,6 +46,7 @@ from backend.core.errors import (
     ProviderRateLimitError,
 )
 from backend.core.logging import get_logger, redact
+from backend.execution.runtime import PaperRuntime
 from backend.monitoring import Metrics, init_error_reporting
 
 log = get_logger("backend.api")
@@ -51,7 +60,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         owned = container is None
         c = container or AppContainer.build(get_settings())
         app.state.container = c
-        app.state.metrics = Metrics(c)
+        app.state.paper_runtime = PaperRuntime(c)
+        app.state.metrics = Metrics()
         if owned:
             init_error_reporting(c.settings, "api")
             c.record_startup("api")
@@ -70,9 +80,12 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         ),
         lifespan=lifespan,
     )
+    app.state.api_fallback = MemoryCache()
+    app.state.event_slots = events.StreamSlots()
     if container is not None:
         app.state.container = container
-        app.state.metrics = Metrics(container)
+        app.state.paper_runtime = PaperRuntime(container)
+        app.state.metrics = Metrics()
 
     origins = container.settings.cors_origins if container else get_settings().cors_origins
     if origins:
@@ -88,7 +101,16 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     async def request_context(request: Request, call_next):
         request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
         started = time.perf_counter()
-        response = await call_next(request)
+        refusal = None
+        if request.url.path not in ("/health", "/ready", "/metrics"):
+            c = request.app.state.container
+            try:
+                ApiThrottle(c.cache, c.settings).ip(request)
+            except HTTPException as exc:
+                refusal = JSONResponse(
+                    status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers
+                )
+        response = refusal if refusal is not None else await call_next(request)
         elapsed_ms = (time.perf_counter() - started) * 1000
         metrics = getattr(request.app.state, "metrics", None)
         if metrics is not None:
@@ -103,7 +125,14 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Cache-Control"] = "no-store"
+        # SSE frames must not wait in a reverse proxy's compression buffer.
+        response.headers["Cache-Control"] = (
+            "no-store, no-transform"
+            if response.headers.get("content-type", "").startswith("text/event-stream")
+            else "no-store"
+        )
+        if getattr(request.state, "api_rate_degraded", False):
+            response.headers["X-RateLimit-Backend"] = "degraded-local"
         if request.url.path not in ("/health", "/ready"):
             log.info(
                 "request",
@@ -151,6 +180,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
     app.include_router(system.router)
     app.include_router(auth.router)
+    app.include_router(autopilot.router)
+    app.include_router(events.router)
     app.include_router(market_data.router)
     app.include_router(ingestion.router)
     app.include_router(signals.router)
@@ -159,8 +190,12 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     app.include_router(ai.router)
     app.include_router(trading.router)
     app.include_router(notifications.router)
+    app.include_router(operator.router)
     app.include_router(regime.router)
     app.include_router(scanner.router)
+    app.include_router(settings.router)
+    app.include_router(setup.router)
+    app.include_router(paper_runs.router)
     app.include_router(orgs.router)
     return app
 

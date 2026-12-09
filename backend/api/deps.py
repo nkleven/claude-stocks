@@ -4,28 +4,36 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 
+from backend.api.browser_session import credential
+from backend.api.throttle import ApiThrottle
 from backend.container import AppContainer
 from backend.core.enums import Role
 from backend.core.errors import AuthenticationError
 from backend.core.security import decode_access_token
 from backend.database.repositories.system import UserRepository
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/token")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/token", auto_error=False)
 
 
 @dataclass(frozen=True)
 class CurrentUser:
     username: str
     role: Role
-    mfa: bool = False  # this session passed a second factor
+    mfa: bool  # this session passed a second factor
+    expires_at: datetime
 
 
 def get_container(request: Request) -> AppContainer:
-    return request.app.state.container
+    if request.url.path in ("/health", "/ready"):
+        return request.app.state.container
+    container = request.app.state.paper_runtime.refresh()
+    request.app.state.container = container
+    return container
 
 
 PASSWORD_CHANGE_REQUIRED = "password_change_required"  # noqa: S105 - error code
@@ -55,24 +63,38 @@ def _authenticate(token: str, container: AppContainer, *, allow_pending: bool) -
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail=PASSWORD_CHANGE_REQUIRED
             )
-        return CurrentUser(user.username, Role(user.role), claims.mfa)
+        return CurrentUser(user.username, Role(user.role), claims.mfa, claims.expires_at)
 
 
 def get_current_user(
-    token: str = Depends(oauth2_scheme),
+    request: Request,
+    token: str | None = Depends(oauth2_scheme),
     container: AppContainer = Depends(get_container),
 ) -> CurrentUser:
     """The signed-in user; refused (403) while they must change their password."""
-    return _authenticate(token, container, allow_pending=False)
+    user = _authenticate(
+        credential(request, token, container.settings.effective_jwt_secret()),
+        container,
+        allow_pending=False,
+    )
+    ApiThrottle(container.cache, container.settings).user(request, user.username)
+    return user
 
 
 def get_user_pending_password_change(
-    token: str = Depends(oauth2_scheme),
+    request: Request,
+    token: str | None = Depends(oauth2_scheme),
     container: AppContainer = Depends(get_container),
 ) -> CurrentUser:
     """Like get_current_user, but also accepts a user who must change their password.
-    Only for /auth/me, /auth/password and /auth/logout-all."""
-    return _authenticate(token, container, allow_pending=True)
+    Only for /auth/me, /auth/session, /auth/password, /auth/logout-all and read-only /setup."""
+    user = _authenticate(
+        credential(request, token, container.settings.effective_jwt_secret()),
+        container,
+        allow_pending=True,
+    )
+    ApiThrottle(container.cache, container.settings).user(request, user.username)
+    return user
 
 
 def require_role(required: Role) -> Callable[..., CurrentUser]:

@@ -23,21 +23,26 @@ at once (the cycle's ``can_submit`` check).
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
-from datetime import time as dtime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from backend.core.calendar import NY, TradingCalendar
-from backend.core.clock import Clock, ensure_utc
+from backend.core.calendar import TradingCalendar
+from backend.core.clock import Clock
 from backend.core.config import LoadedTradingConfig
 from backend.core.enums import IngestionStatus, Timeframe
-from backend.core.errors import LockNotAcquiredError
+from backend.core.errors import ConfigurationError, LockNotAcquiredError
 from backend.core.events import EventKind, EventSink, safe_emit
 from backend.core.leader import LeaderLock
 from backend.core.logging import get_logger, redact
 from backend.data.ingestion import IngestionService
-from backend.database.repositories.trading import ReconciliationRepository, WorkerRunRepository
+from backend.database.repositories.paper_runs import active_run_id
+from backend.database.repositories.system import AuditRepository
+from backend.database.repositories.trading import WorkerRunRepository
 from backend.database.session import Database
+from backend.execution.model_maintenance import PaperModelMaintenance
+from backend.execution.operator_health import publish_worker_progress
+from backend.execution.recovery import PaperDataRecovery
 from backend.execution.reports import (
     DailyReporter,
     PeriodReporter,
@@ -45,13 +50,14 @@ from backend.execution.reports import (
     period_summary_text,
     summary_text,
 )
+from backend.execution.schedule import RETRY_AFTER, WorkerSchedule
 from backend.execution.service import TradingService
 
-log = get_logger(__name__)
+if TYPE_CHECKING:
+    from backend.ai.service import AIService
+    from backend.container import AppContainer
 
-RETRY_AFTER = timedelta(minutes=5)
-RECONCILE_BEFORE_OPEN = timedelta(minutes=30)
-RECONCILE_AFTER_CLOSE = timedelta(minutes=90)
+log = get_logger(__name__)
 
 
 class TradingWorker:
@@ -62,7 +68,7 @@ class TradingWorker:
         trading_config: LoadedTradingConfig,
         clock: Clock,
         calendar: TradingCalendar,
-        trading: TradingService,
+        trading: TradingService | None,
         ingestion: IngestionService,
         reporter: DailyReporter,
         leader: LeaderLock,
@@ -72,80 +78,150 @@ class TradingWorker:
         scanner: Any = None,
         monitor: Any = None,
         heartbeat: Any = None,
+        recovery: PaperDataRecovery | None = None,
+        reload_config: Callable[[], AppContainer] | None = None,
+        allow_unconfigured_paper: bool = False,
+        ai: AIService | None = None,
     ):
+        if allow_unconfigured_paper and trading is not None and trading.mode != "paper":
+            raise ConfigurationError("Setup-waiting workers are paper-only.")
+        if trading is None and (not allow_unconfigured_paper or reload_config is None):
+            raise ConfigurationError("An unconfigured paper worker needs a hot runtime connection.")
         self.db = db
         self.config = trading_config.config
+        self.config_sha256 = trading_config.sha256
         self.clock = clock
         self.calendar = calendar
-        self.trading = trading
+        self._trading = trading
         self.ingestion = ingestion
         self.reporter = reporter
         self.leader = leader
-        self.mode = trading.mode
+        self.mode = trading.mode if trading is not None else "paper"
+        self.schedule = WorkerSchedule(db, self.config, calendar, self.mode)
         self.poll_seconds = poll_seconds
         self.events = events
         self.regime = regime
         self.scanner = scanner
         self.monitor = monitor
+        self.ai = ai
         self.heartbeat = heartbeat  # WorkerHeartbeat: progress marks for the health endpoint
+        self.recovery = recovery
+        self.external_heartbeat = None
         self._started = False
+        self.reload_config = reload_config
+        self._waiting_for_setup = False
+
+    @property
+    def trading(self) -> TradingService:
+        if self._trading is None:
+            raise ConfigurationError("Connect a paper broker in Setup before trading.")
+        return self._trading
+
+    def _refresh_config(self) -> None:
+        if self.mode != "paper" or self.reload_config is None:
+            return
+        c = self.reload_config()
+        if c.settings.trading_mode.value != "paper" or (
+            c.trader is not None and c.trader.mode != "paper"
+        ):
+            raise ConfigurationError("Hot connections require paper mode.")
+        if c.trader is self._trading:
+            return
+        previous = self._trading
+        self.config, self._trading = c.trading.config, c.trader
+        if (
+            previous is None
+            or c.trader is None
+            or previous.connection_fence.version != c.trader.connection_fence.version
+        ):
+            self._started = False
+        self.config_sha256 = c.trading.sha256
+        self.schedule = WorkerSchedule(self.db, self.config, self.calendar, self.mode)
+        self.ingestion, self.reporter, self.events = c.ingestion, c.reports, c.notifications
+        self.regime, self.scanner, self.monitor = c.regime, c.scanner, c.monitor
+        self.ai = c.ai
+        self.recovery = PaperDataRecovery(
+            self.db,
+            self.config,
+            self.clock,
+            self.calendar,
+            c.ingestion,
+            c.market_data,
+            self.mode,
+            c.notifications,
+        )
 
     # -- schedule helpers ---------------------------------------------------------------
 
     def _at(self, d: date, hhmm: str) -> datetime:
-        h, m = (int(x) for x in hhmm.split(":"))
-        return ensure_utc(datetime.combine(d, dtime(h, m), tzinfo=NY))
+        return self.schedule.at(d, hhmm)
 
     def _due(self, kind: str, slot: datetime, now: datetime) -> bool:
-        with self.db.session() as s:
-            repo = WorkerRunRepository(s)
-            if repo.done(self.mode, kind, slot) is not None:
-                return False
-            last = repo.latest(self.mode, kind)
-            if (
-                kind == "market_analysis"
-                and last is not None
-                and last.slot == slot
-                and last.finished_at is not None
-                and last.summary.get("scanner_status") == "failed"
-            ):
-                return False
-            return not (
-                last is not None and last.slot == slot and now - last.started_at < RETRY_AFTER
-            )
+        return self.schedule.due(kind, slot, now)
 
     def _reconcile_due(self, now: datetime, d: date) -> bool:
-        if not self._started:
-            return True
-        if not self.calendar.is_session(d):
-            return False
-        session = self.calendar.session(d)
-        if not (
-            session.open - RECONCILE_BEFORE_OPEN <= now <= session.close + RECONCILE_AFTER_CLOSE
-        ):
-            return False
-        with self.db.session() as s:
-            last = ReconciliationRepository(s).latest(self.mode)
-            started = last.started_at if last is not None else None
-        interval = timedelta(minutes=self.config.execution.reconcile_interval_minutes)
-        return started is None or now - started >= interval
+        return self.schedule.reconcile_due(now, started=self._started)
 
     # -- one pass -----------------------------------------------------------------------
 
     def tick(self) -> list[dict[str, Any]]:
         """Run whatever is due now. Returns a summary of each job run."""
+        self._refresh_config()
+        if self._trading is None:
+            reason = (
+                "The worker is healthy and waiting for a paper connection in Setup. "
+                "It will pick up saved credentials automatically; no restart is needed."
+            )
+            if not self._waiting_for_setup:
+                with self.db.session() as s:
+                    AuditRepository(s).record(
+                        "system",
+                        "worker.waiting_for_setup",
+                        self.clock.now(),
+                        "worker",
+                        details={"reason": reason},
+                    )
+                log.info(reason)
+                self._waiting_for_setup = True
+            return [{"job": "none", "status": "waiting_for_setup", "reason": reason}]
+        if self._waiting_for_setup:
+            with self.db.session() as s:
+                AuditRepository(s).record(
+                    "system",
+                    "worker.paper_connection_ready",
+                    self.clock.now(),
+                    "worker",
+                    details={
+                        "reason": "A paper adapter is configured. "
+                        "Reconcile before permitting entries.",
+                        "connection_version": self.trading.connection_fence.version,
+                    },
+                )
+            self._waiting_for_setup = False
         if not self.leader.acquire():
             return [{"job": "none", "reason": "another worker holds the leader lock"}]
+        if self.mode == "paper":
+            self.trading.autopilot.sync()
         ran: list[dict[str, Any]] = []
         now = self.clock.now()
         d = self.calendar.local_date(now)
         slot = self.trading.slot(now)
+        if self.mode == "paper" and self.recovery is not None and slot is not None:
+            self.trading.watchlists.snapshot(d)
+            if self._due("news", slot, now):
+                ran.append(self._job("news", lambda: self._feed("news", slot)))
         if slot is not None and self._due("trading_cycle", slot, now):
             ran.append(self._job("trading_cycle", lambda: self._cycle(slot)))
         elif self._reconcile_due(now, d):
             ran.append(self._job("reconciliation", self._reconcile))
         self._started = True
         if self.calendar.is_session(d):
+            if self.mode == "paper" and self.recovery is not None:
+                week = d - timedelta(days=d.weekday())
+                weekly_slot = self._at(self.calendar.next_session(week, inclusive=True), "09:00")
+                for kind in ("earnings", "instruments"):
+                    if now >= weekly_slot and self._due(kind, weekly_slot, now):
+                        ran.append(self._job(kind, lambda kind=kind: self._feed(kind, weekly_slot)))
             ingest_at = self._at(d, self.config.schedule.daily_ingestion_time)
             if now >= ingest_at and self._due("ingestion", ingest_at, now):
                 ran.append(self._job("ingestion", lambda: self._ingest(d, ingest_at)))
@@ -160,6 +236,19 @@ class TradingWorker:
             report_at = self._at(d, self.config.schedule.daily_report_time)
             if now >= report_at and self._due("daily_report", report_at, now):
                 ran.append(self._job("daily_report", lambda: self._report(d, report_at)))
+        if self.mode == "paper" and self.config.ai.weekly_maintenance_enabled:
+            data_day = self.calendar.last_completed_session(now)
+            model_slot = self.schedule.maintenance_slot(data_day)
+            if (
+                now >= self.schedule.maintenance_ready(data_day)
+                and self._ingested(self._at(data_day, self.config.schedule.daily_ingestion_time))
+                and self._due("model_maintenance", model_slot, now)
+            ):
+                ran.append(
+                    self._job("model_maintenance", lambda: self._maintain_models(model_slot))
+                )
+        if self.mode == "paper":
+            self.trading.autopilot.sync()
         return ran
 
     def _job(self, name: str, fn) -> dict[str, Any]:
@@ -177,7 +266,11 @@ class TradingWorker:
                 "error": redact(f"{type(exc).__name__}: {exc}"),
             }
         if out.get("status") == "failed":
-            kind = EventKind.PROVIDER_FAILURE if name == "ingestion" else EventKind.JOB_FAILURE
+            kind = (
+                EventKind.PROVIDER_FAILURE
+                if name in ("ingestion", "news", "earnings", "instruments")
+                else EventKind.JOB_FAILURE
+            )
             follow_up = (
                 "The scanner evaluation is complete; review its diagnostics and explicitly "
                 "rerun after correcting its inputs."
@@ -215,6 +308,7 @@ class TradingWorker:
         return {"status": rec.status, "reconciliation_id": rec.id}
 
     def _record(self, kind: str, slot: datetime, fn) -> dict[str, Any]:
+        broker = self.trading.broker.name if isinstance(self.trading, TradingService) else None
         with self.db.session() as s:
             run_id = (
                 WorkerRunRepository(s)
@@ -224,6 +318,9 @@ class TradingWorker:
                     slot=slot,
                     triggered_by="worker",
                     started_at=self.clock.now(),
+                    config_sha256=self.config_sha256,
+                    broker=broker,
+                    paper_run_id=active_run_id(s, self.mode, broker),
                 )
                 .id
             )
@@ -250,7 +347,11 @@ class TradingWorker:
         }
 
     def _ingest(self, d: date, slot: datetime) -> dict[str, Any]:
-        symbols = self.config.universe.all_symbols()
+        symbols = (
+            self.recovery.symbols()
+            if self.mode == "paper" and self.recovery is not None
+            else self.config.universe.all_symbols()
+        )
 
         def work() -> tuple[str, dict[str, Any]]:
             result = self.ingestion.ingest_bars(
@@ -270,14 +371,34 @@ class TradingWorker:
                     details=result.summary(),
                     dedup_key=f"ingestion-partial:{d.isoformat()}",
                 )
-            return status, result.summary()
+            summary = result.summary()
+            if self.mode == "paper" and self.recovery is not None:
+                summary.update(self.recovery.repair(d))
+                if summary["data_gaps"] and status == "succeeded":
+                    status = "partial"
+            return status, summary
 
         return self._record("ingestion", slot, work)
+
+    def _feed(self, kind: str, slot: datetime) -> dict[str, Any]:
+        assert self.recovery is not None
+        return self._record(kind, slot, lambda: self.recovery.ingest(kind))
 
     def _ingested(self, slot: datetime) -> bool:
         """Daily ingestion for the slot finished (fully or partly): analysis may use it."""
         with self.db.session() as s:
             return WorkerRunRepository(s).done(self.mode, "ingestion", slot) is not None
+
+    def _maintain_models(self, slot: datetime) -> dict[str, Any]:
+        if self.ai is None:
+            raise ConfigurationError("Model research is enabled but the AI service is unavailable.")
+        maintenance = PaperModelMaintenance(
+            self.ai,
+            can_run=lambda: self.leader.held,
+            progress=self._beat,
+            events=self.events,
+        )
+        return self._record("model_maintenance", slot, lambda: maintenance.run(slot))
 
     def _analyse(self, slot: datetime) -> dict[str, Any]:
         """After ingestion: record the session's regime, then run the scanner.
@@ -320,13 +441,19 @@ class TradingWorker:
     def _report(self, d: date, slot: datetime) -> dict[str, Any]:
         def work() -> tuple[str, dict[str, Any]]:
             report = self.reporter.generate(d, triggered_by="worker")
+            run = report.get("paper_run") or {}
+            report_scope = (
+                f"{self.mode}:{run['broker']}:{run['id']}"
+                if self.mode == "paper" and run.get("broker") and run.get("id")
+                else self.mode
+            )
             safe_emit(
                 self.events,
                 EventKind.DAILY_SUMMARY,
                 f"Daily summary {d.isoformat()} ({self.mode})",
                 summary_text(report),
                 details={"session_date": d.isoformat()},
-                dedup_key=f"daily-summary:{self.mode}:{d.isoformat()}",
+                dedup_key=f"daily-summary:{report_scope}:{d.isoformat()}",
             )
             out: dict[str, Any] = {
                 "session_date": d.isoformat(),
@@ -351,7 +478,7 @@ class TradingWorker:
                     f"{period['end_date']} ({self.mode})",
                     period_summary_text(period),
                     details={"period": kind, "start_date": period["start_date"]},
-                    dedup_key=f"{kind}-summary:{self.mode}:{period['start_date']}",
+                    dedup_key=f"{kind}-summary:{report_scope}:{period['start_date']}",
                 )
                 out[f"{kind}_summary"] = period["start_date"]
             return ("partial" if any(k.endswith("_error") for k in out) else "succeeded"), out
@@ -385,13 +512,41 @@ class TradingWorker:
                     failed = True
                     log.exception("worker pass failed")
                 self._beat(finished_pass=True, failed=failed)
+                if self.mode == "paper" and self.external_heartbeat is not None and not failed:
+                    self.external_heartbeat.ping()
                 stop.wait(self.poll_seconds)
         finally:
             if self.heartbeat is not None:
                 self.heartbeat.stopped()
-            self.leader.release()
+            try:
+                if self.mode == "paper" and self.leader.held and self._trading is not None:
+                    self.trading.autopilot.stopped()
+            finally:
+                self.leader.release()
             log.info("worker stopped")
 
     def _beat(self, finished_pass: bool = False, failed: bool = False) -> None:
         if self.heartbeat is not None:
             self.heartbeat.beat(finished_pass=finished_pass, failed=failed)
+        if self.mode == "paper" and self.leader.held:
+            broker = self._trading.broker if self._trading is not None else None
+            http = getattr(broker, "http", None)
+            breaker = getattr(http, "breaker", None)
+            progress = (
+                self.heartbeat.status()[1]
+                if self.heartbeat is not None
+                else {"max_stall_seconds": max(120, self.poll_seconds * 4)}
+            )
+            publish_worker_progress(
+                self.leader.cache,
+                mode=self.mode,
+                broker=broker.name if broker is not None else None,
+                now=self.clock.now(),
+                lock_key=self.leader.key,
+                lock_token=self.leader.token,
+                progress=progress,
+                circuit=breaker.state.value if breaker is not None else None,
+                providers=self.ingestion.registry.status()
+                if isinstance(self.ingestion, IngestionService)
+                else None,
+            )

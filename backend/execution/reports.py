@@ -14,7 +14,9 @@ from sqlalchemy import select
 from backend.core.calendar import NY, TradingCalendar
 from backend.core.clock import Clock, ensure_utc
 from backend.core.config import LoadedTradingConfig
-from backend.database.models import AccountSnapshot, RiskDecisionRecord, Trade
+from backend.core.provenance import json_document as json_safe
+from backend.database.models import AccountSnapshot, Order, RiskDecisionRecord, Trade
+from backend.database.repositories.paper_runs import RunScope, resolve_scope
 from backend.database.repositories.risk import RiskStateRepository
 from backend.database.repositories.system import AuditRepository
 from backend.database.repositories.trading import (
@@ -24,7 +26,7 @@ from backend.database.repositories.trading import (
     TradeRepository,
 )
 from backend.database.session import Database
-from backend.risk.service import json_safe
+from backend.execution.digest import PaperDigest
 
 DISCLAIMER = (
     "Paper trading uses simulated fills at the broker; results do not predict live "
@@ -56,31 +58,65 @@ class DailyReporter:
         clock: Clock,
         calendar: TradingCalendar,
         mode: str,
+        *,
+        broker: str | None = None,
     ):
         self.db = db
         self.trading = trading
         self.clock = clock
         self.calendar = calendar
         self.mode = mode
+        self.broker = broker
+
+    def scope(self, s, run_id: int | None = None) -> RunScope | None:
+        return resolve_scope(s, self.broker, run_id) if self.mode == "paper" else None
+
+    def _snapshots(self, s, first: date, last: date, scope: RunScope | None):
+        q = select(AccountSnapshot).where(
+            AccountSnapshot.mode == self.mode,
+            AccountSnapshot.session_date >= first,
+            AccountSnapshot.session_date <= last,
+        )
+        if scope is not None:
+            q = q.where(scope.clause(AccountSnapshot.paper_run_id))
+            if scope.broker is not None:
+                q = q.where(AccountSnapshot.source == f"broker:{scope.broker}")
+        return list(s.scalars(q.order_by(AccountSnapshot.ts, AccountSnapshot.id)))
+
+    def _opened(self, s, start: datetime, end: datetime, scope: RunScope | None):
+        q = select(Trade).where(
+            Trade.mode == self.mode,
+            Trade.entry_at >= start,
+            Trade.entry_at < end,
+        )
+        if scope is not None:
+            q = q.where(scope.clause(Trade.paper_run_id))
+            if scope.broker is not None:
+                q = q.where(
+                    Trade.entry_order_id.in_(select(Order.id).where(Order.broker == scope.broker))
+                )
+        return list(s.scalars(q))
+
+    def _decisions(self, s, start: datetime, end: datetime, scope: RunScope | None):
+        q = select(RiskDecisionRecord).where(
+            RiskDecisionRecord.mode == self.mode,
+            RiskDecisionRecord.evaluated_at >= start,
+            RiskDecisionRecord.evaluated_at < end,
+        )
+        if scope is not None:
+            q = q.where(scope.clause(RiskDecisionRecord.paper_run_id))
+        return list(s.scalars(q))
 
     def _day(self, d: date) -> tuple[datetime, datetime]:
         start = ensure_utc(datetime.combine(d, dtime(0, 0), tzinfo=NY))
         end = ensure_utc(datetime.combine(d + timedelta(days=1), dtime(0, 0), tzinfo=NY))
         return start, end
 
-    def build(self, session_date: date) -> dict[str, Any]:
+    def build(self, session_date: date, *, run_id: int | None = None) -> dict[str, Any]:
         start, end = self._day(session_date)
         with self.db.session() as s:
-            snaps = list(
-                s.scalars(
-                    select(AccountSnapshot)
-                    .where(
-                        AccountSnapshot.mode == self.mode,
-                        AccountSnapshot.session_date == session_date,
-                    )
-                    .order_by(AccountSnapshot.ts, AccountSnapshot.id)
-                )
-            )
+            scope = self.scope(s, run_id)
+            snaps = self._snapshots(s, session_date, session_date, scope)
             account: dict[str, Any] | None = None
             if snaps:
                 first, last = snaps[0], snaps[-1]
@@ -104,26 +140,12 @@ class DailyReporter:
                     "halts_triggered": [x.halt_triggered for x in snaps if x.halt_triggered],
                 }
             trades = TradeRepository(s)
-            closed = trades.closed_between(self.mode, start, end)
-            opened = list(
-                s.scalars(
-                    select(Trade).where(
-                        Trade.mode == self.mode, Trade.entry_at >= start, Trade.entry_at < end
-                    )
-                )
-            )
+            closed = trades.closed_between(self.mode, start, end, scope)
+            opened = self._opened(s, start, end, scope)
             pnl = [t.realized_pnl for t in closed if t.realized_pnl is not None]
-            orders = OrderRepository(s).created_between(self.mode, start, end)
-            decisions = list(
-                s.scalars(
-                    select(RiskDecisionRecord).where(
-                        RiskDecisionRecord.mode == self.mode,
-                        RiskDecisionRecord.evaluated_at >= start,
-                        RiskDecisionRecord.evaluated_at < end,
-                    )
-                )
-            )
-            recs = ReconciliationRepository(s).between(self.mode, start, end)
+            orders = OrderRepository(s).created_between(self.mode, start, end, scope)
+            decisions = self._decisions(s, start, end, scope)
+            recs = ReconciliationRepository(s).between(self.mode, start, end, scope)
             kinds: Counter[str] = Counter()
             for r in recs:
                 kinds.update(d["kind"] for d in r.discrepancies)
@@ -132,6 +154,9 @@ class DailyReporter:
             report = {
                 "session_date": session_date,
                 "mode": self.mode,
+                "paper_run": {**scope.document(), "report_key": scope.report_key}
+                if scope
+                else None,
                 "generated_at": self.clock.now(),
                 "config_sha256": self.trading.sha256,
                 "account": account,
@@ -143,7 +168,7 @@ class DailyReporter:
                     "winners": sum(1 for x in pnl if x > 0),
                     "losers": sum(1 for x in pnl if x < 0),
                     "exit_reasons": dict(Counter(t.exit_reason for t in closed)),
-                    "still_open": len(trades.open(self.mode)),
+                    "still_open": len(trades.open(self.mode, scope=scope)),
                 },
                 "orders": {
                     "total": len(orders),
@@ -173,31 +198,69 @@ class DailyReporter:
                 },
                 "disclaimer": DISCLAIMER,
             }
+        if self.mode == "paper" and scope is not None:
+            report["operator_digest"] = PaperDigest(
+                self.db, self.trading, self.clock, self.calendar, self.broker
+            ).build(session_date, session_date, scope, snaps, opened, closed)
         return json_safe(report)
 
     def generate(self, session_date: date, triggered_by: str = "system") -> dict[str, Any]:
         report = self.build(session_date)
         now = self.clock.now()
         with self.db.session() as s:
-            row = DailyReportRepository(s).upsert(self.mode, session_date, report, now)
+            row = DailyReportRepository(s).upsert(
+                self.mode,
+                session_date,
+                report,
+                now,
+                (report.get("paper_run") or {}).get("report_key", 0),
+                broker=(report.get("paper_run") or {}).get("broker") or "",
+            )
             AuditRepository(s).record(
-                triggered_by,
+                "system" if triggered_by == "worker" else triggered_by,
                 "trading.daily_report",
                 now,
                 "daily_report",
                 row.id,
-                {"session_date": session_date.isoformat(), "mode": self.mode},
+                {
+                    "session_date": session_date.isoformat(),
+                    "mode": self.mode,
+                    "broker": row.broker or None,
+                    "paper_run_id": row.paper_run_id,
+                    "reason": "Generate the session's stored paper trading report."
+                    if self.mode == "paper"
+                    else "Generate the session's trading report.",
+                },
             )
         return report
 
-    def get(self, session_date: date) -> dict[str, Any] | None:
+    def get(self, session_date: date, *, run_id: int | None = None) -> dict[str, Any] | None:
         with self.db.session() as s:
-            row = DailyReportRepository(s).get(self.mode, session_date)
+            scope = self.scope(s, run_id)
+            row = DailyReportRepository(s).get(
+                self.mode,
+                session_date,
+                scope.report_key if scope else 0,
+                broker=(scope.broker or "") if scope else "",
+            )
             return dict(row.report) if row is not None else None
 
-    def list(self, limit: int = 30, offset: int = 0) -> list[dict[str, Any]]:
+    def list(
+        self,
+        limit: int = 30,
+        offset: int = 0,
+        *,
+        run_id: int | None = None,
+    ) -> list[dict[str, Any]]:
         with self.db.session() as s:
-            rows = DailyReportRepository(s).list(mode=self.mode, limit=limit, offset=offset)
+            scope = self.scope(s, run_id)
+            rows = DailyReportRepository(s).list(
+                mode=self.mode,
+                limit=limit,
+                offset=offset,
+                paper_run_id=scope.report_key if scope else 0,
+                broker=(scope.broker or "") if scope else "",
+            )
             return [
                 {
                     "session_date": r.session_date.isoformat(),
@@ -254,23 +317,14 @@ class PeriodReporter:
     def __init__(self, daily: DailyReporter):
         self.daily = daily
 
-    def build(self, kind: str, d: date) -> dict[str, Any]:
+    def build(self, kind: str, d: date, *, run_id: int | None = None) -> dict[str, Any]:
         first, last = period_bounds(kind, d)
         start, _ = self.daily._day(first)
         _, end = self.daily._day(last)
         mode = self.daily.mode
         with self.daily.db.session() as s:
-            snaps = list(
-                s.scalars(
-                    select(AccountSnapshot)
-                    .where(
-                        AccountSnapshot.mode == mode,
-                        AccountSnapshot.session_date >= first,
-                        AccountSnapshot.session_date <= last,
-                    )
-                    .order_by(AccountSnapshot.ts, AccountSnapshot.id)
-                )
-            )
+            scope = self.daily.scope(s, run_id)
+            snaps = self.daily._snapshots(s, first, last, scope)
             account: dict[str, Any] | None = None
             if snaps:
                 peak, max_dd = snaps[0].equity, 0.0
@@ -289,23 +343,11 @@ class PeriodReporter:
                     "max_drawdown_in_period_pct": max_dd,
                     "halts_triggered": [x.halt_triggered for x in snaps if x.halt_triggered],
                 }
-            closed = TradeRepository(s).closed_between(mode, start, end)
-            opened = s.scalars(
-                select(Trade.id).where(
-                    Trade.mode == mode, Trade.entry_at >= start, Trade.entry_at < end
-                )
-            ).all()
-            orders = OrderRepository(s).created_between(mode, start, end)
-            decisions = list(
-                s.scalars(
-                    select(RiskDecisionRecord).where(
-                        RiskDecisionRecord.mode == mode,
-                        RiskDecisionRecord.evaluated_at >= start,
-                        RiskDecisionRecord.evaluated_at < end,
-                    )
-                )
-            )
-            recs = ReconciliationRepository(s).between(mode, start, end)
+            closed = TradeRepository(s).closed_between(mode, start, end, scope)
+            opened = self.daily._opened(s, start, end, scope)
+            orders = OrderRepository(s).created_between(mode, start, end, scope)
+            decisions = self.daily._decisions(s, start, end, scope)
+            recs = ReconciliationRepository(s).between(mode, start, end, scope)
             emergencies = AuditRepository(s).count_action_between(
                 "risk.emergency_procedure", start, end
             )
@@ -315,6 +357,7 @@ class PeriodReporter:
                 "end_date": last,
                 "sessions": len(self.daily.calendar.sessions(first, last)),
                 "mode": mode,
+                "paper_run": scope.document() if scope else None,
                 "generated_at": self.daily.clock.now(),
                 "config_sha256": self.daily.trading.sha256,
                 "account": account,
@@ -337,8 +380,18 @@ class PeriodReporter:
                     "with_discrepancies": sum(1 for r in recs if r.discrepancies),
                 },
                 "emergency_procedures": emergencies,
+                "emergency_procedures_scope": "System-wide operational audit count, "
+                "not paper-run performance.",
                 "disclaimer": DISCLAIMER,
             }
+        if mode == "paper" and scope is not None:
+            report["operator_digest"] = PaperDigest(
+                self.daily.db,
+                self.daily.trading,
+                self.daily.clock,
+                self.daily.calendar,
+                self.daily.broker,
+            ).build(first, last, scope, snaps, opened, closed)
         return json_safe(report)
 
 
@@ -376,7 +429,16 @@ def period_summary_text(report: dict[str, Any]) -> str:
     ]
     for name, row in sorted(trades["by_strategy"].items()):
         lines.append(f"  {name}: {row['closed']} closed, {_money(row['realized_pnl'])}")
-    lines += ["", report["disclaimer"]]
+    rejected = report["risk_decisions"]["rejections_by_limit"]
+    if rejected:
+        lines.append(
+            "Rejected decisions by check: "
+            + ", ".join(
+                f"{(name or 'unrecorded').replace('_', ' ')}: {count}"
+                for name, count in rejected.items()
+            )
+        )
+    lines += ["", *(report.get("operator_digest") or {}).get("lines", []), "", report["disclaimer"]]
     return "\n".join(lines)
 
 
@@ -421,5 +483,13 @@ def summary_text(report: dict[str, Any]) -> str:
             f"  closed {t['symbol']} x{t['qty']} ({t.get('exit_reason')}): "
             + (_money(pnl) if pnl is not None else "no exit price")
         )
-    lines += ["", report["disclaimer"]]
+    if decisions["rejections_by_limit"]:
+        lines.append(
+            "Rejected decisions by check: "
+            + ", ".join(
+                f"{(name or 'unrecorded').replace('_', ' ')}: {count}"
+                for name, count in decisions["rejections_by_limit"].items()
+            )
+        )
+    lines += ["", *(report.get("operator_digest") or {}).get("lines", []), "", report["disclaimer"]]
     return "\n".join(lines)
