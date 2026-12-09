@@ -35,8 +35,12 @@ from sqlalchemy import func, select
 from backend.core.calendar import TradingCalendar
 from backend.core.clock import Clock
 from backend.core.config import LoadedTradingConfig
-from backend.core.enums import IngestionStatus, Timeframe
-from backend.core.errors import ConfigurationError, LockNotAcquiredError
+from backend.core.enums import Capability, IngestionStatus, Timeframe
+from backend.core.errors import (
+    CapabilityNotSupportedError,
+    ConfigurationError,
+    LockNotAcquiredError,
+)
 from backend.core.events import EventKind, EventSink, safe_emit
 from backend.core.leader import LeaderLock
 from backend.core.logging import get_logger, redact
@@ -408,7 +412,12 @@ class TradingWorker:
             return []  # today's own slot (above) handles it at the scheduled time
         slot = self._at(data_day, self.config.schedule.daily_ingestion_time)
         ran: list[dict[str, Any]] = []
-        if now >= slot and self._due("ingestion", slot, now) and self._bars_behind(data_day):
+        if (
+            now >= slot
+            and self._bars_configured()
+            and self._due("ingestion", slot, now)
+            and self._bars_behind(data_day)
+        ):
             log.info(
                 "catching up missed daily ingestion",
                 extra={"session_date": data_day.isoformat()},
@@ -423,6 +432,17 @@ class TradingWorker:
         ):
             ran.append(self._job("market_analysis", lambda: self._analyse(slot)))
         return ran
+
+    def _bars_configured(self) -> bool:
+        """A price-history provider exists; without one a catch-up could only fail."""
+        registry = getattr(self.ingestion, "registry", None)
+        if registry is None:
+            return True
+        try:
+            registry.get(Capability.BARS)
+        except CapabilityNotSupportedError:
+            return False
+        return True
 
     def _bars_behind(self, day: date) -> bool:
         """Whether any static-universe symbol lacks a stored daily bar for ``day``."""

@@ -921,3 +921,17 @@ def test_failed_catch_up_is_retried_after_the_pause(setup, db):
     setup.clock.advance(timedelta(minutes=6))
     assert "ingestion" in [j["job"] for j in w.tick()]
     assert len(setup.ingestion.calls) == 2
+
+
+def test_no_catch_up_without_a_price_history_provider(setup):
+    """Nothing to fetch from: no failing job (and alert) every retry pause."""
+    from backend.core.errors import CapabilityNotSupportedError
+
+    def unavailable(capability):
+        raise CapabilityNotSupportedError("no provider is configured for bars")
+
+    setup.ingestion.registry = SimpleNamespace(get=unavailable)
+    setup.clock.set(datetime(2024, 7, 13, 15, tzinfo=UTC))  # Saturday
+    w = setup.worker()
+    assert [j["job"] for j in w.tick()] == ["reconciliation"]
+    assert setup.ingestion.calls == []
