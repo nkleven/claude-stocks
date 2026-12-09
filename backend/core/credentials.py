@@ -48,16 +48,16 @@ class PlatformCredentials:
     def _purpose(name: str, version: int) -> str:
         return f"platform-credential:v1:{name}:{version}"
 
-    @staticmethod
-    def _register(values: dict[str, str]) -> None:
-        public = {
-            "broker": {"alpaca", "simulated"},
-            "security": {"starttls", "ssl", "none"},
-            "format": {"generic", "slack", "discord", "ntfy", "pushover"},
-        }
-        register_secrets(
-            value for name, value in values.items() if value not in public.get(name, set())
-        )
+    # Connection settings that are not secrets. Registering them for redaction would
+    # blank ordinary text (a port number, host or address) in logs, audit details and
+    # notifications. Any other field, including future ones, is treated as secret.
+    PUBLIC_FIELDS = frozenset(
+        ("broker", "security", "format", "host", "port", "from", "to", "account_id")
+    )
+
+    @classmethod
+    def _register(cls, values: dict[str, str]) -> None:
+        register_secrets(value for name, value in values.items() if name not in cls.PUBLIC_FIELDS)
 
     def versions(self) -> tuple[tuple[str, int], ...]:
         with self.db.session() as s:

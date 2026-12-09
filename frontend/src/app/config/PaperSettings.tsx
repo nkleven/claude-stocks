@@ -39,6 +39,7 @@ interface Config {
 }
 export interface SettingsState {
   version: number; writable: boolean; base_changed: boolean; config_sha256: string;
+  overlay_error?: string | null; apply_error?: string | null;
   config: Config; defaults: Config; risk_ceilings: Risk; notification_kinds: string[];
 }
 export interface Profile { name: string; description: string; risk: Risk; capped_fields: string[] }
@@ -131,6 +132,8 @@ export function SettingsEditor({ state, profiles, saved, reload }: {
   ];
   return <>
     {!editable && <p className="note">{state.writable ? "Only an administrator can edit these settings." : "This mode is read-only. Paper automation cannot change it."}</p>}
+    {state.overlay_error && <p className="error" role="alert">The saved settings no longer pass validation ({state.overlay_error}). The installation defaults or last good settings stay in effect. Roll back to an earlier version or save a correction.</p>}
+    {state.apply_error && !state.overlay_error && <p className="error" role="alert">Settings or connections could not be applied ({state.apply_error}). The last good configuration stays in effect.</p>}
     {state.base_changed && <p className="note">Installation defaults changed since the last version. Review the current limits before saving.</p>}
     <Panel title="Risk profiles">
       <p className="muted">Presets are limits, not targets or promises of profit. Balanced keeps {state.defaults.risk.max_open_positions} positions by default; the reviewed installation ceiling is {state.risk_ceilings.max_open_positions}. Other limits still apply.</p>

@@ -154,6 +154,16 @@ class PaperSettings:
             raise ConfigurationError("The paper promotion evidence margin can only be tightened.")
         if config.ai.auto_promote_in_paper and not config.ai.weekly_maintenance_enabled:
             raise ConfigurationError("Enable weekly paper maintenance before automatic promotion.")
+        # Safety switches are tighten-only too: the installation config's stricter
+        # choice (human review of daily-loss halts, automatic benching) is binding.
+        if auto.auto_clear_daily_loss_halt and not maximum.auto_clear_daily_loss_halt:
+            raise ConfigurationError(
+                "Automatic daily-loss halt clearing is disabled by the installation config."
+            )
+        if maximum.auto_disable_strategy and not auto.auto_disable_strategy:
+            raise ConfigurationError(
+                "Automatic strategy benching is required by the installation config."
+            )
         if auto.max_scanner_symbols > maximum.max_scanner_symbols:
             raise ConfigurationError("Scanner size cannot exceed the installation ceiling.")
         if auto.strategy_min_closed_trades < maximum.strategy_min_closed_trades:
@@ -180,9 +190,17 @@ class PaperSettings:
     def inspect(self) -> dict[str, Any]:
         with self.db.session() as s:
             row = self._latest(s)
-            effective = self._validate(row.overlay) if row and self.mode == "paper" else self.base
+            effective, invalid = self.base, None
+            if row and self.mode == "paper":
+                try:
+                    effective = self._validate(row.overlay)
+                except ConfigurationError as exc:
+                    # Still show the page so an admin can roll back or save a fix; the
+                    # runtime keeps its last good configuration meanwhile.
+                    invalid = str(exc)
             return {
                 "version": row.id if row else 0,
+                "overlay_error": invalid,
                 "writable": self.mode == "paper",
                 "base_sha256": self.base.sha256,
                 "base_changed": bool(row and row.base_sha256 != self.base.sha256),

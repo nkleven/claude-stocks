@@ -26,6 +26,11 @@ class CurrentUser:
     role: Role
     mfa: bool  # this session passed a second factor
     expires_at: datetime
+    token_id: str = ""  # jti, for revoking just this session on sign-out
+
+
+def revoked_token_key(token_id: str) -> str:
+    return f"auth:revoked:{token_id}"
 
 
 def get_container(request: Request) -> AppContainer:
@@ -52,6 +57,8 @@ def _authenticate(token: str, container: AppContainer, *, allow_pending: bool) -
         )
     except AuthenticationError:
         raise unauthorized from None
+    if container.cache.get(revoked_token_key(claims.token_id)) is not None:
+        raise unauthorized  # this one session signed out
     # The user must still exist and be active; role comes from the database, not the
     # token, so demotions and deactivations take effect immediately.
     with container.db.session() as s:
@@ -63,7 +70,9 @@ def _authenticate(token: str, container: AppContainer, *, allow_pending: bool) -
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail=PASSWORD_CHANGE_REQUIRED
             )
-        return CurrentUser(user.username, Role(user.role), claims.mfa, claims.expires_at)
+        return CurrentUser(
+            user.username, Role(user.role), claims.mfa, claims.expires_at, claims.token_id
+        )
 
 
 def get_current_user(
@@ -87,7 +96,8 @@ def get_user_pending_password_change(
     container: AppContainer = Depends(get_container),
 ) -> CurrentUser:
     """Like get_current_user, but also accepts a user who must change their password.
-    Only for /auth/me, /auth/session, /auth/password, /auth/logout-all and read-only /setup."""
+    Only for /auth/me, /auth/session, /auth/password, /auth/logout(-all) and read-only
+    /setup."""
     user = _authenticate(
         credential(request, token, container.settings.effective_jwt_secret()),
         container,

@@ -18,6 +18,7 @@ from backend.api.deps import (
     get_current_user,
     get_user_pending_password_change,
     require_admin,
+    revoked_token_key,
 )
 from backend.api.schemas import (
     BrowserSession,
@@ -449,6 +450,27 @@ def mfa_disable(
                 container,
             )
         return UserOut.model_validate(row)
+
+
+@router.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
+def logout(
+    response: Response,
+    user: CurrentUser = Depends(get_user_pending_password_change),
+    container: AppContainer = Depends(get_container),
+) -> None:
+    """Sign out this session only; other browsers and bearer clients stay signed in.
+
+    The token is revoked by id until it expires. That revocation lives in the shared
+    cache: if the cache is unavailable, the cleared cookie still ends the browser
+    session, and /auth/logout-all remains the way to revoke every token.
+    """
+    now = container.clock.now()
+    remaining = (user.expires_at - now).total_seconds()
+    if user.token_id and remaining > 0:
+        container.cache.set(revoked_token_key(user.token_id), "1", remaining + 60)
+    with container.db.session() as s:
+        AuditRepository(s).record(user.username, "auth.logout", now, "user", user.username)
+    clear_cookies(response)
 
 
 @router.post("/auth/logout-all", status_code=status.HTTP_204_NO_CONTENT)

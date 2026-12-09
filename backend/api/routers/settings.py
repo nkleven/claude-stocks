@@ -52,7 +52,7 @@ def current_settings(
     _: CurrentUser = Depends(require_viewer),
     _c: AppContainer = Depends(get_container),
 ):
-    return _service(request).inspect()
+    return {**_service(request).inspect(), "apply_error": request.app.state.paper_runtime.failure}
 
 
 @router.get("/versions")

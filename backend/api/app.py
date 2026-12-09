@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from backend import __version__
+from backend.api.browser_session import SESSION_COOKIE
 from backend.api.routers import (
     ai,
     auth,
@@ -38,6 +39,7 @@ from backend.container import AppContainer
 from backend.core.cache import MemoryCache
 from backend.core.config import get_settings
 from backend.core.errors import (
+    AuthenticationError,
     BrokerError,
     CapabilityNotSupportedError,
     LockNotAcquiredError,
@@ -46,10 +48,33 @@ from backend.core.errors import (
     ProviderRateLimitError,
 )
 from backend.core.logging import get_logger, redact
+from backend.core.security import decode_access_token
 from backend.execution.runtime import PaperRuntime
 from backend.monitoring import Metrics, init_error_reporting
 
 log = get_logger("backend.api")
+
+
+def _signed_principal(request: Request, container: AppContainer) -> str | None:
+    """The subject of a validly signed, unexpired bearer or session token, if any.
+
+    Only the signature and expiry are checked here (no database access); revocation
+    and roles are enforced by the route dependencies as before.
+    """
+    header = request.headers.get("authorization", "")
+    scheme, _, bearer = header.partition(" ")
+    token = bearer.strip() if scheme.lower() == "bearer" else ""
+    token = token or request.cookies.get(SESSION_COOKIE, "")
+    if not token:
+        return None
+    settings = container.settings
+    try:
+        claims = decode_access_token(
+            token, settings.effective_jwt_secret(), settings.jwt_algorithm, container.clock
+        )
+    except AuthenticationError:
+        return None
+    return f"user:{claims.subject}"
 
 
 def create_app(container: AppContainer | None = None) -> FastAPI:
@@ -105,7 +130,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         if request.url.path not in ("/health", "/ready", "/metrics"):
             c = request.app.state.container
             try:
-                ApiThrottle(c.cache, c.settings).ip(request)
+                ApiThrottle(c.cache, c.settings).ip(request, _signed_principal(request, c))
             except HTTPException as exc:
                 refusal = JSONResponse(
                     status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers

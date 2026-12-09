@@ -334,3 +334,38 @@ def test_security_schema_roundtrip_preserves_users_and_revokes_old_sessions(clie
     command.check(cfg)
     assert client.get("/api/v1/auth/me", headers=headers).status_code == 401
     assert client.get("/api/v1/auth/me", headers=token(client, "trader")).status_code == 200
+
+
+def test_signed_requests_count_per_user_not_per_shared_proxy_address(client, container):
+    """Behind the dashboard proxy every operator shares one client address."""
+    container.settings = container.settings.model_copy(
+        update={"api_requests_per_ip": 3, "api_requests_per_user": 100}
+    )
+    trader, viewer = token(client, "trader"), token(client, "viewer")
+    for _ in range(3):
+        assert client.get("/api/v1/auth/me", headers=trader).status_code == 200
+    assert client.get("/api/v1/auth/me", headers=trader).status_code == 429
+    # Another operator from the same address keeps an independent budget...
+    assert client.get("/api/v1/auth/me", headers=viewer).status_code == 200
+    # ...while unsigned traffic (sign-in attempts) is still limited per address.
+    forged = {"Authorization": "Bearer not-a-signed-token"}
+    for _ in range(3):
+        client.get("/api/v1/auth/me", headers=forged)
+    assert client.get("/api/v1/auth/me", headers=forged).status_code == 429
+
+
+def test_logout_ends_only_this_session(client):
+    first, second = token(client, "trader"), token(client, "trader")
+    assert client.post("/api/v1/auth/logout", headers=first).status_code == 204
+    assert client.get("/api/v1/auth/me", headers=first).status_code == 401
+    assert client.get("/api/v1/auth/me", headers=second).status_code == 200
+
+
+def test_browser_logout_clears_cookies_and_keeps_other_devices_signed_in(client):
+    _browser(client)
+    other = token(client, "trader")
+    csrf = client.cookies[CSRF_COOKIE]
+    assert client.post("/api/v1/auth/logout").status_code == 403  # CSRF still applies
+    assert client.post("/api/v1/auth/logout", headers={CSRF_HEADER: csrf}).status_code == 204
+    assert client.get("/api/v1/auth/session").status_code == 401
+    assert client.get("/api/v1/auth/me", headers=other).status_code == 200

@@ -369,6 +369,7 @@ class PaperAccountReset:
                 if not o.is_final
             }
         )
+        exited: set[str] = set()
         for symbol in symbols:
             self.require_paper()
             positions = self.broker.get_positions()
@@ -449,7 +450,34 @@ class PaperAccountReset:
                     exit_reason="paper_reset",
                 ),
             )
+            exited.add(symbol)
+        if exited:
+            self._await_exits(exited)
         return self.trader._reconcile_account(actor)
+
+    def _await_exits(self, symbols: set[str]) -> None:
+        """Wait for submitted market exits to fill before the final reconciliation.
+
+        A real broker fills asynchronously; reconciling at once would still see the
+        positions and fail a reset that is succeeding. A timeout is not an error here:
+        the final flat check decides, with the same message as before.
+        """
+        timeout = self.trader.config.execution.cancel_confirm_timeout_seconds * 3
+        deadline = time.monotonic() + timeout
+        if self.deadline is not None:
+            deadline = min(deadline, self.deadline)
+        while time.monotonic() < deadline:
+            self.require_paper()
+            held = {p.symbol for p in self.broker.get_positions()} & symbols
+            working = {
+                o.symbol
+                for top in self.broker.list_orders(status="open")
+                for o in top.walk()
+                if not o.is_final and o.symbol in symbols
+            }
+            if not held and not working:
+                return
+            self.trader.sleep(0.5)
 
     def _flat(self, rec: ReconcileResult) -> None:
         if rec.status != "ok" or rec.positions or rec.snapshot is None:

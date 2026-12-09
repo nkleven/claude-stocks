@@ -268,3 +268,40 @@ def test_log_calls_never_overwrite_reserved_record_attributes():
                     if keys & reserved:
                         bad.append(f"{path.name}:{node.lineno} {sorted(keys & reserved)}")
     assert not bad, bad
+
+
+def test_saved_connections_register_only_secret_fields_for_redaction():
+    from backend.core.credentials import PlatformCredentials
+    from backend.core.logging import clear_registered_secrets, redact
+
+    clear_registered_secrets()
+    try:
+        PlatformCredentials._register(
+            {
+                "host": "smtp.example.com",
+                "port": "2525",
+                "security": "starttls",
+                "from": "alerts@example.com",
+                "to": "ops@example.com",
+                "username": "mailer-login",
+                "password": "mailer-password-1",
+            }
+        )
+        PlatformCredentials._register(
+            {
+                "broker": "alpaca",
+                "key_id": "PKTESTKEY1",
+                "secret_key": "s3cr3t-value",
+                "account_id": "PA123456",
+            }
+        )
+        text = redact(
+            "sent 2525 shares via smtp.example.com from alerts@example.com to ops@example.com "
+            "for PA123456 with mailer-login mailer-password-1 PKTESTKEY1 s3cr3t-value"
+        )
+        for public in ("2525", "smtp.example.com", "alerts@example.com", "PA123456"):
+            assert public in text
+        for secret in ("mailer-login", "mailer-password-1", "PKTESTKEY1", "s3cr3t-value"):
+            assert secret not in text
+    finally:
+        clear_registered_secrets()
