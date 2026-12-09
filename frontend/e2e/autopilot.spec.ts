@@ -105,7 +105,15 @@ test("fresh paper setup, approved cycle, explained journal and safe operator con
     await expect(page.getByRole("heading", { name: new RegExp(`^${heading}`) }).first()).toBeVisible();
     await expect(page.getByText("Loading…", { exact: true })).toHaveCount(0);
     await expect(page.locator("main [role=alert]")).toHaveCount(0);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    const overflow = await page.evaluate(() => ({
+      width: document.documentElement.scrollWidth,
+      viewport: window.innerWidth,
+      elements: [...document.querySelectorAll("body *")]
+        .map((element) => ({ tag: element.tagName, className: element.className, right: element.getBoundingClientRect().right }))
+        .filter((element) => element.right > window.innerWidth + 1)
+        .slice(0, 15),
+    }));
+    expect(overflow.width, `${path}: ${JSON.stringify(overflow)}`).toBeLessThanOrEqual(overflow.viewport);
   }
   await page.setViewportSize({ width: 320, height: 568 });
   await page.getByText("More pages", { exact: true }).click();
