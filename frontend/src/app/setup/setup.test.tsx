@@ -2,9 +2,9 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError, post, restoreSession } from "@/lib/api";
-import type { SetupSection, SetupStatus } from "@/lib/setup";
+import { setupStepStates, type SetupSection, type SetupStatus } from "@/lib/setup";
 import SetupPage from "./page";
-import { MfaStep, ReviewStep, StrategyStep } from "./steps";
+import { MfaStep, ProviderStep, ReviewStep, StrategyStep } from "./steps";
 
 vi.mock("@/components/Shell", () => ({
   useSession: () => ({ username: "admin", role: "admin", expiresAt: "2099-01-01T00:00:00Z" }),
@@ -20,7 +20,7 @@ function status(patch: Partial<SetupStatus> = {}): SetupStatus {
     password_change_required: false, mfa_enabled: false, mfa_required: false,
     vault_ready: true, credential_versions: {}, broker: null, connection_saved: false,
     simulator_available: true, paper_run_id: 0, equity: null, active_runs: {},
-    config_sha256: "a".repeat(64), data_routing: { bars: "alpaca" }, providers: [],
+    config_sha256: "a".repeat(64), data_routing: { bars: "alpaca" }, verified_data_routing: {}, providers: [],
     notifications: { enabled: true, email_configured: false, channels: ["log"] },
     ...patch,
   };
@@ -55,6 +55,35 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe("Resumable first-run setup", () => {
+  it("counts saved and skipped checkpoints without treating the viewed step as complete", async () => {
+    const current = status({
+      progress: { mfa: true, broker: false, notifications: true },
+      connection_saved: false,
+    });
+    expect(setupStepStates(current)).toEqual([
+      "complete", "skipped", "pending", "pending", "skipped", "pending", "pending", "pending",
+    ]);
+    vi.mocked(api).mockResolvedValue(current);
+    render(<SetupPage />);
+    const progress = await screen.findByRole("progressbar", { name: "Setup checkpoints completed" });
+    expect(progress.getAttribute("aria-valuenow")).toBe("3");
+    const navigation = screen.getByRole("navigation", { name: "Setup steps" });
+    expect(within(navigation).getByRole("button", { name: /Account security Skipped/ })).toBeDefined();
+    expect(within(navigation).getByRole("button", { name: /Paper account In progress/ }).getAttribute("aria-current")).toBe("step");
+    fireEvent.click(within(navigation).getByRole("button", { name: /Market data/ }));
+    expect(progress.getAttribute("aria-valuenow")).toBe("3");
+    expect(screen.getByRole("heading", { name: "Market data" })).toBeDefined();
+  });
+
+  it("does not mark required MFA or a missing broker as complete", () => {
+    const current = status({
+      mfa_required: true, mfa_enabled: false, connection_saved: false,
+      progress: { mfa: true, broker: false },
+    });
+    expect(setupStepStates(current).slice(1, 3)).toEqual(["pending", "pending"]);
+    expect(setupStepStates({ ...current, completed_at: "2026-01-01T00:00:00Z" })[7]).toBe("complete");
+  });
+
   it("resumes at the first unfinished step and saves an expected-version acknowledgement", async () => {
     vi.mocked(api).mockResolvedValueOnce(status()).mockResolvedValue(status({
       version: 8, progress: { mfa: true },
@@ -181,6 +210,48 @@ describe("Resumable first-run setup", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Send test e-mail" }));
     expect((await screen.findByRole("alert")).textContent).toContain("not delivered");
     expect(screen.queryByText(/Test delivered through/)).toBeNull();
+  });
+
+  it("shows separate routed data sources and updates only the source configured after saving", async () => {
+    function Providers() {
+      const [current, setCurrent] = useState(status({ data_routing: { bars: "alpaca", earnings: null, instruments: null }, verified_data_routing: { bars: "alpaca" } }));
+      return <ProviderStep {...props(current)} reload={async () => {
+        const updated = { ...current, data_routing: { ...current.data_routing, earnings: "finnhub" }, verified_data_routing: { ...current.verified_data_routing, earnings: "finnhub" } };
+        setCurrent(updated); return updated;
+      }} />;
+    }
+    render(<Providers />);
+    const prices = screen.getByRole("region", { name: "Price history (required)" });
+    const earnings = screen.getByRole("region", { name: "Earnings (optional)" });
+    const company = screen.getByRole("region", { name: "Company information (optional)" });
+    expect(prices.className).toContain("setup-provider-configured");
+    expect(within(prices).getByText("Verified: alpaca")).toBeDefined();
+    expect(within(earnings).getByText("Not configured")).toBeDefined();
+    expect(company.className).not.toContain("setup-provider-configured");
+    expect(within(prices).getByRole("link", { name: "Create an account with Alpaca" })).toHaveProperty("href", "https://app.alpaca.markets/signup");
+    expect(within(earnings).getByRole("link", { name: "Create an account with Finnhub" })).toHaveProperty("href", "https://finnhub.io/register");
+    expect(within(company).getByRole("link", { name: "Create an account with Polygon" })).toHaveProperty("href", "https://polygon.io/dashboard/signup");
+    fireEvent.change(within(earnings).getByLabelText("Finnhub API key"), { target: { value: "test-key" } });
+    fireEvent.click(within(earnings).getByRole("button", { name: "Test and save Finnhub keys" }));
+    await waitFor(() => expect(within(earnings).getByText("Verified: finnhub")).toBeDefined());
+    expect(earnings.className).toContain("setup-provider-configured");
+    expect(company.className).not.toContain("setup-provider-configured");
+    expect(post).toHaveBeenCalledWith("/api/v1/setup/providers/finnhub", expect.objectContaining({ api_key: "test-key", expected_version: 0 }));
+    expect((within(earnings).getByLabelText("Finnhub API key") as HTMLInputElement).value).toBe("");
+    expect(screen.getByRole("status").textContent).toContain("passed an online data-access test");
+  });
+
+  it("does not mark a provider configured when saving fails", async () => {
+    vi.mocked(post).mockRejectedValue(new Error("Save failed"));
+    const act = vi.fn(async (task: () => Promise<void>) => { try { await task(); } catch { /* parent displays errors */ } });
+    render(<ProviderStep {...props(status({ data_routing: { bars: null, earnings: null, instruments: "polygon" } }))} act={act} />);
+    fireEvent.change(screen.getByLabelText("Polygon API key"), { target: { value: "test-key" } });
+    fireEvent.click(screen.getByRole("button", { name: "Test and save Polygon keys" }));
+    await waitFor(() => expect(post).toHaveBeenCalled());
+    const company = screen.getByRole("region", { name: "Company information (optional)" });
+    expect(company.className).not.toContain("setup-provider-configured");
+    expect(within(company).getByText("Configured but not verified: polygon")).toBeDefined();
+    expect(screen.getByRole("button", { name: "Continue with configured data sources" })).toHaveProperty("disabled", true);
   });
 
   it("shows recovery codes only in memory and requires a save acknowledgement", async () => {

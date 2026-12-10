@@ -61,12 +61,17 @@ def saved_paper_settings(defaults: Settings, snapshot: CredentialSnapshot) -> Se
         credential_name = f"provider.{name}"
         if credential_name in versions:
             entry = saved.get(credential_name)
-            if entry is not None and set(entry) != {"api_key"}:
+            if entry is not None and set(entry) not in (
+                {"api_key"}, {"api_key", "verified_capability", "verification_context"}
+            ):
                 raise ConfigurationError(f"Saved {name} connection is invalid. Reconnect in Setup.")
             values[field] = SecretStr(entry["api_key"]) if entry else None
     if "provider.alpaca" in versions:
         entry = saved.get("provider.alpaca")
-        if entry is not None and set(entry) != {"key_id", "secret_key"}:
+        if entry is not None and set(entry) not in (
+            {"key_id", "secret_key"},
+            {"key_id", "secret_key", "verified_capability", "verification_context"},
+        ):
             raise ConfigurationError("Saved Alpaca data connection is invalid. Reconnect in Setup.")
         values["alpaca_api_key_id"] = SecretStr(entry["key_id"]) if entry else None
         values["alpaca_api_secret_key"] = SecretStr(entry["secret_key"]) if entry else None

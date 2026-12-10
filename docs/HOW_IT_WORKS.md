@@ -77,6 +77,13 @@ this page.
 | 7 | Strategies | yes (at least one) | a choice | enables strategies; shows each one's published historical evidence |
 | 8 | Review and start | yes | nothing | reconciles the paper account once more, then requests **running** |
 
+Market data shows price history, earnings, and company information separately.
+Keys entered here are tested online against the relevant data endpoint before
+being saved. Green means the routed provider passed that test with its current
+saved keys. Previously saved or externally configured keys are not marked green
+until tested here. A successful test does not guarantee future access or access
+to every endpoint in the subscription.
+
 Every change shows a before/after diff and is recorded in the audit log with
 a reason. Alpaca *live* keys are never collected by the wizard. Live trading has
 a separate, deliberately difficult gate (see [SETUP.md](SETUP.md)).

@@ -212,31 +212,53 @@ export function BrokerStep({ status, act, next, reload, reason = SETUP_REASON, s
 }
 
 export function ProviderStep({ status, act, done, reload, reason = SETUP_REASON, standalone = false }: Props) {
-  const [provider, setProvider] = useState("alpaca");
   const [message, setMessage] = useState<string>();
   const savedExtraProviders = status.providers.some((provider) => (status.credential_versions[`provider.${provider.name}`] ?? 0) > 0);
-  return <div className="stack">
-    <p>Alpaca paper keys normally include market prices. Optional providers add earnings dates, company information and news. Saved keys are not proof that your subscription permits every capability.</p>
-    <p>Price history: <strong>{status.data_routing.bars ?? "not configured"}</strong>. Earnings: {status.data_routing.earnings ?? "not configured"}. Company information: {status.data_routing.instruments ?? "not configured"}.</p>
-    <form className="stack" onSubmit={(e) => {
-      const { get, form } = values(e);
-      void act(async () => {
-        await post(`/api/v1/setup/providers/${provider}`, {
-          expected_version: status.credential_versions[`provider.${provider}`] ?? 0,
-          reason,
-          ...(provider === "alpaca" ? { key_id: get("key_id"), secret_key: get("secret_key") } : { api_key: get("api_key") }),
-        });
-        form.reset(); await reload(); setMessage("Provider keys are encrypted and saved. They have not been tested online; ingestion records any access or subscription errors.");
+  const sources = [
+    { capability: "bars", title: "Price history", provider: "alpaca", providerName: "Alpaca", url: "https://app.alpaca.markets/signup", required: true },
+    { capability: "earnings", title: "Earnings", provider: "finnhub", providerName: "Finnhub", url: "https://finnhub.io/register", required: false },
+    { capability: "instruments", title: "Company information", provider: "polygon", providerName: "Polygon", url: "https://polygon.io/dashboard/signup", required: false },
+  ] as const;
+
+  function saveProvider(e: FormEvent<HTMLFormElement>, provider: string, providerName: string) {
+    const { get, form } = values(e);
+    void act(async () => {
+      setMessage(undefined);
+      await post(`/api/v1/setup/providers/${provider}`, {
+        expected_version: status.credential_versions[`provider.${provider}`] ?? 0,
+        reason,
+        ...(provider === "alpaca" ? { key_id: get("key_id"), secret_key: get("secret_key") } : { api_key: get("api_key") }),
       });
-    }}>
-      <label className="setup-field">Optional provider<select value={provider} onChange={(e) => { setProvider(e.target.value); setMessage(undefined); }}>
-        <option value="alpaca">Alpaca market data</option><option value="finnhub">Finnhub: earnings and news</option>
-        <option value="polygon">Polygon: company information</option><option value="alpha_vantage">Alpha Vantage: economic data</option>
-      </select></label>
-      {provider === "alpaca" ? <><Field label="Alpaca data key ID" name="key_id" autoComplete="off" /><Field label="Alpaca data secret key" name="secret_key" type="password" autoComplete="off" /></> :
-        <Field label="Provider API key" name="api_key" type="password" autoComplete="off" />}
-      <Continue disabled={!status.vault_ready}>Save encrypted provider keys</Continue>
-    </form>
+      form.reset();
+      await reload();
+      setMessage(`${providerName} keys passed an online data-access test and were saved encrypted.`);
+    });
+  }
+
+  return <div className="stack">
+    <p>Alpaca paper keys normally include market prices. Earnings and company information are optional. Keys are tested against the provider before saving. Previously saved or externally configured keys must be entered again to verify them here.</p>
+    {sources.map(({ capability, title, provider, providerName, url, required }) => {
+      const configured = status.data_routing[capability];
+      const verified = configured && status.verified_data_routing?.[capability] === configured;
+      return <section key={capability} className={`setup-provider${verified ? " setup-provider-configured" : ""}`} aria-labelledby={`provider-${capability}`}>
+        <h3 id={`provider-${capability}`}>{title} {required ? "(required)" : "(optional)"}</h3>
+        <p><strong>{verified ? `Verified: ${configured}` : configured ? `Configured but not verified: ${configured}` : "Not configured"}</strong></p>
+        <p><a href={url} target="_blank" rel="noreferrer">Create an account with {providerName}</a></p>
+        <form className="stack" onSubmit={(e) => saveProvider(e, provider, providerName)}>
+          {provider === "alpaca" ? <><Field label="Alpaca data key ID" name="key_id" autoComplete="off" /><Field label="Alpaca data secret key" name="secret_key" type="password" autoComplete="off" /></> :
+            <Field label={`${providerName} API key`} name="api_key" type="password" autoComplete="off" />}
+          <Continue disabled={!status.vault_ready}>Test and save {providerName} keys</Continue>
+        </form>
+      </section>;
+    })}
+    <details>
+      <summary>Optional economic data (Alpha Vantage)</summary>
+      <p><a href="https://www.alphavantage.co/support/#api-key" target="_blank" rel="noreferrer">Get an Alpha Vantage API key</a></p>
+      <form className="stack" onSubmit={(e) => saveProvider(e, "alpha_vantage", "Alpha Vantage")}>
+        <Field label="Alpha Vantage API key" name="api_key" type="password" autoComplete="off" />
+        <Continue disabled={!status.vault_ready}>Test and save Alpha Vantage keys</Continue>
+      </form>
+    </details>
     {message && <p role="status">{message}</p>}
     {!standalone && <button className="primary" disabled={!status.data_routing.bars} onClick={() => { void act(() => done("providers", !savedExtraProviders)); }}>Continue with configured data sources</button>}
     {!status.data_routing.bars && <p className="error">Price history is required. Connect Alpaca paper keys or an Alpaca data key before continuing.</p>}

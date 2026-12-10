@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import select
 
 from backend.container import AppContainer
+from backend.core.credentials import PlatformCredentials
 from backend.core.enums import Capability, Role, TradingMode
 from backend.core.errors import LockNotAcquiredError, RiskControlStateError
 from backend.core.logging import redact
@@ -15,6 +16,7 @@ from backend.core.setup import SECTIONS, SetupProgressService
 from backend.database.models import AccountSnapshot, PaperRun, PlatformSecret, SetupState
 from backend.database.repositories.paper_runs import active_run_id, pending_reset
 from backend.database.repositories.system import AuditRepository, UserRepository
+from backend.execution.provider_validation import VERIFIED_CAPABILITIES, provider_context
 from backend.settings import PaperSettings
 
 
@@ -25,6 +27,24 @@ class PaperSetupReview:
     def status(self, actor: str) -> dict[str, Any]:
         c = self.c
         progress = SetupProgressService(c.db, c.clock, c.settings.trading_mode.value).status()
+        routing = c.registry.routing_table()
+        active_versions = dict(c.credential_versions)
+        verified_routing = {}
+        if c.vault.persistent:
+            credentials = PlatformCredentials(c.db, c.vault, c.clock, "paper")
+            for name, capability in VERIFIED_CAPABILITIES.items():
+                credential_name = f"provider.{name}"
+                if routing.get(capability) != name or credential_name not in active_versions:
+                    continue
+                entry = credentials.read(credential_name)
+                if (
+                    entry is not None
+                    and active_versions[credential_name] == entry.version
+                    and entry.values.get("verified_capability") == capability
+                    and entry.values.get("verification_context")
+                    == provider_context(name, c.settings)
+                ):
+                    verified_routing[capability] = name
         with c.db.session() as s:
             user = UserRepository(s).get(actor)
             if user is None:
@@ -68,7 +88,8 @@ class PaperSetupReview:
                 "equity": snapshot.equity if snapshot is not None else None,
                 "active_runs": runs,
                 "config_sha256": c.trading.sha256,
-                "data_routing": c.registry.routing_table(),
+                "data_routing": routing,
+                "verified_data_routing": verified_routing,
                 "providers": c.registry.status(),
                 "notifications": c.notifications.status(),
             }
