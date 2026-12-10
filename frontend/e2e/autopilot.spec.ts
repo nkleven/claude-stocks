@@ -42,6 +42,11 @@ test("fresh paper setup, approved cycle, explained journal and safe operator con
   await page.getByRole("button", { name: "Start autopilot", exact: true }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.getByRole("heading", { name: "Autopilot", exact: true })).toBeVisible();
+  for (const width of [1280, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `Autopilot ${width}px`).toBe(true);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
 
   const cycle = () => page.evaluate(async () => {
     const csrf = document.cookie.split("; ").find((cookie) => cookie.startsWith("__Host-ats_csrf="))?.split("=")[1];
@@ -123,6 +128,17 @@ test("fresh paper setup, approved cycle, explained journal and safe operator con
         .slice(0, 15),
     }));
     expect(overflow.width, `${path}: ${JSON.stringify(overflow)}`).toBeLessThanOrEqual(overflow.viewport);
+    if (path === "/users" || path === "/config") {
+      for (const theme of ["dark", "light"]) {
+        await page.getByRole("combobox", { name: "Color theme" }).selectOption(theme);
+        for (const width of [1280, 320]) {
+          await page.setViewportSize({ width, height: 800 });
+          await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+          expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${theme} ${width}px ${path}`).toBe(true);
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 900 });
+    }
   }
   await page.setViewportSize({ width: 320, height: 568 });
   await page.getByText("More pages", { exact: true }).click();
@@ -147,6 +163,19 @@ test("fresh paper setup, approved cycle, explained journal and safe operator con
   const reset = page.getByRole("dialog", { name: "Turn kill switch off" });
   await expect(reset.getByRole("button", { name: "Confirm action" })).toBeDisabled();
   await reset.getByRole("button", { name: "Cancel" }).click();
+  for (const theme of ["dark", "light"]) {
+    await page.getByRole("combobox", { name: "Color theme" }).selectOption(theme);
+    for (const width of [1280, 320]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.getByRole("button", { name: "Turn kill switch off", exact: true }).click();
+      await expect(reset).toBeVisible();
+      expect(await reset.evaluate((dialog) => {
+        const box = dialog.getBoundingClientRect();
+        return box.left >= 0 && box.right <= innerWidth;
+      }), `${theme} ${width}px dialog`).toBe(true);
+      await reset.getByRole("button", { name: "Cancel" }).click();
+    }
+  }
   const cookies = await context.cookies();
   expect(cookies.find((cookie) => cookie.name === "__Host-ats_session")).toMatchObject({ httpOnly: true, secure: true, sameSite: "Strict" });
   expect(await page.evaluate(() => Object.keys(localStorage))).toEqual(["ats_theme"]);

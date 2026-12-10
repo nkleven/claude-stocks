@@ -111,9 +111,15 @@ export function Shell({ children }: { children: ReactNode }) {
 
   return (
     <SessionContext.Provider value={session}>
+      <a href="#main-content" className="skip-link">Skip to content</a>
       <header className="topbar">
         <div className="topbar-inner">
-          <Link href="/" className="brand">ATS</Link>
+          <Link href="/" className="brand" aria-label="Claude Stocks home">
+            <span className="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 32 32" fill="none"><path d="M5 23 12 16l5 4L27 8M21 8h6v6" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
+            </span>
+            <span>CLAUDE STOCKS<small>TRADING WORKSPACE</small></span>
+          </Link>
           <nav className="nav" aria-label="Main">
             {NAV.map(([href, label]) => (
               <Link key={href} href={href} className={path === href ? "active" : undefined}
@@ -121,7 +127,7 @@ export function Shell({ children }: { children: ReactNode }) {
                 {label}
               </Link>
             ))}
-            <details className="nav-more"><summary>More pages</summary><div className="nav-menu">
+            <details className={`nav-more${[...MORE.map(([href]) => href), "/connections", "/users", "/audit"].includes(path) ? " current" : ""}`}><summary>More pages</summary><div className="nav-menu">
               {[...MORE, ...(isAdmin(session.role) ? [["/connections", "Connections"], ["/users", "Users"], ["/audit", "Audit log"]] : [])].map(([href, label]) => (
                 <Link key={href} href={href} aria-current={path === href ? "page" : undefined} onClick={(event) => {
                   const details = event.currentTarget.closest("details"); if (details) details.open = false;
@@ -150,7 +156,7 @@ export function Shell({ children }: { children: ReactNode }) {
           </div>
         </div>
       </header>
-      <main>{error && <p className="error" role="alert">{error}</p>}<SetupGate role={session.role}>{children}</SetupGate></main>
+      <main id="main-content" tabIndex={-1}>{error && <p className="error" role="alert">{error}</p>}<SetupGate role={session.role}>{children}</SetupGate></main>
       <footer>
         Paper results use simulated fills and do not predict live results. Model outputs are
         estimates, not certainties. Nothing on this dashboard is investment advice or a promise of
