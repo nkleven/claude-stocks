@@ -1,6 +1,7 @@
 # Optional build-time package mirrors, for networks that block pypi.org,
 # files.pythonhosted.org or registry.npmjs.org. Use with docker-compose.yml and set
-# PIP_INDEX_URL and NPM_CONFIG_REGISTRY (for example in the shell) before building.
+# PIP_INDEX_URL (for example in the shell) before building. NPM_CONFIG_REGISTRY
+# is optional and defaults to the public npm registry.
 x-pip-mirror: &pip-mirror
   build:
     args:
@@ -13,4 +14,4 @@ services:
   frontend:
     build:
       args:
-        NPM_CONFIG_REGISTRY: ${NPM_CONFIG_REGISTRY:?set NPM_CONFIG_REGISTRY to your npm mirror}
+        NPM_CONFIG_REGISTRY: ${NPM_CONFIG_REGISTRY:-https://registry.npmjs.org/}
