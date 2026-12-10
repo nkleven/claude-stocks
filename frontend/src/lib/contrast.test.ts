@@ -12,7 +12,7 @@ it("keeps normal and status text at WCAG AA contrast in both token palettes", ()
   expect(blocks.length).toBeGreaterThanOrEqual(2);
   for (const [, block] of blocks) {
     const colors = Object.fromEntries([...block.matchAll(/--([\w-]+):\s*#([\da-f]{6})/g)].map(([, name, hex]) => [name, luminance(hex)]));
-    for (const [fg, bg] of [["text-primary", "surface-1"], ["text-secondary", "bg"], ["accent", "surface-1"], ["good", "good-bg"], ["warning", "warning-bg"], ["critical", "critical-bg"], ["on-accent", "accent"], ["on-critical", "critical"]]) {
+    for (const [fg, bg] of [["text-primary", "surface-1"], ["text-primary", "surface-2"], ["text-secondary", "bg"], ["text-secondary", "surface-1"], ["text-secondary", "surface-2"], ["accent", "surface-1"], ["good", "good-bg"], ["warning", "warning-bg"], ["critical", "critical-bg"], ["on-accent", "accent"], ["on-critical", "critical"]]) {
       expect((Math.max(colors[fg], colors[bg]) + 0.05) / (Math.min(colors[fg], colors[bg]) + 0.05), `${fg} on ${bg}`).toBeGreaterThanOrEqual(4.5);
     }
   }
