@@ -11,6 +11,8 @@ x-backend: &backend
   build:
     context: ..
     dockerfile: docker/Dockerfile
+    args:
+      PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple/}
   image: ai-trading-system-backend:latest
   env_file:
     # Settings and secrets for the containers. Override with ATS_ENV_FILE=/abs/path/to/file.
@@ -102,6 +104,7 @@ services:
       dockerfile: docker/frontend.Dockerfile
       args:
         BACKEND_URL: http://api:8000
+        NPM_CONFIG_REGISTRY: ${NPM_CONFIG_REGISTRY:-https://registry.npmjs.org/}
     image: ai-trading-system-frontend:latest
     ports:
       - "127.0.0.1:3000:3000"   # the dashboard; localhost only, like the API

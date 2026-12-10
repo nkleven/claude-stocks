@@ -58,26 +58,38 @@ is using. Without your approval nothing is closed.
 
 ### Package downloads fail during Docker builds
 
-If `pip wheel` or `npm ci` fails with `SSLV3_ALERT_HANDSHAKE_FAILURE`, your
-network is rejecting TLS connections to `files.pythonhosted.org` or
-`registry.npmjs.org` (check with `curl.exe -v https://files.pythonhosted.org/`
-from the host). It is not a database or application error. If a package mirror
-is configured for the host (`pip config list`, `npm config get registry`),
-Docker builds do not inherit it; use the optional overlay:
+If `pip wheel` or `npm ci` fails with `SSLV3_ALERT_HANDSHAKE_FAILURE`, the TLS
+handshake to the download server failed. This is not a database or application
+error. In particular, access to `pypi.org` does not prove that downloads from
+`files.pythonhosted.org` work. Test the failing URL with `curl.exe -I` from
+Windows and from the build network to help isolate firewall/proxy restrictions.
+Allow the download host through your network controls, or use an approved
+package mirror. Docker builds do not inherit the host's package-manager
+configuration (`pip config list`, `npm config get registry`). The base Compose
+file passes these registry settings into the builds:
 
 ```powershell
 $env:PIP_INDEX_URL = 'https://mirror.example/pypi/simple/'
-$env:NPM_CONFIG_REGISTRY = 'https://mirror.example/npm/'
-docker compose --env-file .env -f docker\docker-compose.yml -f docker\docker-compose.mirror.yml up -d --build
+# Optional, only if npm downloads also require a mirror:
+# $env:NPM_CONFIG_REGISTRY = 'https://mirror.example/npm/'
+docker compose --env-file .env -f docker\docker-compose.yml up -d --build
 ```
 
-The mirror must carry the versions pinned in `frontend/package-lock.json`. If
+Replace the example URL with your approved mirror. Set `PIP_INDEX_URL` and,
+if needed, `NPM_CONFIG_REGISTRY` in the repository-root `.env` to reuse them
+across terminals. Unset or empty settings default to the public registries.
+The optional `docker/docker-compose.mirror.yml` overlay remains supported;
+it requires an explicit `PIP_INDEX_URL`.
+
+An npm mirror must carry the versions pinned in `frontend/package-lock.json`. If
 `npm ci` reports `404 ... is not in this registry`, the mirror has not synced
 that release yet: retry later, or start the backend without the dashboard with
-`up -d --build api worker`. Behind a TLS-intercepting proxy, pass its CA bundle
-as a build secret instead (`docker build --secret id=pip_ca,src=/path/to/ca.crt
+`up -d --build api worker`. If the error instead reports certificate verification
+failure behind a TLS-intercepting proxy, pass its CA bundle as a build secret
+(`docker build --secret id=pip_ca,src=/path/to/ca.crt
 -f docker/Dockerfile .`; `npm_ca` for `docker/frontend.Dockerfile`). Do not
 disable TLS verification.
+
 ## Option B: local development
 
 ```bash
