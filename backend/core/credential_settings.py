@@ -62,7 +62,8 @@ def saved_paper_settings(defaults: Settings, snapshot: CredentialSnapshot) -> Se
         if credential_name in versions:
             entry = saved.get(credential_name)
             if entry is not None and set(entry) not in (
-                {"api_key"}, {"api_key", "verified_capability", "verification_context"}
+                {"api_key"},
+                {"api_key", "verified_capability", "verification_context"},
             ):
                 raise ConfigurationError(f"Saved {name} connection is invalid. Reconnect in Setup.")
             values[field] = SecretStr(entry["api_key"]) if entry else None
