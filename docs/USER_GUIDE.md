@@ -145,8 +145,10 @@ password.
 - Sessions also expire after a set time (`ACCESS_TOKEN_MINUTES`, 60 minutes by
   default). When yours expires, the next request sends you back to the sign-in
   page.
-- **Sign out** in the header ends all of your signed-in sessions now. If the
-  server cannot be reached, an error is shown rather than claiming sign-out.
+- **Sign out** in the header ends this browser's session; other devices stay
+  signed in. **Account security → Sign out everywhere** ends every session and
+  revokes every API token issued to you. If the server cannot be reached, an
+  error is shown rather than claiming sign-out.
 - **Account security** in the header changes your own password, enrolls MFA
   and replaces recovery codes after a fresh password/authenticator check.
 

@@ -85,7 +85,7 @@ for verified setup; it never replaces missing Alpaca credentials with a simulato
 Other accounts with a required password change still use **Choose a new password**.
 The API answers protected requests except
 `POST /api/v1/auth/password`, `GET /api/v1/auth/me`, `GET /api/v1/auth/session` and
-`POST /api/v1/auth/logout-all` and read-only `GET /api/v1/setup`
+`POST /api/v1/auth/logout`, `POST /api/v1/auth/logout-all` and read-only `GET /api/v1/setup`
 with 403 `password_change_required` until it is
 changed. The new password follows the usual rules (below) and can never be the
 default again; changing it signs out every other session of the account.
@@ -194,7 +194,11 @@ step, with upgrades, restores and incident procedures: [RUNBOOKS.md](RUNBOOKS.md
   the header, a client can choose its own address and evade the per-address
   limit (the per-username limit and the account lock still apply).
 * API-wide quotas: `API_REQUESTS_PER_IP` (600) and `API_REQUESTS_PER_USER` (300)
-  per `API_RATE_WINDOW_SECONDS` (60), including read-only requests. Health,
+  per `API_RATE_WINDOW_SECONDS` (60), including read-only requests. A request with
+  a validly signed, unexpired token counts the first quota against its user, not
+  its address, because browser traffic reaches the API through the dashboard's
+  proxy and every operator can share one address; unsigned requests (sign-in)
+  still count per address. Health,
   readiness and token-protected metrics are excluded. Redis counters are atomic
   and shared. On cache outage, logged, stricter **per-process aggregate** budgets
   replace shared counters (`X-RateLimit-Backend: degraded-local`); they are not

@@ -173,3 +173,62 @@ def test_settings_writes_refuse_live_and_reads_do_not_apply_paper_overlay(settin
     with pytest.raises(ConfigurationError, match="paper-only"):
         live.rollback(0, 1, "admin", "Must not roll live settings")
     assert len(service.history()) == 1
+
+
+def _with_autopilot(loaded, **values):
+    config = loaded.config.model_copy(
+        update={"autopilot": loaded.config.autopilot.model_copy(update=values)}
+    )
+    return loaded.model_copy(update={"config": config})
+
+
+@pytest.mark.parametrize(
+    ("base", "patch", "message"),
+    [
+        (
+            {"auto_clear_daily_loss_halt": False},
+            {"auto_clear_daily_loss_halt": True},
+            "daily-loss halt clearing",
+        ),
+        (
+            {"auto_disable_strategy": True},
+            {"auto_disable_strategy": False},
+            "strategy benching",
+        ),
+    ],
+)
+def test_safety_switches_cannot_be_loosened_past_the_installation_config(
+    db, loaded, clock, base, patch, message
+):
+    service = PaperSettings(db, _with_autopilot(loaded, **base), clock, "paper")
+    with pytest.raises(ConfigurationError, match=message):
+        service.save({"autopilot": patch}, 0, "admin", "Attempted safety loosening")
+    assert service.history() == []
+
+
+def test_safety_switches_can_still_be_tightened(settings_service):
+    service = settings_service
+    assert service.base.config.autopilot.auto_clear_daily_loss_halt is True
+    assert service.base.config.autopilot.auto_disable_strategy is False
+    service.save(
+        {"autopilot": {"auto_clear_daily_loss_halt": False, "auto_disable_strategy": True}},
+        0,
+        "admin",
+        "Require review of daily-loss halts and bench weak strategies",
+    )
+    auto = service.effective().config.autopilot
+    assert auto.auto_clear_daily_loss_halt is False and auto.auto_disable_strategy is True
+
+
+def test_inspect_reports_an_overlay_that_no_longer_validates(db, loaded, clock):
+    service = PaperSettings(db, loaded, clock, "paper")
+    service.save({"risk": {"max_risk_per_trade_pct": 0.004}}, 0, "admin", "Less risk per trade")
+    tightened = loaded.config.model_copy(
+        update={"risk": loaded.config.risk.model_copy(update={"max_risk_per_trade_pct": 0.003})}
+    )
+    stricter = PaperSettings(db, loaded.model_copy(update={"config": tightened}), clock, "paper")
+    state = stricter.inspect()
+    assert "installation ceiling" in state["overlay_error"]
+    assert state["config"]["risk"]["max_risk_per_trade_pct"] == 0.003  # the base applies
+    rollback = stricter.rollback(0, 1, "admin", "Return to the installation defaults")
+    assert rollback["version"] == 2 and stricter.inspect()["overlay_error"] is None

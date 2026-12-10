@@ -270,6 +270,9 @@ def test_a_cycle_through_the_api(sim):
     assert full["account"]["account_id"].startswith("****") and "discrepancies" in full
     runs = client.get(f"{T}/worker-runs?kind=trading_cycle", headers=viewer).json()
     assert len(runs) == 2 and all(r["triggered_by"] == "trader" for r in runs)
+    # Every worker job kind can be filtered, including weekly model maintenance.
+    maintenance = client.get(f"{T}/worker-runs?kind=model_maintenance", headers=viewer)
+    assert maintenance.status_code == 200 and maintenance.json() == []
 
 
 def test_daily_reports(sim):

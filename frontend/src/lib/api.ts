@@ -57,7 +57,14 @@ export async function restoreSession(): Promise<Session> {
   return store(await api<SessionBody>("/api/v1/auth/session"));
 }
 
+/** Sign out of this browser only. */
 export async function logout(): Promise<void> {
+  await post("/api/v1/auth/logout");
+  clearSession();
+}
+
+/** Revoke every session and bearer token this user holds, on every device. */
+export async function logoutEverywhere(): Promise<void> {
   await post("/api/v1/auth/logout-all");
   clearSession();
 }
