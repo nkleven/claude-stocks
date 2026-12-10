@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { EquityChart } from "@/components/EquityChart";
+import { FirstSession } from "@/components/FirstSession";
 import { useSession } from "@/components/Shell";
 import { Badge, Loading, Panel, StatusBadge, Tile } from "@/components/ui";
 import { canTrade, post } from "@/lib/api";
@@ -84,6 +85,7 @@ export default function Overview() {
       {error && <p className="error" role="alert">{error} <Link href="/risk">Review risk controls</Link> before retrying.</p>}
       {message && <p role="status">{message}</p>}
     </section>
+    {status && <FirstSession status={status} />}
     <div className="grid tiles">
       <Tile label="Equity" value={money(account?.equity)} sub={account ? `As of ${dateTime(account.as_of)}` : "Appears after the first verified account check"} />
       <Tile label="Today's P&L" value={money(account?.today_pnl)} sub="Equity change from the stored daily reference" />

@@ -1,3 +1,5 @@
+import { ApiError } from "@/lib/api";
+
 export type SetupSection = "mfa" | "broker" | "providers" | "notifications" | "risk" | "strategies";
 
 export interface SetupStatus {
@@ -29,6 +31,21 @@ export const SETUP_STEPS = [
 ] as const;
 export const SETUP_SECTIONS: SetupSection[] = ["mfa", "broker", "providers", "notifications", "risk", "strategies"];
 export const SETUP_REASON = "Review and confirm this first-run paper configuration.";
+
+/** What a paper account holds when setup refuses it, as shown for approval to close it. */
+export interface NotFlatAccount {
+  positions: { symbol: string; qty: number }[];
+  position_count: number;
+  open_orders: number;
+  state_digest: string;
+}
+
+/** The account summary from a "paper account is not flat" refusal, if that is what `error` is. */
+export function notFlatAccount(error: unknown): NotFlatAccount | undefined {
+  if (!(error instanceof ApiError) || error.status !== 409) return undefined;
+  const detail = (error.body as { detail?: { code?: unknown; account?: NotFlatAccount } } | null)?.detail;
+  return detail && typeof detail === "object" && detail.code === "paper_account_not_flat" ? detail.account : undefined;
+}
 
 export function firstIncomplete(status: SetupStatus): number {
   if (status.password_change_required) return 0;

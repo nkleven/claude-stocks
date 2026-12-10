@@ -48,10 +48,14 @@ No market data is bundled. Connect providers in the setup wizard with your own A
 ## Quick start
 
 ```bash
-cp .env.example .env    # set POSTGRES_PASSWORD, JWT_SECRET, MODEL_SIGNING_KEY, CREDENTIAL_ENCRYPTION_KEYS
+python3 scripts/init_env.py   # creates .env with generated host secrets, including the vault key
 docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 open http://127.0.0.1:3000          # dashboard (API docs: http://127.0.0.1:8000/docs)
 ```
+
+New here? [How it works](docs/HOW_IT_WORKS.md) explains the site flow, the
+worker's day and where AI is (and is not) used. In short, picks and orders are
+rule-based, and model forecasts are advisory only.
 
 Sign in as `admin` / `ChangeMe-Admin-1!`. The resumable **/setup** wizard walks
 through a new password, optional MFA with recovery codes, an Alpaca **paper**
@@ -66,7 +70,10 @@ The **paper worker starts by default**, with a private liveness probe and
 `restart: unless-stopped`; no Compose profile is needed. The example environment
 uses the simulated broker. Choose and verify Alpaca paper keys in the wizard;
 the worker adopts saved connections without a restart. Missing keys leave it
-healthy and waiting, never silently using simulation. Incomplete setup blocks
+healthy and waiting, never silently using simulation. If the latest session's price
+history is missing when it starts (a new install, or setup finished on a weekend or
+before the open), it downloads it and runs the scan right away, so the next
+session can trade on paper. Home shows a first-session checklist until then. Incomplete setup blocks
 entries, not protective exits. Stored, fresh market data is still required;
 starting the worker is not evidence of profitability.
 After each session, **Reports** explains its trades, risk decisions, benchmark
@@ -138,6 +145,7 @@ Local development, configuration, the live-trading gate, API overview and operat
 
 ## Documentation
 
+* [How it works](docs/HOW_IT_WORKS.md) — start here: site flow, setup wizard, key storage, the worker's day, where AI is used
 * [Architecture](docs/ARCHITECTURE.md) — principles, components, data flows, security model
 * [Roadmap](docs/ROADMAP.md) — phases, acceptance criteria, status and phase reports
 * [Risk engine](docs/RISK_ENGINE.md) — every check, sizing, kill switch, halts, approvals
@@ -185,7 +193,7 @@ backend/
   cli.py       `trading` operator CLI
 config/        trading.yaml (rules; no secrets)
 docker/        Dockerfiles, docker-compose.yml (+ .prod.yml: TLS, hardening, monitoring, backups)
-scripts/       backup.sh, restore.sh, loadtest.py
+scripts/       init_env.py (first-run secrets), backup.sh, restore.sh, loadtest.py
 frontend/      Next.js + TypeScript dashboard
 docs/          architecture, roadmap, risks, providers, strategies, backtesting, risk engine, ML, setup
 tests/         unit, integration, api

@@ -198,6 +198,15 @@ human-approved baseline and progress reset commit together. Ordinary
 reconciliation rejects an unexpected verified account before recording its
 equity. Lease ownership is context-local so an overlapping request cannot
 borrow another request's lock after losing its own.
+`execution/paper_flatten.py` is the one exception to "setup never trades": only
+after the administrator types a separate confirmation, it cancels a *new* Alpaca
+paper account's orders and closes its positions through the paper endpoint
+(`AlpacaBroker.liquidate_paper_account`, the sole caller, refused for anything
+but the paper URL). The approval is bound to a digest of the exact positions
+and orders that were shown, requires an open market, refuses the account an
+active paper run uses (use the paper reset flow, which keeps the journal
+consistent), and is audited before and after. Architecture tests pin its single
+caller and its lack of risk or gateway access.
 
 Authenticated `/api/v1/setup` routes expose non-secret resumable progress and
 admin-only paper mutations. `execution/setup_review.py` checks the real user,

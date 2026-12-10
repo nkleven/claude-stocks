@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, ApiError, canTrade, changePassword, clearSession, getSession, isAdmin, login, post, restoreSession } from "./api";
+import { api, canTrade, changePassword, clearSession, getSession, isAdmin, login, post, restoreSession } from "./api";
 
 const future = new Date(Date.now() + 3600_000).toISOString();
 
@@ -39,7 +39,7 @@ describe("api client", () => {
     const signedOut = vi.fn();
     window.addEventListener("ats:signed-out", signedOut);
     vi.stubGlobal("fetch", reply(401, { detail: "token expired" }));
-    await expect(api("/x")).rejects.toEqual(new ApiError(401, "token expired"));
+    await expect(api("/x")).rejects.toMatchObject({ status: 401, message: "token expired" });
     expect(getSession()).toBeNull();
     expect(signedOut).toHaveBeenCalled();
   });
@@ -73,7 +73,7 @@ describe("api client", () => {
     const required = vi.fn();
     window.addEventListener("ats:password-change-required", required);
     vi.stubGlobal("fetch", reply(403, { detail: "password_change_required" }));
-    await expect(api("/api/v1/users")).rejects.toEqual(new ApiError(403, "password_change_required"));
+    await expect(api("/api/v1/users")).rejects.toMatchObject({ status: 403, message: "password_change_required" });
     expect(required).toHaveBeenCalled();
     expect(getSession()).not.toBeNull();
   });

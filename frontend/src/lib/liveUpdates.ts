@@ -28,26 +28,41 @@ export function startLiveUpdates(): () => void {
   let source: EventSource | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let delay = 3_000;
+  // The server's last announced revision: a reconnect that reports the same one
+  // has nothing new, so listeners are not asked to refetch again.
+  let seen: string | undefined;
 
   function connect() {
     if (stopped) return;
     source = new EventSource("/api/v1/events/stream");
     const current = source;
-    current.addEventListener("refresh", () => {
+    let healthy = false;
+    current.addEventListener("refresh", (event) => {
       if (stopped || source !== current) return;
+      healthy = true;
       delay = 3_000;
-      publish(true, true);
+      let next: string | undefined;
+      try { next = String(JSON.parse((event as MessageEvent).data).revision); } catch { next = undefined; }
+      const changed = next === undefined || next !== seen;
+      seen = next;
+      publish(true, changed);
     });
-    const reconnect = () => {
+    const retry = (quiet: boolean) => {
       if (stopped || source !== current) return;
       current.close();
       source = undefined;
-      publish(false, true);
+      if (quiet) {
+        // The server ends every stream after about a minute by design. Reconnect
+        // without flagging a disconnect; a failed reconnect reports one.
+        timer = setTimeout(connect, 250);
+        return;
+      }
+      if (connected) publish(false, false);
       timer = setTimeout(connect, delay);
       delay = Math.min(delay * 2, 60_000);
     };
-    current.onerror = reconnect;
-    current.addEventListener("unavailable", reconnect);
+    current.onerror = () => retry(healthy);
+    current.addEventListener("unavailable", () => retry(false));
     current.addEventListener("auth_required", () => {
       if (stopped || source !== current) return;
       current.close();

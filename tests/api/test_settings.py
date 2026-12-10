@@ -187,3 +187,63 @@ def test_paper_overlay_and_hot_rebuild_cannot_apply_in_valid_live_mode(client, c
     with container.db.session() as s:
         assert len(list(s.scalars(select(PaperSettingsVersion)))) == 1
         assert AuditRepository(s).list(action="settings.applied") == []
+
+
+def test_settings_that_stop_validating_keep_emergency_and_recovery_routes_working(
+    client, container
+):
+    """A redeploy that tightens the installation config below a saved overlay (or any
+    other refresh failure) must not turn every request into a 500."""
+    admin = token(client, "admin")
+    saved = client.post(
+        "/api/v1/settings",
+        headers=admin,
+        json={
+            "expected_version": 0,
+            "patch": {"risk": {"max_risk_per_trade_pct": 0.004}},
+            "reason": "Less risk per trade",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    runtime = client.app.state.paper_runtime
+    base = runtime.base
+    risk = base.config.risk.model_copy(update={"max_risk_per_trade_pct": 0.003})
+    runtime.base = base.model_copy(update={"config": base.config.model_copy(update={"risk": risk})})
+    trader = token(client, "trader")
+    activated = client.post(
+        "/api/v1/risk/kill-switch/activate",
+        headers=trader,
+        json={"reason": "Stop entries while the settings are repaired"},
+    )
+    assert activated.status_code == 200, activated.text
+    assert activated.json()["kill_switch"] is True
+    state = client.get("/api/v1/settings", headers=admin)
+    assert state.status_code == 200
+    body = state.json()
+    assert "installation ceiling" in body["overlay_error"]
+    assert "installation ceiling" in body["apply_error"]
+    assert client.get("/api/v1/setup", headers=admin).status_code == 200
+    rollback = client.post(
+        "/api/v1/settings/rollback/0",
+        headers=admin,
+        json={"expected_version": 1, "reason": "Return to the installation defaults"},
+    )
+    assert rollback.status_code == 200, rollback.text
+    assert client.get("/api/v1/settings", headers=admin).json()["apply_error"] is None
+    with container.db.session() as s:
+        failures = AuditRepository(s).list(action="settings.apply_failed")
+        assert len(failures) == 1  # recorded once, not on every request
+
+
+def test_a_process_start_does_not_audit_an_unchanged_settings_apply(client):
+    headers = token(client, "admin")
+    client.post(
+        "/api/v1/settings",
+        headers=headers,
+        json={"expected_version": 0, "patch": {}, "reason": "An empty reviewed version"},
+    )
+    client.app.state.paper_runtime.version = None  # as in a freshly started process
+    client.get("/api/v1/settings", headers=headers)
+    with client.app.state.container.db.session() as s:
+        applied = AuditRepository(s).list(action="settings.applied")
+    assert applied == []

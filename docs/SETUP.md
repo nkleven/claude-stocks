@@ -8,22 +8,31 @@
   API replicas or workers (shared cache, locks, job status)
 * Docker 24+ with Compose v2.24+ for the containerized stack
 
+On Windows, verify `python3 --version` (or use `py` in place of `python3`).
+If Python is installed but the command opens the Microsoft Store or reports
+"Python was not found", ensure the Python command directory appears before
+`%LOCALAPPDATA%\Microsoft\WindowsApps` in your user `PATH`. With Python Install
+Manager, the command directory is `%LOCALAPPDATA%\Python\bin`. Restart VS Code
+and your terminals after changing `PATH`.
+
 ## Option A: Docker Compose (recommended)
 
 ```bash
-cp .env.example .env
-# Edit .env: set POSTGRES_PASSWORD, JWT_SECRET and MODEL_SIGNING_KEY (each >= 32
-# chars, different values), plus a persistent CREDENTIAL_ENCRYPTION_KEYS value.
-# Generate the vault key separately; keep the same key on API and worker:
-python -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
-python -c "import secrets; print(secrets.token_urlsafe(48))"   # run once per secret
+python3 scripts/init_env.py
+# Creates .env from .env.example and generates POSTGRES_PASSWORD, APP_DATABASE_PASSWORD,
+# JWT_SECRET, MODEL_SIGNING_KEY and the CREDENTIAL_ENCRYPTION_KEYS vault key. Values that
+# are already set are never changed. Back up CREDENTIAL_ENCRYPTION_KEYS: API and worker
+# share it, and without it saved broker/provider keys cannot be decrypted.
+# (Manual alternative: cp .env.example .env and generate each value yourself, e.g.
+#  python -c "import secrets; print(secrets.token_urlsafe(48))")
 
 docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 curl http://127.0.0.1:8000/ready
 ```
 
 Then open the dashboard at http://127.0.0.1:3000 and sign in as the default
-administrator ([First sign-in](#first-sign-in-the-default-administrator)).
+administrator ([First sign-in](#first-sign-in-the-default-administrator)). The
+[how it works](HOW_IT_WORKS.md) guide walks through the wizard and the first session.
 
 The stack runs PostgreSQL, Redis, a one-shot `migrate` service, the paper worker,
 the dashboard and the API (bound to
@@ -40,9 +49,35 @@ docker compose --env-file .env -f docker/docker-compose.yml run --rm api ingest 
 ```
 
 `ATS_ENV_FILE=/abs/path` selects a different env file for the containers.
-Behind a TLS-intercepting proxy, build with
-`docker build --secret id=pip_ca,src=/path/to/ca.crt -f docker/Dockerfile .`.
 
+If the Alpaca paper account you connect during setup already holds positions or
+working orders, the wizard lists them and asks for a separate typed approval before
+it cancels the orders and closes the positions through Alpaca's paper API. It does
+this only while the US market is open and never for the account an active paper run
+is using. Without your approval nothing is closed.
+
+### Package downloads fail during Docker builds
+
+If `pip wheel` or `npm ci` fails with `SSLV3_ALERT_HANDSHAKE_FAILURE`, your
+network is rejecting TLS connections to `files.pythonhosted.org` or
+`registry.npmjs.org` (check with `curl.exe -v https://files.pythonhosted.org/`
+from the host). It is not a database or application error. If a package mirror
+is configured for the host (`pip config list`, `npm config get registry`),
+Docker builds do not inherit it; use the optional overlay:
+
+```powershell
+$env:PIP_INDEX_URL = 'https://mirror.example/pypi/simple/'
+$env:NPM_CONFIG_REGISTRY = 'https://mirror.example/npm/'
+docker compose --env-file .env -f docker\docker-compose.yml -f docker\docker-compose.mirror.yml up -d --build
+```
+
+The mirror must carry the versions pinned in `frontend/package-lock.json`. If
+`npm ci` reports `404 ... is not in this registry`, the mirror has not synced
+that release yet: retry later, or start the backend without the dashboard with
+`up -d --build api worker`. Behind a TLS-intercepting proxy, pass its CA bundle
+as a build secret instead (`docker build --secret id=pip_ca,src=/path/to/ca.crt
+-f docker/Dockerfile .`; `npm_ca` for `docker/frontend.Dockerfile`). Do not
+disable TLS verification.
 ## Option B: local development
 
 ```bash
@@ -83,7 +118,7 @@ for verified setup; it never replaces missing Alpaca credentials with a simulato
 Other accounts with a required password change still use **Choose a new password**.
 The API answers protected requests except
 `POST /api/v1/auth/password`, `GET /api/v1/auth/me`, `GET /api/v1/auth/session` and
-`POST /api/v1/auth/logout-all` and read-only `GET /api/v1/setup`
+`POST /api/v1/auth/logout`, `POST /api/v1/auth/logout-all` and read-only `GET /api/v1/setup`
 with 403 `password_change_required` until it is
 changed. The new password follows the usual rules (below) and can never be the
 default again; changing it signs out every other session of the account.
@@ -192,7 +227,11 @@ step, with upgrades, restores and incident procedures: [RUNBOOKS.md](RUNBOOKS.md
   the header, a client can choose its own address and evade the per-address
   limit (the per-username limit and the account lock still apply).
 * API-wide quotas: `API_REQUESTS_PER_IP` (600) and `API_REQUESTS_PER_USER` (300)
-  per `API_RATE_WINDOW_SECONDS` (60), including read-only requests. Health,
+  per `API_RATE_WINDOW_SECONDS` (60), including read-only requests. A request with
+  a validly signed, unexpired token counts the first quota against its user, not
+  its address, because browser traffic reaches the API through the dashboard's
+  proxy and every operator can share one address; unsigned requests (sign-in)
+  still count per address. Health,
   readiness and token-protected metrics are excluded. Redis counters are atomic
   and shared. On cache outage, logged, stricter **per-process aggregate** budgets
   replace shared counters (`X-RateLimit-Backend: degraded-local`); they are not

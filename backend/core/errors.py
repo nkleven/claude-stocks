@@ -81,6 +81,15 @@ class RiskControlStateError(TradingSystemError):
     halt when trading is not halted)."""
 
 
+class PaperAccountNotFlatError(RiskControlStateError):
+    """A paper account to be connected holds positions or working orders.
+    ``summary`` describes them so a human can approve closing them."""
+
+    def __init__(self, message: str, summary: dict[str, object]):
+        super().__init__(message)
+        self.summary = summary
+
+
 class ModelRegistryError(TradingSystemError):
     """A model-registry action is not allowed in the model's current state
     (e.g. promoting a model that failed validation or was not approved)."""

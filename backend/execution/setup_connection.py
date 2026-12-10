@@ -17,6 +17,7 @@ from backend.core.enums import TradingMode
 from backend.core.errors import (
     ConfigurationError,
     LockNotAcquiredError,
+    PaperAccountNotFlatError,
     RiskControlStateError,
     TradingSystemError,
 )
@@ -308,7 +309,11 @@ class PaperSetupConnection:
                 and run.account_fingerprint == fingerprint
             )
         previous_broker = new_broker if same_account else c.broker
-        read_flat_paper_account(previous_broker)
+        try:
+            read_flat_paper_account(previous_broker)
+        except PaperAccountNotFlatError as exc:
+            # Not the account being connected: closing it here is not on offer.
+            raise RiskControlStateError(str(exc)) from None
         rec = Reconciler(
             db=c.db,
             trading=c.trading,

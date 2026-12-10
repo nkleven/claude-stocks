@@ -222,6 +222,34 @@ def test_setup_validates_only_paper_reads_even_with_an_invalid_configured_url(cl
     assert len(respx.calls) == 4
 
 
+@respx.mock
+def test_liquidating_a_paper_account_cancels_orders_before_closing_positions(clock):
+    orders = respx.delete(f"{PAPER}/v2/orders").mock(return_value=httpx.Response(207, json=[]))
+    positions = respx.delete(f"{PAPER}/v2/positions").mock(
+        return_value=httpx.Response(207, json=[])
+    )
+    alpaca().liquidate_paper_account()
+    assert [c.request.method + " " + c.request.url.path for c in respx.calls] == [
+        "DELETE /v2/orders",
+        "DELETE /v2/positions",
+    ]
+    assert orders.called and positions.calls[0].request.url.params["cancel_orders"] == "true"
+
+
+@respx.mock
+def test_liquidation_is_refused_for_anything_but_the_paper_endpoint(clock):
+    live = AlpacaBroker(
+        key_id=KEY,
+        secret_key=SECRET,
+        paper=False,
+        base_url="https://api.alpaca.markets",
+        clock=clock,
+    )
+    with pytest.raises(BrokerError, match="only for paper"):
+        live.liquidate_paper_account()
+    assert len(respx.calls) == 0
+
+
 @pytest.mark.parametrize("case", ["blocked", "invalid", "positions", "orders"])
 def test_setup_refuses_unusable_or_nonempty_accounts_without_cancelling_anything(clock, case):
     overrides = (

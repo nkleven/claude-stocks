@@ -229,6 +229,7 @@ def list_worker_runs(
         "news",
         "earnings",
         "instruments",
+        "model_maintenance",
     ]
     | None = None,
     limit: int = Query(default=50, ge=1, le=500),

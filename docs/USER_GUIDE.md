@@ -4,6 +4,9 @@ This guide walks through using the system from the web dashboard: signing in,
 checking the account, reading the daily scanner and AI analysis, following what
 the system traded, and stopping trading in an emergency.
 
+New to the system? Read [How it works](HOW_IT_WORKS.md) first. It covers the
+setup wizard, what the worker does each day and where AI is used.
+
 It is written for the person operating the dashboard. For installing and
 starting the system, see [SETUP.md](SETUP.md). For how the dashboard is built and
 secured, see [DASHBOARD.md](DASHBOARD.md).
@@ -142,8 +145,10 @@ password.
 - Sessions also expire after a set time (`ACCESS_TOKEN_MINUTES`, 60 minutes by
   default). When yours expires, the next request sends you back to the sign-in
   page.
-- **Sign out** in the header ends all of your signed-in sessions now. If the
-  server cannot be reached, an error is shown rather than claiming sign-out.
+- **Sign out** in the header ends this browser's session; other devices stay
+  signed in. **Account security → Sign out everywhere** ends every session and
+  revokes every API token issued to you. If the server cannot be reached, an
+  error is shown rather than claiming sign-out.
 - **Account security** in the header changes your own password, enrolls MFA
   and replaces recovery codes after a fresh password/authenticator check.
 
@@ -694,7 +699,7 @@ stale workers, conflicts and halts with links to the incident runbook.
 | Sent back to the sign-in page | Your session expired or was revoked. Sign in again. |
 | "account is locked" on sign-in | Ten failed attempts. Ask an administrator to unlock the account. |
 | Setup says the vault is unavailable | The host needs a persistent encryption key shared by API and worker. Ask the installation owner; do not enter credentials until this is fixed. |
-| Paper account will not connect | Use Alpaca paper keys and a flat paper account with no working orders. Read the refusal; nothing was automatically closed or cancelled. |
+| Paper account will not connect | Use Alpaca paper keys. If the account holds positions or working orders, setup lists them and asks whether to close them: approving (typing `FLATTEN PAPER ACCOUNT`) cancels every open order, including protective stops, and closes every position at market, paper money only. It works only while the US market is open, and not for the account the active paper run uses (use **Reset paper account**). Declining closes nothing; you can also close them in Alpaca's paper dashboard. |
 | Setup reports a version conflict | Another operation changed the saved state. Reload and review the current choices before retrying. |
 | Stuck on **Password** or **Choose a new password** | The account has a default or one-time password. Change it to continue, or click **Sign out**. |
 | Lots of "—" on Autopilot | Current-run account or benchmark evidence is missing. Check reconciliation and **Trading activity → Worker runs**; missing never means zero. |

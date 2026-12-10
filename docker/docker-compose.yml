@@ -1,5 +1,5 @@
 # Local / single-host deployment. Usage (from the repository root):
-#   cp .env.example .env   # then set POSTGRES_PASSWORD, JWT_SECRET, MODEL_SIGNING_KEY and provider keys
+#   python3 scripts/init_env.py   # creates .env with generated secrets (or: cp .env.example .env and set POSTGRES_PASSWORD, JWT_SECRET, MODEL_SIGNING_KEY, CREDENTIAL_ENCRYPTION_KEYS)
 #   docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 # Dashboard: http://127.0.0.1:3000. Sign in as the default administrator (docs/SETUP.md,
 # "First sign-in") and choose a new password when asked.

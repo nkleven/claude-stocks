@@ -62,12 +62,24 @@ class ApiThrottle:
                 },
             )
 
-    def ip(self, request: Request) -> None:
+    def ip(self, request: Request, principal: str | None = None) -> None:
+        """Count a request before routing.
+
+        A request carrying a validly signed, unexpired token counts against its
+        principal instead of the client address: browser traffic arrives through the
+        dashboard's proxy (and often the host's port mapping), so every operator can
+        share one address and would otherwise share one bucket. Unsigned traffic,
+        including sign-in attempts, still counts per address.
+        """
         emergency = request.url.path == "/api/v1/risk/kill-switch/activate"
+        if principal is not None:
+            category, identity = "principal", principal
+        else:
+            category, identity = "ip", request.client.host if request.client else "unknown"
         self._check(
             request,
-            "emergency-ip" if emergency else "ip",
-            request.client.host if request.client else "unknown",
+            f"emergency-{category}" if emergency else category,
+            identity,
             self.settings.api_requests_per_ip,
         )
 
