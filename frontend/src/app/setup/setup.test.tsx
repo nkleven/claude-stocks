@@ -117,6 +117,59 @@ describe("Resumable first-run setup", () => {
     expect(sessionStorage.setItem).not.toHaveBeenCalled();
   });
 
+  it("asks before closing a non-empty paper account, then flattens and retries the connection", async () => {
+    const account = { positions: [{ symbol: "AAPL", qty: 3 }, { symbol: "MSFT", qty: 1 }], position_count: 2, open_orders: 1, state_digest: "d".repeat(64) };
+    vi.mocked(api).mockResolvedValue(status({ progress: { mfa: true } }));
+    vi.mocked(post).mockImplementation(async (path: string) => {
+      if (path === "/api/v1/setup/connection" && vi.mocked(post).mock.calls.length === 1) {
+        throw new ApiError(409, "This paper account already has open positions or orders.", {
+          detail: { code: "paper_account_not_flat", message: "not flat", account },
+        });
+      }
+      return {};
+    });
+    render(<SetupPage />);
+    await screen.findByRole("heading", { name: "Paper account" });
+    fireEvent.change(screen.getByLabelText("Alpaca paper key ID"), { target: { value: "test-paper-key" } });
+    fireEvent.change(screen.getByLabelText("Alpaca paper secret key"), { target: { value: "test-paper-secret" } });
+    fireEvent.click(screen.getByRole("button", { name: "Review paper connection" }));
+    const connect = screen.getByRole("dialog", { name: "Connect this paper account?" });
+    fireEvent.change(within(connect).getByLabelText("Type CONNECT PAPER ACCOUNT"), { target: { value: "CONNECT PAPER ACCOUNT" } });
+    fireEvent.click(within(connect).getByRole("button", { name: "Validate and connect paper account" }));
+    const flatten = await screen.findByRole("dialog", { name: "Close this account's positions and orders?" });
+    expect(within(flatten).getByText("AAPL: 3 shares")).toBeDefined();
+    expect(within(flatten).getByText(/2 open positions and 1 working order\./)).toBeDefined();
+    const approve = within(flatten).getByRole("button", { name: "Close positions and connect" });
+    expect(approve).toHaveProperty("disabled", true);
+    expect(post).toHaveBeenCalledTimes(1);
+    fireEvent.change(within(flatten).getByLabelText("Type FLATTEN PAPER ACCOUNT"), { target: { value: "FLATTEN PAPER ACCOUNT" } });
+    fireEvent.click(approve);
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(3));
+    expect(vi.mocked(post).mock.calls[1]).toEqual(["/api/v1/setup/connection/flatten", expect.objectContaining({
+      key_id: "test-paper-key", secret_key: "test-paper-secret",
+      state_digest: "d".repeat(64), confirmation: "FLATTEN PAPER ACCOUNT",
+    })]);
+    expect(vi.mocked(post).mock.calls[2][0]).toBe("/api/v1/setup/connection");
+  });
+
+  it("closes nothing when the administrator declines to flatten", async () => {
+    const account = { positions: [{ symbol: "AAPL", qty: 3 }], position_count: 1, open_orders: 0, state_digest: "d".repeat(64) };
+    vi.mocked(api).mockResolvedValue(status({ progress: { mfa: true } }));
+    vi.mocked(post).mockRejectedValue(new ApiError(409, "not flat", { detail: { code: "paper_account_not_flat", message: "not flat", account } }));
+    render(<SetupPage />);
+    await screen.findByRole("heading", { name: "Paper account" });
+    fireEvent.change(screen.getByLabelText("Alpaca paper key ID"), { target: { value: "test-paper-key" } });
+    fireEvent.change(screen.getByLabelText("Alpaca paper secret key"), { target: { value: "test-paper-secret" } });
+    fireEvent.click(screen.getByRole("button", { name: "Review paper connection" }));
+    const connect = screen.getByRole("dialog", { name: "Connect this paper account?" });
+    fireEvent.change(within(connect).getByLabelText("Type CONNECT PAPER ACCOUNT"), { target: { value: "CONNECT PAPER ACCOUNT" } });
+    fireEvent.click(within(connect).getByRole("button", { name: "Validate and connect paper account" }));
+    const flatten = await screen.findByRole("dialog", { name: "Close this account's positions and orders?" });
+    fireEvent.click(within(flatten).getByRole("button", { name: "Keep positions and cancel" }));
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(post).mock.calls.some(([path]) => String(path).endsWith("/flatten"))).toBe(false);
+  });
+
   it("does not call a skipped notification a delivered test", async () => {
     vi.mocked(api).mockResolvedValue(status({
       progress: { mfa: true, broker: false, providers: true },

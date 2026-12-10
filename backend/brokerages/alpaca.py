@@ -271,6 +271,16 @@ class AlpacaBroker:
     def cancel_order(self, broker_order_id: str) -> None:
         self.http.delete(f"/v2/orders/{broker_order_id}")
 
+    def liquidate_paper_account(self) -> None:
+        """Cancel every open order, then close every position at market. Paper
+        endpoint only; callers must hold an explicit human approval."""
+        if not self.paper or self.base_url != PAPER_URL:
+            raise BrokerError(
+                self.name, "Account liquidation is available only for paper accounts."
+            )
+        self.http.delete("/v2/orders")
+        self.http.delete("/v2/positions?cancel_orders=true")
+
     def _ack(self, order: BrokerOrder, existing: bool) -> OrderAck:
         return OrderAck(
             client_order_id=order.client_order_id,

@@ -383,8 +383,32 @@ def test_setup_review_and_api_never_trade_or_reset_risk_controls(module):
         "reset_halt",
         "reset_paper_run",
         "start_paper_connection",
+        "liquidate_paper_account",
         "deactivate_kill_switch",
         "authorize",
+        "RiskState",
+    } & set(calls(module))
+
+
+def test_account_liquidation_has_one_caller_and_no_risk_or_order_authority():
+    """Closing a paper account's positions exists only for the human-approved flatten
+    service, which never mints approvals, moves risk state or submits orders itself."""
+    module = "backend.execution.paper_flatten"
+    assert {m for m in MODULES if "liquidate_paper_account" in set(calls(m))} == {module}
+    assert not {
+        d
+        for d in GRAPH[module]
+        if in_package(d, "backend.risk", "backend.execution.gateway", "backend.execution.live_gate")
+    }
+    assert not {
+        "submit_order",
+        "cancel_order",
+        "approve",
+        "reset_halt",
+        "deactivate_kill_switch",
+        "authorize",
+        "rollover",
+        "start_paper_connection",
         "RiskState",
     } & set(calls(module))
 

@@ -18,8 +18,9 @@ from backend.container import AppContainer
 from backend.core.config import Settings
 from backend.core.credentials import PlatformCredentials
 from backend.core.enums import TradingMode
-from backend.core.errors import ConfigurationError, RiskControlStateError
+from backend.core.errors import ConfigurationError, PaperAccountNotFlatError, RiskControlStateError
 from backend.core.setup import SetupProgressService, SetupSection
+from backend.execution.paper_flatten import PaperAccountFlattener
 from backend.execution.setup_connection import PaperSetupConnection
 from backend.execution.setup_review import PaperSetupReview
 
@@ -43,6 +44,13 @@ class ConnectionRequest(Reason):
     expected_credential_version: int = Field(ge=0)
     expected_setup_version: int = Field(ge=0)
     expected_runs: dict[str, int] = Field(max_length=16)
+    confirmation: str = Field(max_length=64)
+
+
+class FlattenRequest(Reason):
+    key_id: SecretStr = Field(max_length=4096)
+    secret_key: SecretStr = Field(max_length=4096)
+    state_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     confirmation: str = Field(max_length=64)
 
 
@@ -75,6 +83,11 @@ class EmailRequest(Reason):
 def _call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     try:
         return fn(*args, **kwargs)
+    except PaperAccountNotFlatError as exc:
+        raise HTTPException(
+            409,
+            {"code": "paper_account_not_flat", "message": str(exc), "account": exc.summary},
+        ) from None
     except RiskControlStateError as exc:
         raise HTTPException(409, str(exc)) from None
     except (ConfigurationError, ValueError) as exc:
@@ -129,6 +142,23 @@ def connect_paper(
         expected_credential_version=body.expected_credential_version,
         expected_setup_version=body.expected_setup_version,
         expected_runs=body.expected_runs,
+        actor=user.username,
+        reason=body.reason,
+        confirmation=body.confirmation,
+    )
+
+
+@router.post("/connection/flatten")
+def flatten_paper_account(
+    body: FlattenRequest,
+    user: CurrentUser = Depends(require_admin),
+    c: AppContainer = Depends(get_container),
+):
+    return _call(
+        PaperAccountFlattener(c).flatten,
+        key_id=body.key_id.get_secret_value(),
+        secret_key=body.secret_key.get_secret_value(),
+        expected_state_digest=body.state_digest,
         actor=user.username,
         reason=body.reason,
         confirmation=body.confirmation,

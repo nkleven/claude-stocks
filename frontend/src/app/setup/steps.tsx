@@ -9,7 +9,7 @@ import { useSession } from "@/components/Shell";
 import { Loading } from "@/components/ui";
 import { changePassword, post, restoreSession } from "@/lib/api";
 import { money, pct } from "@/lib/format";
-import { firstIncomplete, SETUP_REASON, type SetupSection, type SetupStatus } from "@/lib/setup";
+import { firstIncomplete, notFlatAccount, SETUP_REASON, type NotFlatAccount, type SetupSection, type SetupStatus } from "@/lib/setup";
 import type { Notification } from "@/lib/types";
 import { useApi } from "@/lib/useApi";
 
@@ -121,13 +121,28 @@ export function BrokerStep({ status, act, next, reload, reason = SETUP_REASON, s
   const [broker, setBroker] = useState("alpaca");
   const [draft, setDraft] = useState<{ broker: string; key_id: string; secret_key: string }>();
   const [confirmation, setConfirmation] = useState("");
+  const [flat, setFlat] = useState<NotFlatAccount>();
+  const [flattenConfirmation, setFlattenConfirmation] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
+  const flattenDialog = useRef<HTMLDialogElement>(null);
   const form = useRef<HTMLFormElement>(null);
+  const connectBody = () => {
+    if (!draft) throw new Error("Enter the paper connection again.");
+    return {
+      ...draft, expected_credential_version: status.credential_versions["paper-broker"] ?? 0,
+      expected_setup_version: status.version, expected_runs: status.active_runs,
+      confirmation, reason,
+    };
+  };
+  const finish = async () => {
+    setDraft(undefined); setConfirmation(""); form.current?.reset(); await reload();
+  };
+  const cancelFlatten = () => { flattenDialog.current?.close(); setFlat(undefined); setFlattenConfirmation(""); setDraft(undefined); setConfirmation(""); };
   return <div className="stack">
     {status.connection_saved && <div className="note"><strong>{status.broker === "simulated" ? "Persistent simulator" : "Alpaca paper"} connected.</strong>
       {status.equity !== null && <p>Paper account equity: {money(status.equity)}</p>}
       {!standalone && <button className="primary" onClick={() => void act(next)}>Continue with this paper account</button>}</div>}
-    <p>Keys are checked at Alpaca&apos;s fixed paper endpoint, stored encrypted on this host, and never saved in browser storage. Setup will not place or cancel orders. Both the previous and new accounts must be flat.</p>
+    <p>Keys are checked at Alpaca&apos;s fixed paper endpoint, stored encrypted on this host, and never saved in browser storage. Setup does not place or cancel orders on its own. Both the previous and new accounts must be flat; if the new account holds positions or orders, you will be asked whether to close them.</p>
     <form className="stack" ref={form} onSubmit={(e) => {
       const { get } = values(e);
       setDraft({ broker, key_id: get("key_id"), secret_key: get("secret_key") });
@@ -147,21 +162,50 @@ export function BrokerStep({ status, act, next, reload, reason = SETUP_REASON, s
         e.preventDefault();
         dialog.current?.close();
         void act(async () => {
-          if (!draft) throw new Error("Enter the paper connection again.");
-          await post("/api/v1/setup/connection", {
-            ...draft, expected_credential_version: status.credential_versions["paper-broker"] ?? 0,
-            expected_setup_version: status.version, expected_runs: status.active_runs,
-            confirmation, reason,
-          });
-          setDraft(undefined); setConfirmation(""); form.current?.reset(); await reload();
+          try {
+            await post("/api/v1/setup/connection", connectBody());
+          } catch (error) {
+            const account = draft?.broker === "alpaca" ? notFlatAccount(error) : undefined;
+            if (!account) throw error;
+            setFlat(account); setFlattenConfirmation(""); flattenDialog.current?.showModal();
+            return;
+          }
+          await finish();
         });
       }}>
         <h2 id="paper-connect-title">Connect this paper account?</h2>
         <p>This validates a flat paper account and establishes its starting balance. It cannot bypass the kill switch.</p>
-        {Object.keys(status.active_runs).length > 0 && <p><strong>Previous paper runs will be archived, not deleted.</strong> The validation clock restarts. This human-confirmed baseline change can clear a loss or drawdown halt. No positions will be flattened or protective stops cancelled.</p>}
+        {Object.keys(status.active_runs).length > 0 && <p><strong>Previous paper runs will be archived, not deleted.</strong> The validation clock restarts. This human-confirmed baseline change can clear a loss or drawdown halt. Nothing is closed or cancelled unless you separately approve it.</p>}
         <label>Type CONNECT PAPER ACCOUNT<input autoComplete="off" value={confirmation} onChange={(e) => setConfirmation(e.target.value)} /></label>
         <div className="row"><button type="button" onClick={() => { dialog.current?.close(); setDraft(undefined); setConfirmation(""); }}>Cancel</button>
           <Continue disabled={confirmation !== "CONNECT PAPER ACCOUNT"}>Validate and connect paper account</Continue></div>
+      </form>
+    </dialog>
+    <dialog ref={flattenDialog} onCancel={cancelFlatten} aria-labelledby="paper-flatten-title">
+      <form className="stack" onSubmit={(e) => {
+        e.preventDefault();
+        flattenDialog.current?.close();
+        void act(async () => {
+          if (!draft || !flat) throw new Error("Enter the paper connection again.");
+          await post("/api/v1/setup/connection/flatten", {
+            key_id: draft.key_id, secret_key: draft.secret_key,
+            state_digest: flat.state_digest, confirmation: flattenConfirmation, reason,
+          });
+          setFlat(undefined); setFlattenConfirmation("");
+          await post("/api/v1/setup/connection", connectBody());
+          await finish();
+        });
+      }}>
+        <h2 id="paper-flatten-title">Close this account&apos;s positions and orders?</h2>
+        {flat && <>
+          <p>This paper account is not empty: {flat.position_count} open position{flat.position_count === 1 ? "" : "s"} and {flat.open_orders} working order{flat.open_orders === 1 ? "" : "s"}.</p>
+          {flat.positions.length > 0 && <ul>{flat.positions.map((p) => <li key={p.symbol}>{p.symbol}: {p.qty} shares</li>)}
+            {flat.position_count > flat.positions.length && <li>and {flat.position_count - flat.positions.length} more</li>}</ul>}
+        </>}
+        <p><strong>If you approve, setup cancels every open order, including protective stops, and closes every position at market through the Alpaca paper API.</strong> This uses paper money only and cannot be undone. Setup then connects the account and archives any previous paper run. Positions can be closed only while the US market is open.</p>
+        <label>Type FLATTEN PAPER ACCOUNT<input autoComplete="off" value={flattenConfirmation} onChange={(e) => setFlattenConfirmation(e.target.value)} /></label>
+        <div className="row"><button type="button" onClick={cancelFlatten}>Keep positions and cancel</button>
+          <Continue disabled={flattenConfirmation !== "FLATTEN PAPER ACCOUNT"}>Close positions and connect</Continue></div>
       </form>
     </dialog>
   </div>;

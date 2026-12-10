@@ -16,6 +16,7 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    public body?: unknown,
   ) {
     super(message);
   }
@@ -134,7 +135,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (res.status === 403 && message === PASSWORD_CHANGE_REQUIRED) {
     window.dispatchEvent(new Event("ats:password-change-required"));
   }
-  if (!res.ok) throw new ApiError(res.status, message);
+  if (!res.ok) throw new ApiError(res.status, message, body);
   return body as T;
 }
 

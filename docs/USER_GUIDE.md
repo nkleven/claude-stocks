@@ -699,7 +699,7 @@ stale workers, conflicts and halts with links to the incident runbook.
 | Sent back to the sign-in page | Your session expired or was revoked. Sign in again. |
 | "account is locked" on sign-in | Ten failed attempts. Ask an administrator to unlock the account. |
 | Setup says the vault is unavailable | The host needs a persistent encryption key shared by API and worker. Ask the installation owner; do not enter credentials until this is fixed. |
-| Paper account will not connect | Use Alpaca paper keys and a flat paper account with no working orders. Read the refusal; nothing was automatically closed or cancelled. |
+| Paper account will not connect | Use Alpaca paper keys. If the account holds positions or working orders, setup lists them and asks whether to close them: approving (typing `FLATTEN PAPER ACCOUNT`) cancels every open order, including protective stops, and closes every position at market, paper money only. It works only while the US market is open, and not for the account the active paper run uses (use **Reset paper account**). Declining closes nothing; you can also close them in Alpaca's paper dashboard. |
 | Setup reports a version conflict | Another operation changed the saved state. Reload and review the current choices before retrying. |
 | Stuck on **Password** or **Choose a new password** | The account has a default or one-time password. Change it to continue, or click **Sign out**. |
 | Lots of "—" on Autopilot | Current-run account or benchmark evidence is missing. Check reconciliation and **Trading activity → Worker runs**; missing never means zero. |

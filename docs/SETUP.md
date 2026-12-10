@@ -8,6 +8,13 @@
   API replicas or workers (shared cache, locks, job status)
 * Docker 24+ with Compose v2.24+ for the containerized stack
 
+On Windows, verify `python3 --version` (or use `py` in place of `python3`).
+If Python is installed but the command opens the Microsoft Store or reports
+"Python was not found", ensure the Python command directory appears before
+`%LOCALAPPDATA%\Microsoft\WindowsApps` in your user `PATH`. With Python Install
+Manager, the command directory is `%LOCALAPPDATA%\Python\bin`. Restart VS Code
+and your terminals after changing `PATH`.
+
 ## Option A: Docker Compose (recommended)
 
 ```bash
@@ -42,9 +49,35 @@ docker compose --env-file .env -f docker/docker-compose.yml run --rm api ingest 
 ```
 
 `ATS_ENV_FILE=/abs/path` selects a different env file for the containers.
-Behind a TLS-intercepting proxy, build with
-`docker build --secret id=pip_ca,src=/path/to/ca.crt -f docker/Dockerfile .`.
 
+If the Alpaca paper account you connect during setup already holds positions or
+working orders, the wizard lists them and asks for a separate typed approval before
+it cancels the orders and closes the positions through Alpaca's paper API. It does
+this only while the US market is open and never for the account an active paper run
+is using. Without your approval nothing is closed.
+
+### Package downloads fail during Docker builds
+
+If `pip wheel` or `npm ci` fails with `SSLV3_ALERT_HANDSHAKE_FAILURE`, your
+network is rejecting TLS connections to `files.pythonhosted.org` or
+`registry.npmjs.org` (check with `curl.exe -v https://files.pythonhosted.org/`
+from the host). It is not a database or application error. If a package mirror
+is configured for the host (`pip config list`, `npm config get registry`),
+Docker builds do not inherit it; use the optional overlay:
+
+```powershell
+$env:PIP_INDEX_URL = 'https://mirror.example/pypi/simple/'
+$env:NPM_CONFIG_REGISTRY = 'https://mirror.example/npm/'
+docker compose --env-file .env -f docker\docker-compose.yml -f docker\docker-compose.mirror.yml up -d --build
+```
+
+The mirror must carry the versions pinned in `frontend/package-lock.json`. If
+`npm ci` reports `404 ... is not in this registry`, the mirror has not synced
+that release yet: retry later, or start the backend without the dashboard with
+`up -d --build api worker`. Behind a TLS-intercepting proxy, pass its CA bundle
+as a build secret instead (`docker build --secret id=pip_ca,src=/path/to/ca.crt
+-f docker/Dockerfile .`; `npm_ca` for `docker/frontend.Dockerfile`). Do not
+disable TLS verification.
 ## Option B: local development
 
 ```bash

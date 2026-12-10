@@ -2,7 +2,9 @@
 
 from dataclasses import replace
 
+import httpx
 import pytest
+import respx
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -17,6 +19,7 @@ from backend.core.provenance import document_fingerprint
 from backend.database.models import Order, SetupState, User
 from backend.database.repositories.system import AuditRepository
 from tests.api.conftest import PASSWORDS, token
+from tests.unit.test_brokers import order_json
 
 PATH = "/api/v1/setup"
 REASON = "Review and confirm this first-run paper configuration."
@@ -346,3 +349,169 @@ def test_email_is_validated_before_vault_write_and_supports_anonymous_local_rela
     assert state(client, admin)["notifications"]["email_configured"]
     c = app.state.paper_runtime.current
     assert c.settings.smtp_username is None and c.settings.smtp_password is None
+
+
+# -- approved flattening of a not-flat paper account ------------------------------------
+
+PAPER = "https://paper-api.alpaca.markets"
+ALPACA_KEYS = {"key_id": "PKTESTKEY123", "secret_key": "SECRETVALUE9876543210"}
+FLATTEN = "FLATTEN PAPER ACCOUNT"
+
+
+def book_position(symbol):
+    return {
+        "symbol": symbol,
+        "qty": "1",
+        "avg_entry_price": "100",
+        "current_price": "100",
+        "market_value": "100",
+    }
+
+
+def paper_account(router, *, positions=("AAPL", "MSFT"), orders=1, is_open=True):
+    """A stateful fake Alpaca paper account: the DELETE calls empty it, like the broker."""
+    book = {
+        "positions": [book_position(symbol) for symbol in positions],
+        "orders": [order_json(client_id=f"ext-{i}", id=f"ext-{i}") for i in range(orders)],
+        "deleted": [],
+    }
+
+    def account(_request):
+        return httpx.Response(
+            200,
+            json={
+                "id": "test-paper-account",
+                "status": "ACTIVE",
+                "currency": "USD",
+                "equity": "100000",
+                "cash": "99000",
+                "buying_power": "100000",
+                "long_market_value": str(100.0 * len(book["positions"])),
+            },
+        )
+
+    def clear(key):
+        def handler(_request):
+            book["deleted"].append(key)
+            book[key] = []
+            return httpx.Response(207, json=[])
+
+        return handler
+
+    router.get(f"{PAPER}/v2/account").mock(side_effect=account)
+    router.get(f"{PAPER}/v2/positions").mock(
+        side_effect=lambda _r: httpx.Response(200, json=book["positions"])
+    )
+    router.get(f"{PAPER}/v2/orders").mock(
+        side_effect=lambda _r: httpx.Response(200, json=book["orders"])
+    )
+    router.get(f"{PAPER}/v2/clock").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "timestamp": "2024-07-10T15:00:00Z",
+                "is_open": is_open,
+                "next_open": "2024-07-11T13:30:00Z",
+                "next_close": "2024-07-10T20:00:00Z",
+            },
+        )
+    )
+    router.delete(f"{PAPER}/v2/orders").mock(side_effect=clear("orders"))
+    router.delete(f"{PAPER}/v2/positions").mock(side_effect=clear("positions"))
+    return book
+
+
+def connect_alpaca(client, headers):
+    before = state(client, headers)
+    return client.post(
+        f"{PATH}/connection",
+        headers=headers,
+        json={
+            "broker": "alpaca",
+            **ALPACA_KEYS,
+            "expected_credential_version": before["credential_versions"].get("paper-broker", 0),
+            "expected_setup_version": before["version"],
+            "expected_runs": before["active_runs"],
+            "confirmation": "CONNECT PAPER ACCOUNT",
+            "reason": REASON,
+        },
+    )
+
+
+def flatten(client, headers, digest, confirmation=FLATTEN):
+    return client.post(
+        f"{PATH}/connection/flatten",
+        headers=headers,
+        json={
+            **ALPACA_KEYS,
+            "state_digest": digest,
+            "confirmation": confirmation,
+            "reason": REASON,
+        },
+    )
+
+
+def test_a_not_flat_account_is_reported_for_review_and_nothing_is_closed(setup_app):
+    client, _, admin = setup_app
+    with respx.mock(assert_all_called=False) as router:
+        book = paper_account(router)
+        response = connect_alpaca(client, admin)
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "paper_account_not_flat"
+    assert detail["account"]["position_count"] == 2 and detail["account"]["open_orders"] == 1
+    assert [p["symbol"] for p in detail["account"]["positions"]] == ["AAPL", "MSFT"]
+    assert len(detail["account"]["state_digest"]) == 64
+    assert book["deleted"] == []
+
+
+def test_flatten_needs_the_typed_approval_and_exactly_the_reviewed_state(setup_app):
+    client, _, admin = setup_app
+    with respx.mock(assert_all_called=False) as router:
+        book = paper_account(router)
+        digest = connect_alpaca(client, admin).json()["detail"]["account"]["state_digest"]
+        assert flatten(client, admin, digest, confirmation="yes").status_code == 422
+        assert flatten(client, admin, "0" * 64).status_code == 409
+        book["positions"].pop()  # the account changed after it was reviewed
+        assert flatten(client, admin, digest).status_code == 409
+    assert book["deleted"] == []
+
+
+def test_flatten_is_refused_while_the_market_is_closed_without_cancelling_anything(setup_app):
+    client, _, admin = setup_app
+    with respx.mock(assert_all_called=False) as router:
+        book = paper_account(router, is_open=False)
+        digest = connect_alpaca(client, admin).json()["detail"]["account"]["state_digest"]
+        response = flatten(client, admin, digest)
+    assert response.status_code == 409 and "market is open" in response.json()["detail"]
+    assert book["deleted"] == []
+
+
+def test_approved_flatten_cancels_then_closes_audits_and_lets_the_connection_proceed(setup_app, db):
+    client, _, admin = setup_app
+    with respx.mock(assert_all_called=False) as router:
+        book = paper_account(router)
+        digest = connect_alpaca(client, admin).json()["detail"]["account"]["state_digest"]
+        response = flatten(client, admin, digest)
+        assert response.status_code == 200, response.text
+        assert response.json() == {"flat": True, "positions_closed": 2, "orders_cancelled": 1}
+        assert book["deleted"] == ["orders", "positions"]
+        assert connect_alpaca(client, admin).status_code == 200
+        # the connected account is now the active run: it is no longer offered for flattening
+        book["positions"].append(book_position("AAPL"))
+        digest = connect_alpaca(client, admin).json()["detail"]["account"]["state_digest"]
+        refused = flatten(client, admin, digest)
+    assert refused.status_code == 409 and "currently active" in refused.json()["detail"]
+    assert book["deleted"] == ["orders", "positions"]
+    with db.session() as s:
+        audit = AuditRepository(s)
+        assert len(audit.list(action="paper_account.flatten_requested")) == 1
+        assert len(audit.list(action="paper_account.flattened")) == 1
+
+
+def test_only_an_administrator_can_flatten(setup_app):
+    client, _, _ = setup_app
+    with respx.mock(assert_all_called=False) as router:
+        book = paper_account(router)
+        assert flatten(client, token(client, "trader"), "0" * 64).status_code == 403
+    assert book["deleted"] == []
