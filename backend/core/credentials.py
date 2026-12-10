@@ -53,8 +53,16 @@ class PlatformCredentials:
     # notifications. Any other field, including future ones, is treated as secret.
     PUBLIC_FIELDS = frozenset(
         (
-            "broker", "security", "format", "host", "port", "from", "to", "account_id",
-            "verified_capability", "verification_context",
+            "broker",
+            "security",
+            "format",
+            "host",
+            "port",
+            "from",
+            "to",
+            "account_id",
+            "verified_capability",
+            "verification_context",
         )
     )
 

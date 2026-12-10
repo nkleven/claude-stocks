@@ -52,43 +52,65 @@ def validate_provider(
         else {}
     )
     client = ProviderHTTPClient(
-        name, base_url, headers=headers,
-        timeout=min(settings.http_timeout_seconds, 10), max_retries=0,
+        name,
+        base_url,
+        headers=headers,
+        timeout=min(settings.http_timeout_seconds, 10),
+        max_retries=0,
     )
     try:
         if name == "alpaca":
-            data = client.get_json("/v2/stocks/AAPL/bars", {
-                "timeframe": "1Day", "start": (now - timedelta(days=14)).isoformat(),
-                "end": (now - timedelta(days=1)).isoformat(), "feed": settings.alpaca_data_feed,
-                "limit": 1,
-            })
+            data = client.get_json(
+                "/v2/stocks/AAPL/bars",
+                {
+                    "timeframe": "1Day",
+                    "start": (now - timedelta(days=14)).isoformat(),
+                    "end": (now - timedelta(days=1)).isoformat(),
+                    "feed": settings.alpaca_data_feed,
+                    "limit": 1,
+                },
+            )
             valid = (
-                isinstance(data, dict) and data.get("symbol") == "AAPL"
-                and "bars" in data and (data["bars"] is None or isinstance(data["bars"], list))
+                isinstance(data, dict)
+                and data.get("symbol") == "AAPL"
+                and "bars" in data
+                and (data["bars"] is None or isinstance(data["bars"], list))
                 and not data.get("error")
             )
         elif name == "finnhub":
-            data = client.get_json("/calendar/earnings", {
-                "symbol": "AAPL", "from": (now - timedelta(days=7)).date().isoformat(),
-                "to": now.date().isoformat(),
-            })
+            data = client.get_json(
+                "/calendar/earnings",
+                {
+                    "symbol": "AAPL",
+                    "from": (now - timedelta(days=7)).date().isoformat(),
+                    "to": now.date().isoformat(),
+                },
+            )
             valid = (
-                isinstance(data, dict) and isinstance(data.get("earningsCalendar"), list)
+                isinstance(data, dict)
+                and isinstance(data.get("earningsCalendar"), list)
                 and not data.get("error")
             )
         elif name == "polygon":
             data = client.get_json("/v3/reference/tickers/AAPL")
             valid = (
-                isinstance(data, dict) and data.get("status") == "OK"
+                isinstance(data, dict)
+                and data.get("status") == "OK"
                 and isinstance(data.get("results"), dict)
                 and data["results"].get("ticker") == "AAPL"
             )
         else:
-            data = client.get_json("/query", {
-                "function": "REAL_GDP", "interval": "quarterly", "apikey": values["api_key"],
-            })
+            data = client.get_json(
+                "/query",
+                {
+                    "function": "REAL_GDP",
+                    "interval": "quarterly",
+                    "apikey": values["api_key"],
+                },
+            )
             valid = (
-                isinstance(data, dict) and isinstance(data.get("data"), list)
+                isinstance(data, dict)
+                and isinstance(data.get("data"), list)
                 and bool(data["data"])
                 and not any(k in data for k in ("Error Message", "Note", "Information"))
             )
@@ -101,7 +123,8 @@ def validate_provider(
             f"HTTP {exc.status_code}" if exc.status_code else "unexpected response or network error"
         )
         raise type(exc)(
-            name, f"data-access test failed ({detail}); keys were not saved",
+            name,
+            f"data-access test failed ({detail}); keys were not saved",
             status_code=exc.status_code,
         ) from None
     finally:
