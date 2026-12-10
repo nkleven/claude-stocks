@@ -21,6 +21,7 @@ from backend.core.enums import TradingMode
 from backend.core.errors import ConfigurationError, PaperAccountNotFlatError, RiskControlStateError
 from backend.core.setup import SetupProgressService, SetupSection
 from backend.execution.paper_flatten import PaperAccountFlattener
+from backend.execution.provider_validation import provider_context, validate_provider
 from backend.execution.setup_connection import PaperSetupConnection
 from backend.execution.setup_review import PaperSetupReview
 
@@ -180,6 +181,9 @@ def save_provider(
     )
     if not body.clear and any(not value.strip() for value in values.values()):
         raise HTTPException(422, "Enter all required provider keys before saving.")
+    if not body.clear:
+        values["verified_capability"] = validate_provider(name, values, c.settings, c.clock.now())
+        values["verification_context"] = provider_context(name, c.settings)
     version = _call(
         store.save,
         f"provider.{name}",
@@ -188,7 +192,7 @@ def save_provider(
         actor=user.username,
         reason=body.reason,
     )
-    return {"version": version, "configured": not body.clear, "validated_online": False}
+    return {"version": version, "configured": not body.clear, "validated_online": not body.clear}
 
 
 @router.post("/email")

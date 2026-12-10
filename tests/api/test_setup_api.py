@@ -308,12 +308,144 @@ def test_every_setup_mutation_refuses_live_before_broker_access(setup_app, monke
     assert state(client, admin)["completed_at"] is None
 
 
+@pytest.mark.parametrize(
+    ("name", "url", "payload", "body", "capability"),
+    [
+        ("alpaca", "https://data.alpaca.markets/v2/stocks/AAPL/bars",
+         {"key_id": "test-key-id", "secret_key": "test-secret"},
+         {"symbol": "AAPL", "bars": []}, "bars"),
+        ("finnhub", "https://finnhub.io/api/v1/calendar/earnings",
+         {"api_key": "test-key"}, {"earningsCalendar": []}, "earnings"),
+        ("polygon", "https://api.polygon.io/v3/reference/tickers/AAPL",
+         {"api_key": "test-key"}, {"status": "OK", "results": {"ticker": "AAPL"}}, "instruments"),
+        ("alpha_vantage", "https://www.alphavantage.co/query",
+         {"api_key": "test-key"}, {"data": [{"date": "2025-01-01", "value": "1"}]}, "economic"),
+    ],
+)
+def test_provider_keys_are_tested_before_saving(setup_app, name, url, payload, body, capability):
+    client, app, admin = setup_app
+    with respx.mock(assert_all_called=True) as router:
+        route = router.get(url).mock(return_value=httpx.Response(200, json=body))
+        response = client.post(
+            f"{PATH}/providers/{name}", headers=admin,
+            json={**payload, "expected_version": 0, "reason": REASON},
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["validated_online"]
+    request = route.calls.last.request
+    if name == "alpaca":
+        assert request.headers["APCA-API-KEY-ID"] == payload["key_id"]
+        assert request.headers["APCA-API-SECRET-KEY"] == payload["secret_key"]
+    elif name == "finnhub":
+        assert request.headers["X-Finnhub-Token"] == payload["api_key"]
+    elif name == "polygon":
+        assert request.headers["Authorization"] == f"Bearer {payload['api_key']}"
+    else:
+        assert request.url.params["apikey"] == payload["api_key"]
+    c = app.state.paper_runtime.current
+    store = PlatformCredentials(c.db, c.vault, c.clock, "paper")
+    assert store.read(f"provider.{name}").values["verified_capability"] == capability
+    current = state(client, admin)
+    if name != "alpaca":  # this fixture routes bars to CSV
+        assert current["verified_data_routing"][capability] == name
+    assert all(value not in str(current) for value in payload.values())
+
+
+@pytest.mark.parametrize("result", [
+    httpx.Response(403),
+    httpx.Response(200, json={"status": "ERROR", "error": "invalid API key"}),
+    httpx.Response(200, json={}),
+    httpx.ConnectError("network unavailable"),
+])
+def test_failed_provider_test_does_not_replace_saved_key(setup_app, result):
+    client, app, admin = setup_app
+    c = app.state.paper_runtime.current
+    store = PlatformCredentials(c.db, c.vault, c.clock, "paper")
+    store.save("provider.polygon", {"api_key": "previous-key"}, expected_version=0,
+               actor="admin", reason=REASON)
+    assert "instruments" not in state(client, admin)["verified_data_routing"]
+    with respx.mock(assert_all_called=True) as router:
+        route = router.get("https://api.polygon.io/v3/reference/tickers/AAPL")
+        route.mock(side_effect=result if isinstance(result, Exception) else None,
+                   return_value=None if isinstance(result, Exception) else result)
+        response = client.post(
+            f"{PATH}/providers/polygon", headers=admin,
+            json={"expected_version": 1, "reason": REASON, "api_key": "rejected-key"},
+        )
+    assert response.status_code == 502
+    assert "rejected-key" not in response.text
+    assert store.read("provider.polygon").values == {"api_key": "previous-key"}
+    assert dict(store.versions())["provider.polygon"] == 1
+    assert "instruments" not in state(client, admin)["verified_data_routing"]
+
+
+@pytest.mark.parametrize(
+    ("name", "url", "payload", "body"),
+    [
+        ("alpaca", "https://data.alpaca.markets/v2/stocks/AAPL/bars",
+         {"key_id": "id", "secret_key": "secret"}, {"message": "unauthorized"}),
+        ("finnhub", "https://finnhub.io/api/v1/calendar/earnings",
+         {"api_key": "key"}, {"error": "invalid token"}),
+        ("alpha_vantage", "https://www.alphavantage.co/query",
+         {"api_key": "key"}, {"Information": "Invalid API key"}),
+    ],
+)
+def test_provider_http_success_with_error_body_is_not_saved(setup_app, name, url, payload, body):
+    client, _app, admin = setup_app
+    with respx.mock(assert_all_called=True) as router:
+        router.get(url).mock(return_value=httpx.Response(200, json=body))
+        response = client.post(
+            f"{PATH}/providers/{name}", headers=admin,
+            json={**payload, "expected_version": 0, "reason": REASON},
+        )
+    assert response.status_code == 502
+    assert f"provider.{name}" not in state(client, admin)["credential_versions"]
+
+
+def test_provider_validation_does_not_echo_short_keys_in_upstream_errors(setup_app):
+    client, _app, admin = setup_app
+    with respx.mock:
+        respx.get("https://api.polygon.io/v3/reference/tickers/AAPL").mock(
+            return_value=httpx.Response(400, text="bad key: xyz")
+        )
+        response = client.post(
+            f"{PATH}/providers/polygon", headers=admin,
+            json={"expected_version": 0, "reason": REASON, "api_key": "xyz"},
+        )
+    assert response.status_code == 502
+    assert "xyz" not in response.text
+
+
+def test_verified_status_requires_active_version_route_and_validation_context(setup_app):
+    client, app, admin = setup_app
+    with respx.mock:
+        respx.get("https://api.polygon.io/v3/reference/tickers/AAPL").mock(
+            return_value=httpx.Response(200, json={"status": "OK", "results": {"ticker": "AAPL"}})
+        )
+        response = client.post(
+            f"{PATH}/providers/polygon", headers=admin,
+            json={"expected_version": 0, "reason": REASON, "api_key": "verified-key"},
+        )
+    assert response.status_code == 200
+    assert state(client, admin)["verified_data_routing"]["instruments"] == "polygon"
+    c = app.state.paper_runtime.current
+    store = PlatformCredentials(c.db, c.vault, c.clock, "paper")
+    values = store.read("provider.polygon").values
+    store.save("provider.polygon", {**values, "verification_context": "old-context"},
+               expected_version=1, actor="admin", reason=REASON)
+    assert "instruments" not in state(client, admin)["verified_data_routing"]
+
+
 def test_saved_provider_keys_are_not_returned_and_clear_is_an_explicit_tombstone(setup_app):
     client, app, admin = setup_app
     payload = {"expected_version": 0, "reason": REASON, "api_key": "test-provider-key-123456"}
-    response = client.post(f"{PATH}/providers/polygon", headers=admin, json=payload)
+    with respx.mock:
+        respx.get("https://api.polygon.io/v3/reference/tickers/AAPL").mock(
+            return_value=httpx.Response(200, json={"status": "OK", "results": {"ticker": "AAPL"}})
+        )
+        response = client.post(f"{PATH}/providers/polygon", headers=admin, json=payload)
     assert response.status_code == 200, response.text
-    assert not response.json()["validated_online"]
+    assert response.json()["validated_online"]
     assert payload["api_key"] not in str(state(client, admin))
     response = client.post(
         f"{PATH}/providers/polygon",

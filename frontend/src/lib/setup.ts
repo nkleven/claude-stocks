@@ -21,6 +21,7 @@ export interface SetupStatus {
   active_runs: Record<string, number>;
   config_sha256: string;
   data_routing: Record<string, string | null>;
+  verified_data_routing: Record<string, string>;
   providers: { name: string; capabilities: string[]; latency: string }[];
   notifications: { enabled: boolean; email_configured: boolean; channels: string[] };
 }
@@ -31,6 +32,24 @@ export const SETUP_STEPS = [
 ] as const;
 export const SETUP_SECTIONS: SetupSection[] = ["mfa", "broker", "providers", "notifications", "risk", "strategies"];
 export const SETUP_REASON = "Review and confirm this first-run paper configuration.";
+
+export type SetupStepState = "complete" | "skipped" | "pending";
+
+/** Reflect saved acknowledgements, rather than the step currently being viewed. */
+export function setupStepStates(status: SetupStatus): SetupStepState[] {
+  const states: SetupStepState[] = [status.password_change_required ? "pending" : "complete"];
+  for (const section of SETUP_SECTIONS) {
+    if (!(section in status.progress) ||
+      (section === "broker" && !status.connection_saved) ||
+      (section === "mfa" && status.mfa_required && !status.mfa_enabled)) {
+      states.push("pending");
+    } else {
+      states.push(status.progress[section] ? "skipped" : "complete");
+    }
+  }
+  states.push(status.completed_at ? "complete" : "pending");
+  return states;
+}
 
 /** What a paper account holds when setup refuses it, as shown for approval to close it. */
 export interface NotFlatAccount {
