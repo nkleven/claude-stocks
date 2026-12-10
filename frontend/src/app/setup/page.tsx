@@ -6,6 +6,7 @@ import { useSession } from "@/components/Shell";
 import { api, isAdmin, logout, post } from "@/lib/api";
 import { firstIncomplete, SETUP_REASON, SETUP_STEPS, type SetupSection, type SetupStatus } from "@/lib/setup";
 import { BrokerStep, MfaStep, NotificationStep, PasswordStep, ProfileStep, ProviderStep, ReviewStep, StrategyStep } from "./steps";
+import { SetupWelcome } from "./Welcome";
 
 export default function SetupPage() {
   const session = useSession();
@@ -65,11 +66,12 @@ export default function SetupPage() {
       <h2>Setup is complete</h2><p>Your choices are saved. Home shows whether the autopilot is running, paused or waiting for the market.</p><Link href="/">Go to the control center</Link>
     </section>}
     {props && status?.writable && !status.completed_at && isAdmin(session?.role) && <>
+      <SetupWelcome fresh={Object.keys(status.progress).length === 0} />
       <nav aria-label="Setup steps"><ol className="setup-steps">{SETUP_STEPS.map((title, index) => <li key={title}>
         <button disabled={busy || (status.password_change_required && index !== 0)} aria-current={step === index ? "step" : undefined}
           onClick={() => { setStep(index); setError(undefined); }}>{index + 1}. {title}</button>
       </li>)}</ol></nav>
-      {!status.vault_ready && <div className="setup-alert" role="alert">This host is missing persistent credential encryption. The host administrator must finish the encryption-key installation before accounts or MFA can be saved. Do not enter broker keys yet.</div>}
+      {!status.vault_ready && <div className="setup-alert" role="alert">This host is missing persistent credential encryption. The host administrator must finish the encryption-key installation before accounts or MFA can be saved. Do not enter broker keys yet. On the host, run <code>python3 scripts/init_env.py</code>, then restart the stack.</div>}
       <section className="panel" aria-labelledby="setup-heading" aria-busy={busy}>
         <p className="muted small">STEP {step + 1} OF {SETUP_STEPS.length}</p><h2 id="setup-heading">{SETUP_STEPS[step]}</h2>
         <fieldset className="settings-fieldset" disabled={busy}>

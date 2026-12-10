@@ -9,6 +9,15 @@ export interface AutopilotStatus {
   exits_allowed: boolean;
   market_clock: { is_open: boolean; timestamp: string; next_open: string | null; next_close: string | null };
   next_job: { kind: string; scheduled_at: string } | null;
+  /** Latest record per job kind (absent before the worker has run it). */
+  last_runs?: Partial<Record<string, JobRun | null>>;
+}
+
+export interface JobRun {
+  status: string;
+  started_at: string;
+  finished_at: string | null;
+  error: string | null;
 }
 
 export interface OperatorOverview {

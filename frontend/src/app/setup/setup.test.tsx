@@ -184,4 +184,22 @@ describe("Resumable first-run setup", () => {
     expect(screen.getByRole("button", { name: "Start autopilot" })).toHaveProperty("disabled", true);
     expect(post).not.toHaveBeenCalled();
   });
+
+  it("opens the first-run overview on a fresh install without blocking the steps", async () => {
+    render(<SetupPage />);
+    const overview = (await screen.findByText("How setup and paper trading work")).closest("details");
+    expect(overview?.open).toBe(true);
+    expect(within(overview as HTMLElement).getByRole("link", { name: "paper dashboard" })).toBeDefined();
+    expect(within(overview as HTMLElement).getByText(/never kept in your browser/)).toBeDefined();
+    expect(within(overview as HTMLElement).getByText(/They add no points to\s+the score/)).toBeDefined();
+    expect(screen.getByRole("heading", { name: "Account security" })).toBeDefined();
+    expect(sessionStorage.setItem).not.toHaveBeenCalled();
+  });
+
+  it("collapses the overview once setup has progress", async () => {
+    vi.mocked(api).mockResolvedValue(status({ progress: { mfa: true } }));
+    render(<SetupPage />);
+    const overview = (await screen.findByText("How setup and paper trading work")).closest("details");
+    expect(overview?.open).toBe(false);
+  });
 });

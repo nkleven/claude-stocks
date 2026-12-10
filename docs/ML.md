@@ -11,6 +11,11 @@ training to use, and what it cannot do. Code: `backend/ai/`.
 > model, prediction or score can change a risk limit, a halt or the kill
 > switch (enforced by architecture tests, `tests/unit/test_architecture.py`).
 
+**Effect on trading today:** none. The daily scanner attaches forecasts to its
+candidates for display and monitoring, but its `objective-2` scoring gives them 0
+points. Strategies, the risk engine and the order path never read them. See
+[How it works § 7](HOW_IT_WORKS.md#7-where-ai-is-used-and-where-it-is-not).
+
 Every result in this repository's tests was produced on **synthetic** data
 (random walks and AR(1) series with an injected, known effect). No model has
 been trained or evaluated on real market data in this repository, and nothing

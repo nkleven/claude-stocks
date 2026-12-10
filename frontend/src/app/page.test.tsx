@@ -61,4 +61,34 @@ describe("paper control center", () => {
     expect(screen.queryByRole("button", { name: "Resume entries" })).toBeNull();
     expect(post).not.toHaveBeenCalled();
   });
+
+  it("shows a first-session checklist from recorded jobs until a cycle completes", async () => {
+    const at = new Date().toISOString();
+    state = {
+      ...state,
+      last_runs: {
+        reconciliation: { status: "ok", started_at: at, finished_at: at, error: null },
+        ingestion: { status: "failed", started_at: at, finished_at: at, error: "provider unavailable" },
+        market_analysis: null, trading_cycle: null,
+      },
+    };
+    render(<Overview />);
+    expect(await screen.findByRole("heading", { name: "Getting ready for the first paper session" })).toBeDefined();
+    expect(screen.getByText(/retried every 5 minutes.*provider unavailable/)).toBeDefined();
+    expect(screen.getByText(/Without a scan, the next session uses the configured stock list/)).toBeDefined();
+    expect(screen.getByText(/this checklist is not a promise of a trade/)).toBeDefined();
+  });
+
+  it("hides the checklist after the first completed cycle and without job records", async () => {
+    const at = new Date().toISOString();
+    state = { ...state, last_runs: { trading_cycle: { status: "succeeded", started_at: at, finished_at: at, error: null } } };
+    const { unmount } = render(<Overview />);
+    await screen.findByText(/The next trading cycle is scheduled/);
+    expect(screen.queryByRole("heading", { name: "Getting ready for the first paper session" })).toBeNull();
+    unmount();
+    state = { ...state, last_runs: undefined };
+    render(<Overview />);
+    await screen.findByText(/The next trading cycle is scheduled/);
+    expect(screen.queryByRole("heading", { name: "Getting ready for the first paper session" })).toBeNull();
+  });
 });
