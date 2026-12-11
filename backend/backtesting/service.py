@@ -138,6 +138,11 @@ class BacktestService:
             raise ValueError(
                 f"unknown strategy {name!r} (known: {', '.join(sorted(STRATEGY_CLASSES))})"
             )
+        if name == "claude_trader":
+            raise ValueError(
+                "claude_trader cannot be backtested: its decisions come from live Claude API "
+                "calls on point-in-time snapshots, recorded only as paper trading runs"
+            )
         entry = self.config.strategies.get(name)
         params = {**(entry.params if entry else {}), **dict(overrides or {})}
         try:

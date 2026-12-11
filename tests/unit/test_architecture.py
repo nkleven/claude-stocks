@@ -468,6 +468,41 @@ def test_ai_code_cannot_reach_risk_controls_strategies_or_the_api():
         assert not bad, f"{module} can reach {bad}"
 
 
+def test_llm_client_cannot_reach_risk_brokers_execution_or_strategies():
+    """The Claude API client (backend.llm) only talks to the model provider. Like
+    backend.ai, no chain of imports from it reaches risk code, a broker, the
+    execution package (gateway, orders), strategies or the API, and it calls no
+    order or risk-control function, so an LLM response can never place an order
+    or change a limit, a halt or the kill switch: it becomes a strategy signal
+    that passes the risk engine like any other."""
+    forbidden = (
+        "backend.risk",
+        "backend.database.repositories.risk",
+        "backend.execution",
+        "backend.brokerages",
+        "backend.strategies",
+        "backend.backtesting",
+        "backend.api",
+        "backend.container",
+        "backend.settings",
+    )
+    sources = [m for m in MODULES if in_package(m, "backend.llm")]
+    assert {"backend.llm.client", "backend.llm.prompt"} <= set(sources)
+    for module in sources:
+        bad = {d for d in closure(module) if in_package(d, *forbidden)}
+        assert not bad, f"{module} can reach {bad}"
+        assert not {
+            "submit_order",
+            "cancel_order",
+            "approve",
+            "reset_halt",
+            "deactivate_kill_switch",
+            "activate_kill_switch",
+        } & set(calls(module)), module
+    # The strategy that uses it is covered by the strategy rules above.
+    assert "backend.strategies.claude_trader.service" in MODULES
+
+
 def test_the_data_layer_does_not_depend_on_ai_code():
     for module in MODULES:
         if in_package(module, "backend.data", "backend.database", "backend.core"):
