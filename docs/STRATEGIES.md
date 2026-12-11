@@ -111,6 +111,56 @@ Relative strength ranks only symbols with fresh, sufficient data, needs at
 least 5 of them, and holds everything if the benchmark is missing or stale.
 With today's static universe list the ranking carries survivorship bias.
 
+### `claude_trader` (experimental, paper only, disabled by default)
+
+`claude_trader` is not a fixed rule. Once per session, after the close, the
+worker's market-analysis job sends Claude a point-in-time snapshot of the
+scanner's top candidates and of `claude_trader`'s own holdings. Claude returns
+one decision per symbol: BUY, SELL or HOLD, with entry, stop, target,
+confidence, horizon and a short reason. Code checks every decision before it
+is stored; the checks are in `backend/strategies/claude_trader/validation.py`.
+During the next session the stored plan becomes signals. The same risk engine,
+regime policy, gateway, stops and exit policy as every other strategy then
+apply.
+
+| Claude controls (paper only) | Claude cannot touch |
+|---|---|
+| Which candidates to propose buying, at most `max_new_entries_per_day` a day | Position size: the risk engine sizes every order |
+| Stop and target levels, which must be 0.5–4 ATR from entry, long only | Risk limits, halts, the kill switch, the regime policy and the live gate |
+| Closing positions that `claude_trader` itself opened | Positions opened by any other strategy |
+| HOLD, which is always allowed | Live trading: in live mode it holds and raises a warning |
+
+A BUY re-checks the latest completed bar before it becomes a signal. It is
+skipped if the close is already outside Claude's stop or target, or is more
+than 2 ATR above the 20-day average. Confidence is stored as *uncalibrated*.
+The strategy cannot be backtested, because its decisions come from live API calls.
+
+Parameters (`strategies.claude_trader` in `config/trading.yaml`; unknown keys
+and out-of-range values are rejected):
+
+| Key | Default | Range | Meaning |
+|---|---|---|---|
+| `model` | `claude-opus-5-5` | listed Claude models | the model to call |
+| `effort` | `high` | low–max | how hard the model thinks; higher costs more |
+| `max_candidates` | 20 | 1–50 | scanner candidates sent each session (plus held symbols) |
+| `max_new_entries_per_day` | 2 | 0–5 | the most BUYs accepted per session; 0 means exits only |
+| `max_calls_per_day` | 3 | 1–10 | the most API calls per calendar day; only one successful call per session counts |
+| `monthly_budget_usd` | 25 | > 0, ≤ 1000 | no more calls this month once the estimated spend reaches this |
+
+**Turning it on:**
+
+1. Save a Claude API key in **Connections**, or set `ANTHROPIC_API_KEY`.
+2. Enable the strategy in **Settings**, or set `enabled: true` in YAML and
+   restart the worker.
+
+With no key, every symbol is HOLD with the reason "Claude API key not configured".
+
+**Costs** are roughly $0.10–0.40 per session at the defaults. Each call's actual
+token usage and estimated cost are stored, and the AI analysis page shows the
+month-to-date spend against the budget. As with every strategy here, there is
+no promise of profit. Its paper results are new evidence to weigh, not a
+demonstrated edge.
+
 ## Indicator conventions
 
 Implemented in `backend/strategies/indicators.py` as pure pandas functions:

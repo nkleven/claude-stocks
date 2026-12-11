@@ -167,6 +167,11 @@ class Settings(BaseSettings):
     alpha_vantage_api_key: SecretStr | None = None
     alpha_vantage_base_url: str = "https://www.alphavantage.co"
 
+    # Claude API key for the paper-only claude_trader strategy. A key saved in
+    # Connections (vault entry ``llm.anthropic``) takes precedence over this
+    # ANTHROPIC_API_KEY environment variable.
+    anthropic_api_key: SecretStr | None = None
+
     csv_data_dir: Path | None = None
 
     # SEC EDGAR asks every client to identify itself with a User-Agent naming the
@@ -221,6 +226,7 @@ class Settings(BaseSettings):
         "polygon_api_key",
         "finnhub_api_key",
         "alpha_vantage_api_key",
+        "anthropic_api_key",
         "csv_data_dir",
         "redis_url",
         "sec_edgar_user_agent",

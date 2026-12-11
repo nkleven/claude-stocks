@@ -195,6 +195,30 @@ def save_provider(
     return {"version": version, "configured": not body.clear, "validated_online": not body.clear}
 
 
+@router.post("/llm/anthropic")
+def save_claude_key(
+    body: ProviderRequest,
+    user: CurrentUser = Depends(require_admin),
+    c: AppContainer = Depends(get_container),
+):
+    """Save (or clear) the Claude API key used by the paper-only claude_trader
+    strategy, encrypted in the vault like provider keys. It is not tested online
+    here; the first decision step reports a bad key as an API error (HOLD)."""
+    store = _credentials(c)
+    key = body.api_key.get_secret_value().strip()
+    if not body.clear and not key:
+        raise HTTPException(422, "Enter the Claude API key before saving.")
+    version = _call(
+        store.save,
+        "llm.anthropic",
+        None if body.clear else {"api_key": key},
+        expected_version=body.expected_version,
+        actor=user.username,
+        reason=body.reason,
+    )
+    return {"version": version, "configured": not body.clear, "validated_online": False}
+
+
 @router.post("/email")
 def save_email(
     body: EmailRequest,
