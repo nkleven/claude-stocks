@@ -1508,3 +1508,55 @@ class UsageEvent(Base):
     quantity: Mapped[int] = mapped_column(Integer, default=1)
     actor: Mapped[str] = mapped_column(String(64))
     ts: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+
+
+# -- claude_trader: audited Claude API decisions (paper only) ------------------------------
+
+
+class ClaudeTraderCall(Base):
+    """One attempt by the ``claude_trader`` strategy to get the next session's
+    decisions from the Claude API, kept in full for audit: the exact context
+    sent, the raw response, the parsed and validated decisions, the decisions
+    dropped (with why), tokens, estimated cost and the model that answered.
+
+    Rows that made no API call (disabled, live mode, no key, budget or call limit
+    reached) are recorded too, with ``api_called = false`` and the reason, so the
+    panel can explain why there were no decisions on a day."""
+
+    __tablename__ = "claude_trader_calls"
+    __table_args__ = (
+        CheckConstraint("mode IN ('paper', 'live')", name="valid_mode"),
+        CheckConstraint("cost_usd >= 0", name="non_negative_cost"),
+        Index("ix_claude_trader_calls_for_session", "for_session", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime())
+    session_date: Mapped[date] = mapped_column(Date)  # the session whose data was used
+    for_session: Mapped[date] = mapped_column(Date)  # the session the decisions apply to
+    mode: Mapped[str] = mapped_column(String(8))
+    status: Mapped[str] = mapped_column(String(24))
+    reason: Mapped[str | None] = mapped_column(Text)
+    api_called: Mapped[bool] = mapped_column(Boolean, default=False)
+    model_requested: Mapped[str] = mapped_column(String(64))
+    model_used: Mapped[str | None] = mapped_column(String(64))
+    effort: Mapped[str] = mapped_column(String(16))
+    prompt_version: Mapped[str] = mapped_column(String(16))
+    prompt_sha256: Mapped[str | None] = mapped_column(String(64))
+    system_prompt: Mapped[str | None] = mapped_column(Text)
+    context: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
+    raw_response: Mapped[str | None] = mapped_column(Text)
+    parsed: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
+    decisions: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list)
+    dropped: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list)
+    stop_reason: Mapped[str | None] = mapped_column(String(32))
+    request_id: Mapped[str | None] = mapped_column(String(128))
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cache_read_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cache_creation_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    config_sha256: Mapped[str] = mapped_column(String(64))
+    actor: Mapped[str] = mapped_column(String(64))

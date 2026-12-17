@@ -211,6 +211,41 @@ export function BrokerStep({ status, act, next, reload, reason = SETUP_REASON, s
   </div>;
 }
 
+export function ClaudeKeyStep({ status, act, reload, reason = SETUP_REASON }: Props) {
+  const [message, setMessage] = useState<string>();
+  const version = status.credential_versions["llm.anthropic"] ?? 0;
+  function save(e: FormEvent<HTMLFormElement>) {
+    const { get, form } = values(e);
+    void act(async () => {
+      setMessage(undefined);
+      await post("/api/v1/setup/llm/anthropic", { expected_version: version, reason, api_key: get("api_key") });
+      form.reset();
+      await reload();
+      setMessage("Claude API key saved encrypted. It is used by the paper-only Claude trader when that strategy is enabled in Settings.");
+    });
+  }
+  function clear() {
+    void act(async () => {
+      setMessage(undefined);
+      await post("/api/v1/setup/llm/anthropic", { expected_version: version, reason, clear: true });
+      await reload();
+      setMessage("Saved Claude API key removed. The ANTHROPIC_API_KEY environment variable is used if the host sets one.");
+    });
+  }
+  return <section className="stack" aria-labelledby="claude-key">
+    <h3 id="claude-key">Claude API key (optional)</h3>
+    <p>Used only by the <strong>claude_trader</strong> strategy, which is paper-only and off by default. Each session it makes one Claude API call that costs money; the strategy stops calling once its monthly budget is reached. The key is not tested online here; a bad key shows up as an API error and the strategy holds.</p>
+    <p><strong>{version > 0 ? `Saved (revision ${version})` : "No saved key"}</strong>{version > 0 ? "" : ": the ANTHROPIC_API_KEY environment variable is used if set."}</p>
+    <p><a href="https://platform.claude.com/settings/keys" target="_blank" rel="noreferrer">Create a key in the Claude Console</a></p>
+    <form className="stack" onSubmit={save}>
+      <Field label="Claude API key" name="api_key" type="password" autoComplete="off" />
+      <Continue disabled={!status.vault_ready}>Save Claude API key</Continue>
+    </form>
+    {version > 0 && <button type="button" onClick={clear}>Remove saved Claude API key</button>}
+    {message && <p role="status">{message}</p>}
+  </section>;
+}
+
 export function ProviderStep({ status, act, done, reload, reason = SETUP_REASON, standalone = false }: Props) {
   const [message, setMessage] = useState<string>();
   const savedExtraProviders = status.providers.some((provider) => (status.credential_versions[`provider.${provider.name}`] ?? 0) > 0);

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { BrokerStep, NotificationStep, ProviderStep } from "@/app/setup/steps";
+import { BrokerStep, ClaudeKeyStep, NotificationStep, ProviderStep } from "@/app/setup/steps";
 import { useSession } from "@/components/Shell";
 import { Loading, Panel } from "@/components/ui";
 import { api, isAdmin } from "@/lib/api";
@@ -40,6 +40,7 @@ function Connections() {
     {props && status?.writable && <fieldset className="settings-fieldset stack" disabled={busy || reason.trim().length < 3}>
       <Panel title="Paper broker account"><BrokerStep {...props} /></Panel>
       <Panel title="Market-data providers"><ProviderStep {...props} /></Panel>
+      <Panel title="Claude trader (paper only)"><ClaudeKeyStep {...props} /></Panel>
       <Panel title="E-mail delivery"><NotificationStep {...props} /></Panel>
     </fieldset>}
   </div>;

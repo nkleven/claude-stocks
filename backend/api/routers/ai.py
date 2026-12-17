@@ -401,3 +401,35 @@ def run_model_monitoring(
 ):
     """Resolve due prediction labels and notify drift. Changes no model."""
     return container.monitor.run()
+
+
+# -- claude_trader (paper only) --------------------------------------------------------------
+
+
+def _claude(container: AppContainer):
+    if container.claude_trader is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "claude_trader is unavailable")
+    return container.claude_trader
+
+
+@router.get("/claude-trader")
+def claude_trader_summary(
+    limit: int = Query(default=10, ge=1, le=50),
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+):
+    """The paper-only Claude trader: latest decisions with reasons, month-to-date
+    estimated cost against the budget, and the win/loss summary of its trades."""
+    return _claude(container).summary(limit)
+
+
+@router.get("/claude-trader/calls/{call_id}")
+def claude_trader_call(
+    call_id: int,
+    _: CurrentUser = Depends(require_viewer),
+    container: AppContainer = Depends(get_container),
+):
+    doc = _claude(container).call(call_id)
+    if doc is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such claude_trader call")
+    return doc

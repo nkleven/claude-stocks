@@ -111,7 +111,7 @@ def test_cli_strategies_and_signals(env):
     assert len(check["strategies_enabled"]) == 5
 
     r = runner.invoke(app, ["strategies"])
-    assert r.exit_code == 0 and len(json.loads(r.stdout)) == 8
+    assert r.exit_code == 0 and len(json.loads(r.stdout)) == 9
 
     r = runner.invoke(app, ["signals", "generate", "--date", "2024-07-05", "--symbols", "AAPL"])
     assert r.exit_code == 0, r.output

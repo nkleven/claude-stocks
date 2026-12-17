@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from backend.core.config import StrategyEntry, format_validation_errors
 from backend.core.errors import ConfigurationError
 from backend.strategies.base import Strategy
+from backend.strategies.claude_trader.strategy import ClaudeTraderStrategy
 from backend.strategies.library import (
     BreakoutStrategy,
     MeanReversionStrategy,
@@ -31,6 +32,7 @@ STRATEGY_CLASSES: dict[str, type[Strategy]] = {
         RelativeStrengthStrategy,
         VolumeStrategy,
         PullbackStrategy,
+        ClaudeTraderStrategy,
     )
 }
 

@@ -396,7 +396,8 @@ More detail: [DAILY_SCANNER.md](DAILY_SCANNER.md),
 
 Models produce probabilities and estimates with known error. They never place
 orders or change risk limits, and every model-driven trade still passes the
-risk engine.
+risk engine. The optional Claude trader (below) is the only place an AI proposes
+trades, and only on the paper account.
 
 ### Analyze a symbol
 
@@ -440,6 +441,58 @@ of the reviewed champion; a stale selection is refused. Paper controls refuse li
 mode. All model outputs stay advisory; promotion cannot change any risk limit.
 System health and the audit log explain skipped training or refused promotion.
 Advanced research details remain in [ML.md](ML.md).
+
+### Claude trader (experimental, paper only)
+
+The **Claude trader** panel at the top of this page reports on the opt-in
+`claude_trader` strategy. When it is on, Claude reads a snapshot of the market
+once per session, after the close, and proposes BUY, SELL or HOLD for each
+candidate. The panel shows:
+
+- **Status**: enabled or disabled, paper only, whether an API key is saved, and
+  the model and effort in use.
+- **Today's decisions**: each symbol's action, entry/stop/target, confidence and
+  Claude's reason. Decisions that code rejected are listed separately, with the
+  reason they were dropped.
+- **Cost**: month-to-date estimated spend against the monthly budget (default $25).
+  Once the budget is reached, no more calls are made until next month.
+- **Results**: its paper trades, wins, losses and realized P&L.
+
+**What Claude controls.** On the paper account only, Claude can:
+
+- propose a few new entries per session (default at most 2), with stop and
+  target levels;
+- close positions that `claude_trader` itself opened.
+
+**What it cannot touch.** Claude cannot:
+
+- size an order;
+- change risk limits, halts or the kill switch;
+- close another strategy's positions;
+- trade in live mode.
+
+Every proposal still goes through the risk engine. **Journal → decision chain**
+shows Claude's reason next to the risk engine's verdict, and **Strategies**
+compares its results with the rule-based strategies.
+
+**To turn it on (administrator):**
+
+1. In **Connections → Claude trader (paper only)**, paste a Claude API key from
+   the Claude Console and click **Save**. Alternatively, the host can set
+   `ANTHROPIC_API_KEY`.
+2. In **Settings**, enable the `claude_trader` strategy and save.
+3. The worker picks up both changes without a restart. If you edited
+   `config/trading.yaml` by hand, restart the worker.
+
+**To turn it off,** disable the strategy in **Settings**, or remove the key in
+**Connections**. With no key, it holds everything. Positions it already opened
+keep their protective stops and the normal exit rules.
+
+**Costs.** Expect roughly $0.10–0.40 per session with the default settings,
+billed by Anthropic to the key's account. The figures shown are estimates from
+recorded token usage. Check your Anthropic Console for the actual bill. There
+is no promise of profit: Claude's confidence is uncalibrated and it has no
+track record.
 
 ### Models and events
 

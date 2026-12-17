@@ -76,6 +76,14 @@ def saved_paper_settings(defaults: Settings, snapshot: CredentialSnapshot) -> Se
             raise ConfigurationError("Saved Alpaca data connection is invalid. Reconnect in Setup.")
         values["alpaca_api_key_id"] = SecretStr(entry["key_id"]) if entry else None
         values["alpaca_api_secret_key"] = SecretStr(entry["secret_key"]) if entry else None
+    if "llm.anthropic" in versions:
+        entry = saved.get("llm.anthropic")
+        if entry is not None and set(entry) != {"api_key"}:
+            raise ConfigurationError(
+                "Saved Claude API key is invalid. Save it again in Connections."
+            )
+        if entry is not None:
+            values["anthropic_api_key"] = SecretStr(entry["api_key"])
     if "notifications.email" in versions:
         entry = saved.get("notifications.email")
         required = {"host", "port", "security", "from", "to"}

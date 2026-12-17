@@ -15,6 +15,7 @@ from backend.core.config import LoadedTradingConfig
 from backend.core.enums import Timeframe
 from backend.core.provenance import json_document
 from backend.database.models import (
+    ClaudeTraderCall,
     Instrument,
     Order,
     PaperRun,
@@ -203,6 +204,7 @@ class OperatorRecords:
                 else None
             )
             watchlist = s.get(SessionWatchlist, entry.watchlist_id) if entry.watchlist_id else None
+            claude = _claude_decision(s, signal, trade.symbol, self.clock.now())
             return json_document(
                 {
                     "paper_run": _run_document(run),
@@ -238,6 +240,9 @@ class OperatorRecords:
                     }
                     if signal
                     else None,
+                    # claude_trader only: Claude's stored decision behind the signal,
+                    # shown next to the risk engine's verdicts below.
+                    "claude_decision": claude,
                     "signal_reference": entry.signal_ref,
                     "risk_decisions": [
                         {
@@ -405,3 +410,27 @@ class OperatorRecords:
                     "rules can exit earlier. Missing or ambiguous journal matches stay unknown.",
                 }
             )
+
+
+def _claude_decision(
+    s: Session, signal: SignalRecord | None, symbol: str, now: Any
+) -> dict[str, Any] | None:
+    """The claude_trader decision a signal came from (linked by ``claude_call_id``)."""
+    if signal is None or signal.strategy != "claude_trader":
+        return None
+    call_id = (signal.indicators or {}).get("claude_call_id")
+    if not isinstance(call_id, int | float):
+        return None
+    call = s.get(ClaudeTraderCall, int(call_id))
+    if call is None or call.created_at > now:
+        return None
+    decision = next((d for d in call.decisions or [] if d.get("symbol") == symbol), None)
+    return {
+        "call_id": call.id,
+        "for_session": call.for_session,
+        "decided_at": call.created_at,
+        "model_used": call.model_used,
+        "market_view": call.reason,
+        "decision": decision,
+        "cost_usd": call.cost_usd,
+    }

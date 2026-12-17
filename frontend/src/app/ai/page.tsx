@@ -7,6 +7,7 @@ import type { Model } from "@/lib/types";
 import { useApi } from "@/lib/useApi";
 import { useState, type FormEvent } from "react";
 import { ModelReview } from "@/components/ModelReview";
+import { ClaudeTraderPanel } from "@/components/ClaudeTraderPanel";
 import { useSession } from "@/components/Shell";
 import { isAdmin } from "@/lib/api";
 import type { SettingsState } from "@/app/config/PaperSettings";
@@ -127,6 +128,7 @@ export default function AiAnalysis() {
         {settings.data && <p>Weekly research: <strong>{settings.data.config.ai.weekly_maintenance_enabled ? "enabled" : "off"}</strong>. Automatic paper promotion: <strong>{settings.data.config.ai.auto_promote_in_paper ? "opted in" : "off"}</strong>. Both are off by default. Change them in <a href="/config">reviewed settings</a>.</p>}
         <p>New suite models are challengers. Automatic promotion requires real data, better out-of-sample calibration and Brier score, an established champion with enough monitoring observations, and no drift alert. Regression challengers need human review. Job results and refusal reasons appear in System health and the audit log.</p>
       </Panel>
+      <ClaudeTraderPanel />
       <Lookup />
       <Panel title="Models">
         <Loading error={models.error} loading={models.loading && !models.data} />

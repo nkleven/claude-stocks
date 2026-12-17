@@ -40,7 +40,8 @@ def test_list_strategies(client):
     r = client.get("/api/v1/strategies", headers=token(client, "viewer"))
     assert r.status_code == 200
     body = {s["name"]: s for s in r.json()}
-    assert len(body) == 8
+    assert len(body) == 9
+    assert body["claude_trader"]["enabled"] is False  # opt-in, paper only
     assert {name for name, strategy in body.items() if strategy["enabled"]} == {
         "trend_following",
         "breakout",

@@ -66,6 +66,7 @@ from backend.execution.service import TradingService
 if TYPE_CHECKING:
     from backend.ai.service import AIService
     from backend.container import AppContainer
+    from backend.strategies.claude_trader.service import ClaudeTraderService
 
 log = get_logger(__name__)
 
@@ -92,6 +93,7 @@ class TradingWorker:
         reload_config: Callable[[], AppContainer] | None = None,
         allow_unconfigured_paper: bool = False,
         ai: AIService | None = None,
+        claude_trader: ClaudeTraderService | None = None,
     ):
         if allow_unconfigured_paper and trading is not None and trading.mode != "paper":
             raise ConfigurationError("Setup-waiting workers are paper-only.")
@@ -114,6 +116,9 @@ class TradingWorker:
         self.scanner = scanner
         self.monitor = monitor
         self.ai = ai
+        # Paper-only Claude decision step (after the scanner). Only a worker built
+        # with it calls the API; replays and tools never do.
+        self.claude_trader = claude_trader
         self.heartbeat = heartbeat  # WorkerHeartbeat: progress marks for the health endpoint
         self.recovery = recovery
         self.external_heartbeat = None
@@ -150,6 +155,8 @@ class TradingWorker:
         self.ingestion, self.reporter, self.events = c.ingestion, c.reports, c.notifications
         self.regime, self.scanner, self.monitor = c.regime, c.scanner, c.monitor
         self.ai = c.ai
+        if self.claude_trader is not None:
+            self.claude_trader = c.claude_trader
         self.recovery = PaperDataRecovery(
             self.db,
             self.config,
@@ -513,6 +520,12 @@ class TradingWorker:
                     if status != "failed":
                         status = "partial"
                     summary["monitoring_error"] = redact(f"{type(exc).__name__}: {exc}")[:500]
+            if self.claude_trader is not None and self.claude_trader.enabled:
+                # Never fails the job: any problem means HOLD for claude_trader next
+                # session, recorded on its own audit row and reported as an event.
+                summary["claude_trader"] = self.claude_trader.run(
+                    as_of=self.clock.now(), actor="worker"
+                )
             return status, summary
 
         return self._record("market_analysis", slot, work)

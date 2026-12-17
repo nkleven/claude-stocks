@@ -48,6 +48,8 @@ from backend.regime.service import RegimeService
 from backend.risk.service import RiskService
 from backend.scanner.service import ScannerService
 from backend.strategies.base import Strategy
+from backend.strategies.claude_trader.service import ClaudeTraderService
+from backend.strategies.claude_trader.strategy import ClaudeTraderStrategy
 from backend.strategies.registry import build_strategies
 from backend.strategies.service import SignalService
 from backend.tenancy.service import OrganizationService
@@ -108,6 +110,7 @@ class AppContainer:
     trader: TradingService | None = None
     deployment_settings: Settings | None = None
     credential_versions: tuple[tuple[str, int], ...] = ()
+    claude_trader: ClaudeTraderService | None = None
 
     @property
     def autopilot(self) -> AutopilotService:
@@ -203,6 +206,20 @@ class AppContainer:
             ],
         )
         risk = RiskService(db, trading, clock, calendar, account_mode, events=notifications)
+        # Paper-only Claude decisions: the service refuses outside paper mode, and the
+        # strategy reads its stored decisions (it never calls the API itself).
+        claude_trader = ClaudeTraderService(
+            db,
+            trading,
+            clock,
+            calendar,
+            mode=account_mode,
+            api_key=settings.anthropic_api_key,
+            events=notifications,
+        )
+        for strategy in strategies:
+            if isinstance(strategy, ClaudeTraderStrategy):
+                strategy.bind(claude_trader)
         if ai is None:
             key, key_persistent = settings.effective_model_signing_key()
             if not key_persistent:
@@ -297,6 +314,7 @@ class AppContainer:
             trader,
             deployment_settings,
             credential_snapshot.versions,
+            claude_trader,
         )
 
     def reconfigured(

@@ -698,6 +698,31 @@ def test_market_analysis_runs_once_after_ingestion(setup, db):
     assert run.status == "succeeded" and run.summary["scanner_run_id"] == 7
 
 
+@pytest.mark.parametrize("outcome", ["ok", "error"])
+def test_claude_trader_step_runs_after_the_scanner_and_never_fails_the_job(setup, db, outcome):
+    calls = []
+
+    class Scanner:
+        def run(self, triggered_by):
+            calls.append("scanner")
+            return {"id": 7, "candidate_count": 0, "status": "succeeded"}
+
+    class Claude:
+        enabled = True
+
+        def run(self, *, as_of, actor):
+            calls.append(("claude", as_of, actor))
+            # The real service never raises; it reports problems as a status.
+            return {"status": outcome, "call_id": 1}
+
+    w = setup.worker(scanner=Scanner(), claude_trader=Claude())
+    setup.clock.set(datetime(2024, 7, 10, 21, 5, tzinfo=UTC))
+    w.tick()
+    assert calls == ["scanner", ("claude", setup.clock.now(), "worker")]
+    run = next(r for r in rows(db, WorkerRun) if r.kind == "market_analysis")
+    assert run.status == "succeeded" and run.summary["claude_trader"]["status"] == outcome
+
+
 def test_market_analysis_waits_for_ingestion(setup, db):
     calls = []
 

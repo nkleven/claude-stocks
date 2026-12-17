@@ -174,11 +174,101 @@ prior-session scanner top picks ───────────┘            
 
 ## 7. Where AI is used, and where it is not
 
-**Short answer: today, AI does not choose or rank stocks, and it never places or
-sizes orders. Picks come from the rule-based scanner and strategies above.**
+**Short answer: by default, AI does not choose or rank stocks, and it never places
+or sizes orders. Picks come from the rule-based scanner and strategies above.**
 "AI" in this project means classical machine-learning models (XGBoost gradient
-boosting, logistic/ridge baselines) and lexicon-based news sentiment. No large
-language model (Claude, GPT or similar) is called anywhere in the system.
+boosting, logistic/ridge baselines) and lexicon-based news sentiment. The one
+exception is an **opt-in, paper-only experiment**, the `claude_trader` strategy
+(below), which is **off by default**. Unless you turn it on, no large language
+model (Claude, GPT or similar) is called anywhere in the system.
+
+### The Claude trader experiment (paper only, off by default)
+
+`claude_trader` is a strategy whose BUY/SELL/HOLD proposals come from the Claude
+API instead of fixed rules. It exists to compare an LLM's judgement with the
+rule-based strategies on the same paper account. It is not a step toward live
+trading.
+
+**What Claude controls (on paper only):**
+
+- once per session, after the close, which of the scanner's top candidates
+  (default 20) to propose buying for the next session, with entry, stop and
+  target levels, a confidence between 0 and 1, and a short reason;
+- whether to close positions that **`claude_trader` itself opened**;
+- HOLD for everything else, which is always an acceptable answer.
+
+**What Claude cannot touch:**
+
+- **Position size.** The risk engine sizes and approves every order exactly as
+  for any other strategy, and can reject any proposal. Claude never sets a quantity.
+- **Limits, halts, the kill switch, the regime policy and the live gate.** None of
+  this code changed, and architecture tests enforce that the Claude client
+  (`backend/llm/`) cannot reach risk, broker or execution code.
+- **Other strategies' positions.** A SELL on a position opened by another
+  strategy is dropped; the existing exit path would refuse it anyway.
+- **Live trading.** The strategy refuses to act outside paper mode. It makes no
+  API call, sends a warning event and holds every symbol.
+
+**How a decision becomes a trade.** In the worker's *market analysis* job, after
+the scanner, the system builds a point-in-time snapshot (account, positions,
+regime, candidate price statistics, scanner scores, other strategies' signals,
+any model forecast with its calibration warning, recent headlines with
+sentiment, and Claude's own last 10 decisions and how they turned out), sends it
+in one API call and gets back one decision per symbol. Code then checks every
+decision:
+
+- the symbol must be one of the candidates sent;
+- long only;
+- `stop < entry < target`, with finite prices;
+- the stop 0.5–4 ATR away;
+- no chasing more than 2 ATR above the 20-day average;
+- at most `max_new_entries_per_day` BUYs (default 2).
+
+Anything invalid is dropped and logged with the reason. During the next session's
+trading cycles the stored decisions become ordinary signals (confidence marked
+*uncalibrated*), after re-checking them against the latest completed bar. From
+there the regime policy, risk engine, order gateway, protective stops, journal and
+reports treat them like any other strategy's. Any problem (no key, API error,
+timeout, refusal, truncated or malformed output, budget reached) means HOLD for
+that session, and the worker carries on.
+
+**Audit.** Every call is stored with:
+
+- the prompt hash and the full snapshot sent;
+- the raw response and the parsed decisions;
+- the decisions dropped and why;
+- tokens, estimated cost and the model that actually answered.
+
+**Journal → decision chain** shows Claude's reason next to the risk engine's
+verdict. **Reports** compare its per-strategy results with the rule-based
+strategies. **AI analysis → Claude trader** shows today's decisions, the cost this
+month and its wins and losses.
+
+**Turning it on and off.**
+
+1. Add a Claude API key in **Connections → Claude trader**, or set the host's
+   `ANTHROPIC_API_KEY`. A saved key takes precedence over the environment variable.
+2. Enable `claude_trader` in **Settings** (or set `strategies.claude_trader.enabled: true`
+   in `config/trading.yaml`).
+3. The worker picks up both changes without a restart. If you edited the YAML
+   file directly, restart the worker.
+
+Disable it the same way. Existing positions it opened keep their protective
+stops and the shared exit policy.
+
+**What it costs.** Each session makes one call to `claude-opus-5-5` at high effort.
+List prices are $4 per million input tokens and $20 per million output tokens,
+and thinking counts as output. With the default 20 candidates, expect roughly
+$0.10 to $0.40 per session, or a few dollars a month. These figures are an
+estimate; the real usage of every call is recorded. Spending is capped:
+
+- at most `max_calls_per_day` calls (default 3) per calendar day;
+- no further calls in the month once the estimated spend reaches
+  `monthly_budget_usd` (default $25).
+
+**No promise of profit.** Claude's confidence is uncalibrated, it cannot be
+backtested (its decisions need live API calls), and it has no track record. Treat
+its paper results as evidence to weigh, nothing more.
 
 ### Does the worker do it?
 
@@ -191,6 +281,7 @@ Partly. The worker runs the AI code, but its output is informational only:
 | **Model training** | the worker's weekly *model maintenance* job (off by default; **Settings → Advisory model lifecycle**) or the CLI (`trading ai train-suite`) | none directly. Produces *challenger* models that must pass purged walk-forward validation and calibration checks |
 | **Model promotion** | an administrator (**AI analysis → Review**), or opt-in automatic paper promotion with strict gates | none directly. Decides which model's forecasts are displayed |
 | **News sentiment** and **event detection** | on demand (AI analysis page, CLI) | none. Used as model features only with `ai.feature_set: tech-sent-v1` |
+| **Claude trader** (opt-in, paper only, off by default) | the worker's *market analysis* job, after the scanner | proposes the `claude_trader` strategy's BUY/SELL/HOLD for the next session; the risk engine still sizes and approves every order (see below) |
 
 On a **fresh install there are no trained models**, so forecasts show as
 "no calibrated production model". That is expected. Nothing has been trained on

@@ -55,7 +55,9 @@ open http://127.0.0.1:3000          # dashboard (API docs: http://127.0.0.1:8000
 
 New here? [How it works](docs/HOW_IT_WORKS.md) explains the site flow, the
 worker's day and where AI is (and is not) used. In short, picks and orders are
-rule-based, and model forecasts are advisory only.
+rule-based, and model forecasts are advisory only. The one exception is the
+opt-in, paper-only `claude_trader` strategy, which is disabled by default. When
+enabled, Claude proposes trades but the risk engine still sizes and approves them.
 
 Sign in as `admin` / `ChangeMe-Admin-1!`. The resumable **/setup** wizard walks
 through a new password, optional MFA with recovery codes, an Alpaca **paper**
