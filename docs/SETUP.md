@@ -15,30 +15,41 @@ If Python is installed but the command opens the Microsoft Store or reports
 Manager, the command directory is `%LOCALAPPDATA%\Python\bin`. Restart VS Code
 and your terminals after changing `PATH`.
 
-### WSL Containers: image builds only
+### Windows without Docker Desktop
 
-On Windows, WSL Containers (`wslc`) can build the existing backend and dashboard
-images without Docker. WSL 2.9.3 or later is required. From PowerShell at the
-repository root:
+Docker Engine and Compose can run inside an Ubuntu WSL 2 distribution without
+Docker Desktop. Install Ubuntu 24.04 using `wsl --install -d Ubuntu-24.04`,
+then in the Ubuntu terminal install the Ubuntu packages:
 
-```powershell
-wsl --version
-wslc version
-wslc build -f docker\Dockerfile -t ai-trading-system-backend:wslc .
-wslc build -f docker\frontend.Dockerfile --build-arg BACKEND_URL=http://api:8000 -t ai-trading-system-frontend:wslc .
+```bash
+sudo apt update
+sudo apt install docker.io docker-compose-v2 docker-buildx
+sudo systemctl enable --now docker
+sudo docker version
+sudo docker compose version
 ```
 
-If package downloads require the approved mirrors described below, pass the
-corresponding `--build-arg PIP_INDEX_URL=...` or
-`--build-arg NPM_CONFIG_REGISTRY=...` to `wslc build`. Unlike Compose, these
-commands do not automatically read build arguments from `.env`. Do not put
-credentials in build arguments or disable TLS verification.
+From PowerShell, open Ubuntu in the existing checkout (replace the path):
 
-This is **not yet a supported replacement for the Compose stack**. The tested
-`wslc` 3.1.0 CLI has no Compose command, and startup ordering, restarts,
-backups, production hardening, and recovery have not been validated together.
-Continue using the existing deployment for running the system; do not start a
-second worker against the same broker account.
+```powershell
+wsl -d Ubuntu-24.04 --cd C:\path\to\claude-stocks
+```
+
+Verify that `docker version` reports a **Linux** client and a running server.
+Run the Compose commands below from the Ubuntu terminal, using `sudo docker
+compose` unless your Linux user has Docker access. Membership in the Docker
+group grants root-equivalent privileges. Some noninteractive WSL installations
+default to root; in that case omit `sudo` and configure a non-root user for
+day-to-day use.
+
+The WSL Engine has its own images and volumes; it does not automatically use
+Docker Desktop data. Before switching an existing installation, take and
+restore a verified backup and preserve the existing vault and signing keys.
+Do not run two workers against the same broker account. Starting Ubuntu starts
+its enabled Docker service; Windows reboot alone does not guarantee that the
+WSL distribution or the trading stack has started.
+
+The separate WSL Containers `wslc` CLI is not a drop-in Compose replacement.
 
 ## Option A: Docker Compose (recommended)
 
@@ -54,6 +65,9 @@ python3 scripts/init_env.py
 docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 curl http://127.0.0.1:8000/ready
 ```
+
+The API, migration, and worker images use separate tags to allow parallel
+builds. After backend changes, rebuild all three with the full command above.
 
 Then open the dashboard at http://127.0.0.1:3000 and sign in as the default
 administrator ([First sign-in](#first-sign-in-the-default-administrator)). The

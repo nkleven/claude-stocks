@@ -56,6 +56,8 @@ services:
 
   migrate:
     <<: *backend
+    # Separate tags avoid parallel builds racing to export the same image name.
+    image: ai-trading-system-backend-migrate:latest
     command: ["migrate"]
     depends_on:
       postgres:
@@ -76,6 +78,7 @@ services:
 
   worker:
     <<: *backend
+    image: ai-trading-system-backend-worker:latest
     command: ["paper-worker"]
     environment:
       DATABASE_URL: postgresql+psycopg://trading:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/trading

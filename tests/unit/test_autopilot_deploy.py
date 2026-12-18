@@ -48,7 +48,11 @@ def test_default_worker_in_every_compose_stack(overlays):
         text=True,
     )
     assert result.returncode == 0, result.stderr
-    worker = json.loads(result.stdout)["services"]["worker"]
+    services = json.loads(result.stdout)["services"]
+    # Parallel builds must not export different results to the same image tag.
+    assert len({services[name]["image"] for name in ("api", "worker", "migrate")}) == 3
+    assert services["api"]["build"] == services["worker"]["build"] == services["migrate"]["build"]
+    worker = services["worker"]
     assert not worker.get("profiles")
     assert worker["command"] == ["paper-worker"]
     assert worker["restart"] == "unless-stopped"

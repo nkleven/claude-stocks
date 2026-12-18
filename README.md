@@ -53,6 +53,9 @@ docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 open http://127.0.0.1:3000          # dashboard (API docs: http://127.0.0.1:8000/docs)
 ```
 
+On Windows, [use Docker Engine and Compose in WSL](docs/SETUP.md#windows-without-docker-desktop)
+without installing Docker Desktop.
+
 New here? [How it works](docs/HOW_IT_WORKS.md) explains the site flow, the
 worker's day and where AI is (and is not) used. In short, picks and orders are
 rule-based, and model forecasts are advisory only. The one exception is the
