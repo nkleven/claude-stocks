@@ -15,6 +15,31 @@ If Python is installed but the command opens the Microsoft Store or reports
 Manager, the command directory is `%LOCALAPPDATA%\Python\bin`. Restart VS Code
 and your terminals after changing `PATH`.
 
+### WSL Containers: image builds only
+
+On Windows, WSL Containers (`wslc`) can build the existing backend and dashboard
+images without Docker. WSL 2.9.3 or later is required. From PowerShell at the
+repository root:
+
+```powershell
+wsl --version
+wslc version
+wslc build -f docker\Dockerfile -t ai-trading-system-backend:wslc .
+wslc build -f docker\frontend.Dockerfile --build-arg BACKEND_URL=http://api:8000 -t ai-trading-system-frontend:wslc .
+```
+
+If package downloads require the approved mirrors described below, pass the
+corresponding `--build-arg PIP_INDEX_URL=...` or
+`--build-arg NPM_CONFIG_REGISTRY=...` to `wslc build`. Unlike Compose, these
+commands do not automatically read build arguments from `.env`. Do not put
+credentials in build arguments or disable TLS verification.
+
+This is **not yet a supported replacement for the Compose stack**. The tested
+`wslc` 3.1.0 CLI has no Compose command, and startup ordering, restarts,
+backups, production hardening, and recovery have not been validated together.
+Continue using the existing deployment for running the system; do not start a
+second worker against the same broker account.
+
 ## Option A: Docker Compose (recommended)
 
 ```bash
