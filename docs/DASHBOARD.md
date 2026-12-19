@@ -47,14 +47,18 @@ halt or kill switch.
 administrator ([SETUP.md](SETUP.md#first-sign-in-the-default-administrator)),
 whose first sign-in opens the resumable **Setup** wizard, beginning with a new
 password. **Account security** in the header changes your own password and
-manages your authenticator/recovery codes. The access
+manages your passkeys, authenticator app (set up by scanning a QR code) and
+recovery codes. The access
 credential is held only in a host-only `Secure`, httpOnly, `SameSite=Strict`
 session cookie; JavaScript receives non-sensitive account metadata, never a JWT.
 No authentication is stored in browser storage. Mutations require a signed,
 session-bound CSRF header. Reloading restores the session from the server; a 401
 signs the user out. Signing out revokes all of that user's sessions.
 The sign-in form accepts either a current authenticator code or a saved
-one-use recovery code when MFA is enabled.
+one-use recovery code when MFA is enabled. **Sign in with a passkey** signs in
+without a username or password (WebAuthn with user verification; it counts as
+two-factor). Passkeys need `localhost` or an HTTPS host name: on an IP address the
+page explains this instead of offering the button.
 
 Remote access requires HTTPS. Cookies are always Secure: do not access the
 dashboard through a plain-HTTP LAN address. Use HTTPS for that address or a local

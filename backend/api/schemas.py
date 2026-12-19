@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -41,6 +42,71 @@ class MfaSetupOut(BaseModel):
 
     secret: str
     provisioning_uri: str
+    # The provisioning URI as a QR code (an SVG data: URI) for authenticator apps to scan.
+    qr_code: str
+
+
+Ceremony = Annotated[str, Field(min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_\-]+$")]
+MAX_CREDENTIAL_JSON = 16_384
+
+
+def _bounded_credential(value: dict[str, Any]) -> dict[str, Any]:
+    if len(json.dumps(value)) > MAX_CREDENTIAL_JSON:
+        raise ValueError("credential is too large")
+    return value
+
+
+class PasskeyOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    created_at: datetime
+    last_used_at: datetime | None
+    backed_up: bool  # synced by a password manager or platform account
+
+
+class PasskeyOptions(BaseModel):
+    """WebAuthn options for the browser, and the id of this one-time ceremony."""
+
+    ceremony: str
+    options: dict[str, Any]
+
+
+class PasskeyRegister(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ceremony: Ceremony
+    name: str = Field(default="Passkey", min_length=1, max_length=64)
+    credential: dict[str, Any]
+
+    _credential = field_validator("credential")(_bounded_credential)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        value = " ".join(value.split())
+        if not value or not value.isprintable():
+            raise ValueError("name must be printable text")
+        return value
+
+
+class PasskeyAdded(BaseModel):
+    passkey: PasskeyOut
+    # Shown once, when the passkey is the account's first second factor.
+    recovery_codes: list[str] | None = None
+
+
+class PasskeyLogin(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ceremony: Ceremony
+    credential: dict[str, Any]
+
+    _credential = field_validator("credential")(_bounded_credential)
+
+
+class PasskeyRemove(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    password: str = Field(min_length=1, max_length=256)
 
 
 class MfaCode(BaseModel):

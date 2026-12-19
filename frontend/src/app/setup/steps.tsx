@@ -3,11 +3,12 @@
 import { WebhookSettings } from "@/components/WebhookSettings";
 
 import Link from "next/link";
-import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { RISK_FIELDS, type Profile, type SettingsState } from "@/app/config/PaperSettings";
 import { useSession } from "@/components/Shell";
 import { Loading } from "@/components/ui";
-import { changePassword, post, restoreSession } from "@/lib/api";
+import { api, changePassword, post, restoreSession } from "@/lib/api";
+import { passkeyProblem, registerPasskey, removePasskey, type Passkey } from "@/lib/passkeys";
 import { money, pct } from "@/lib/format";
 import { firstIncomplete, notFlatAccount, SETUP_REASON, type NotFlatAccount, type SetupSection, type SetupStatus } from "@/lib/setup";
 import type { Notification } from "@/lib/types";
@@ -74,45 +75,109 @@ export function PasswordStep({ status, act, next }: Props) {
   </form>;
 }
 
-export function MfaStep({ status, act, done, reload, standalone = false }: Props) {
-  const [secret, setSecret] = useState<string>();
-  const [codes, setCodes] = useState<string[]>();
-  const [saved, setSaved] = useState(false);
-  return <div className="stack">
-    <p>Protect sign-in with a code from an authenticator app. {status.mfa_required ? "This installation requires it for administrators." : "Recommended, but optional on this installation."}</p>
-    {!status.mfa_enabled && !secret && <button disabled={!status.vault_ready} className="primary" onClick={() => void act(async () => {
-      const result = await post<{ secret: string }>("/api/v1/auth/mfa/setup");
-      setSecret(result.secret);
-    })}>Set up an authenticator</button>}
-    {secret && <form className="stack" onSubmit={(e) => {
-      const { get, form } = values(e);
+function defaultPasskeyName(): string {
+  if (typeof navigator === "undefined") return "Passkey";
+  const agent = navigator.userAgent;
+  if (/iPhone|iPad/.test(agent)) return "iPhone or iPad";
+  if (/Android/.test(agent)) return "Android device";
+  if (/Mac OS X/.test(agent)) return "Mac";
+  if (/Windows/.test(agent)) return "Windows Hello";
+  return "Passkey";
+}
+
+function PasskeySection({ act, reload, onCodes }: Pick<Props, "act" | "reload"> & { onCodes: (codes: string[]) => void }) {
+  const [passkeys, setPasskeys] = useState<Passkey[]>();
+  const [removing, setRemoving] = useState<number>();
+  const problem = passkeyProblem();
+  const load = useCallback(async () => {
+    const list = await api<Passkey[]>("/api/v1/auth/passkeys");
+    setPasskeys(Array.isArray(list) ? list : []);
+  }, []);
+  useEffect(() => { load().catch(() => setPasskeys([])); }, [load]);
+  return <section className="stack" aria-labelledby="passkeys-heading">
+    <h3 id="passkeys-heading">Passkeys <span className="muted small">(recommended)</span></h3>
+    <p>Sign in with your fingerprint, face or device PIN. There is no password or code to type, and a passkey only works on this application&apos;s own address, so it cannot be phished.</p>
+    {problem && <p className="note" role="status">{problem}</p>}
+    {passkeys && passkeys.length > 0 && <ul className="passkey-list">{passkeys.map((key) => <li key={key.id}>
+      <div><strong>{key.name}</strong>
+        <span className="muted small"> Added {new Date(key.created_at).toLocaleDateString()}
+          {key.last_used_at ? `, last used ${new Date(key.last_used_at).toLocaleDateString()}` : ", not used yet"}
+          {key.backed_up ? ". Synced to your other devices." : "."}</span></div>
+      {removing === key.id ? <form className="passkey-remove" onSubmit={(e) => {
+        const { get } = values(e);
+        void act(async () => { setPasskeys(await removePasskey(key.id, get("password"))); setRemoving(undefined); await restoreSession(); await reload(); });
+      }}>
+        <Field label={`Current password to remove ${key.name}`} name="password" type="password" autoComplete="current-password" />
+        <div className="actions"><button type="submit">Remove passkey</button><button type="button" onClick={() => setRemoving(undefined)}>Cancel</button></div>
+      </form> : <button type="button" onClick={() => setRemoving(key.id)}>Remove</button>}
+    </li>)}</ul>}
+    {!problem && <form className="stack" onSubmit={(e) => {
+      const { get } = values(e);
       void act(async () => {
-        const result = await post<{ recovery_codes: string[] }>("/api/v1/auth/mfa/enable", { code: get("code") });
-        setSecret(undefined); setCodes(result.recovery_codes); setSaved(false); form.reset();
-        await restoreSession(); await reload();
+        const added = await registerPasskey(get("name").trim() || "Passkey");
+        if (added.recovery_codes) onCodes(added.recovery_codes);
+        await load(); await restoreSession(); await reload();
       });
     }}>
-      <p>Add a time-based account to your authenticator, named Claude Stocks, with this setup key. It is not saved in your browser.</p>
-      <code className="setup-secret">{secret}</code>
-      <label className="setup-field">Authenticator code<input name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9 ]{6,8}" maxLength={8} required /></label>
-      <Continue>Enable two-factor sign-in</Continue>
+      <Field label="Passkey name (to tell your passkeys apart)" name="name" defaultValue={defaultPasskeyName()} />
+      <div><button type="submit" className={passkeys && passkeys.length > 0 ? undefined : "primary"}>{passkeys && passkeys.length > 0 ? "Add another passkey" : "Add a passkey"}</button></div>
     </form>}
-    {status.mfa_enabled && <>
-      <p><strong>Two-factor authentication is enabled.</strong> Keep recovery codes somewhere safe outside this app. Each code works once.</p>
+  </section>;
+}
+
+export function MfaStep({ status, act, done, reload, standalone = false }: Props) {
+  const [enrolment, setEnrolment] = useState<{ secret: string; qr_code: string }>();
+  const [codes, setCodes] = useState<string[]>();
+  const [saved, setSaved] = useState(false);
+  const totp = status.totp_enabled ?? status.mfa_enabled;
+  const showCodes = (fresh: string[]) => { setCodes(fresh); setSaved(false); };
+  return <div className="stack">
+    <p>Protect sign-in with a second factor: a passkey, an authenticator app, or both. {status.mfa_required ? "This installation requires one for administrators." : "Recommended, but optional on this installation."}</p>
+    <PasskeySection act={act} reload={reload} onCodes={showCodes} />
+    <section className="stack" aria-labelledby="authenticator-heading">
+      <h3 id="authenticator-heading">Authenticator app</h3>
+      {totp ? <p>An authenticator app is set up for this account.</p> : <>
+        {!enrolment && <><p>Use a 6-digit code from an app such as Microsoft Authenticator, Google Authenticator or 1Password.</p>
+          <div><button disabled={!status.vault_ready} onClick={() => void act(async () => {
+            const result = await post<{ secret: string; qr_code: string }>("/api/v1/auth/mfa/setup");
+            setEnrolment({ secret: result.secret, qr_code: result.qr_code });
+          })}>Set up an authenticator</button></div></>}
+        {enrolment && <form className="stack" onSubmit={(e) => {
+          const { get, form } = values(e);
+          void act(async () => {
+            const result = await post<{ recovery_codes: string[] }>("/api/v1/auth/mfa/enable", { code: get("code") });
+            setEnrolment(undefined); showCodes(result.recovery_codes); form.reset();
+            await restoreSession(); await reload();
+          });
+        }}>
+          <p>Scan this QR code with your authenticator app, then enter the 6-digit code it shows. The code is not saved in your browser.</p>
+          {enrolment.qr_code && <img className="totp-qr" src={enrolment.qr_code} width={220} height={220} alt="QR code to add this account to an authenticator app" />}
+          <details><summary>Can&apos;t scan the code?</summary>
+            <p>In your authenticator app, add a time-based account manually with this setup key:</p>
+            <code className="setup-secret">{enrolment.secret}</code>
+          </details>
+          <label className="setup-field">Authenticator code<input name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9 ]{6,8}" maxLength={8} required /></label>
+          <Continue>Enable two-factor sign-in</Continue>
+        </form>}
+      </>}
+    </section>
+    {status.mfa_enabled && <section className="stack">
+      <h3>Recovery codes</h3>
+      <p><strong>Two-factor sign-in is enabled.</strong> If you lose your passkeys or authenticator, sign in with your password and a recovery code. Keep the codes somewhere safe outside this app. Each code works once.</p>
       {codes && <><p>These codes are shown only now. Save them before continuing.</p><pre aria-label="Recovery codes">{codes.join("\n")}</pre></>}
       <label className="setup-check"><input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} />I have saved my recovery codes outside this browser.</label>
       {(!standalone || codes) && <button className="primary" disabled={!saved} onClick={() => void act(async () => { await done("mfa"); setCodes(undefined); })}>{standalone ? "Finish saving recovery codes" : "Continue securely"}</button>}
-      {!codes && <details><summary>Need fresh recovery codes?</summary><form className="stack" onSubmit={(e) => {
+      {!codes && totp && <details><summary>Need fresh recovery codes?</summary><form className="stack" onSubmit={(e) => {
         const { get, form } = values(e);
         void act(async () => {
           const result = await post<{ recovery_codes: string[] }>("/api/v1/auth/mfa/recovery-codes", { password: get("password"), code: get("code") });
-          setCodes(result.recovery_codes); setSaved(false); form.reset();
+          showCodes(result.recovery_codes); form.reset();
         });
       }}><p>This invalidates all older recovery codes. Use a fresh authenticator code, not the code just used to sign in.</p>
         <Field label="Current password" name="password" type="password" autoComplete="current-password" />
         <Field label="Fresh authenticator code" name="code" autoComplete="one-time-code" />
         <Continue>Replace recovery codes</Continue></form></details>}
-    </>}
+    </section>}
     {!standalone && !status.mfa_required && !status.mfa_enabled && <button onClick={() => void act(() => done("mfa", true))}>Skip optional two-factor sign-in</button>}
   </div>;
 }

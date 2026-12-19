@@ -69,7 +69,7 @@ this page.
 | # | Step | Required? | What you need | What it does |
 |---|---|---|---|---|
 | 1 | Your password | yes | nothing | replaces the default password; signs out other sessions |
-| 2 | Account security | optional (unless `REQUIRE_ADMIN_MFA=true`) | an authenticator app | TOTP two-factor sign-in plus one-use recovery codes |
+| 2 | Account security | optional (unless `REQUIRE_ADMIN_MFA=true`) | a passkey or an authenticator app | passkey (WebAuthn) and/or TOTP two-factor sign-in, plus one-use recovery codes |
 | 3 | Paper account | **yes** | **Alpaca paper key ID + secret** ([paper dashboard](https://app.alpaca.markets/paper/dashboard/overview) → API keys) | validates the keys against Alpaca's fixed *paper* endpoint, checks the account is flat, records the starting balance, opens a paper run |
 | 4 | Market data | yes (price history) | nothing extra: Alpaca paper keys include the free IEX price feed. Optional: [Finnhub](https://finnhub.io/register) (earnings, news), [Polygon](https://polygon.io/dashboard/signup) (company info), [Alpha Vantage](https://www.alphavantage.co/support/#api-key) (economic data) | stores optional provider keys encrypted; confirms a price-history source exists |
 | 5 | Notifications | optional (skip explicitly) | SMTP settings, or a Slack/Discord/ntfy/Pushover/generic webhook URL | daily/weekly/monthly digests and operational alerts; **Send test** before continuing |

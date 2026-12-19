@@ -42,7 +42,8 @@ start together:
 docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 ```
 
-Then open **http://127.0.0.1:3000** in a browser. For a local development setup
+Then open **http://localhost:3000** in a browser. Use `localhost`, not
+`127.0.0.1`: browsers allow passkeys only on a host name. For a local development setup
 (API and frontend started separately) see
 [SETUP.md, Option B](SETUP.md#option-b-local-development).
 
@@ -84,7 +85,7 @@ their own role or remove the last active administrator.
 
 ## 2. Signing in
 
-1. Open http://127.0.0.1:3000. You are sent to the **ATS dashboard** sign-in page.
+1. Open http://localhost:3000. You are sent to the **ATS dashboard** sign-in page.
 2. Enter your **Username** and **Password** and click **Sign in**.
 
 ### First sign-in on a new install
@@ -94,8 +95,9 @@ A new install has one account: username `admin`, password `ChangeMe-Admin-1!`.
 The dashboard opens **Set up paper autopilot** at `/setup`. Its eight steps are:
 
 1. **Password:** replace the default password.
-2. **Protect sign-in:** optionally enroll an authenticator and save the ten
-   one-use recovery codes outside the browser. If the host requires admin MFA,
+2. **Protect sign-in:** optionally add a passkey (recommended), set up an
+   authenticator app by scanning its QR code, or both, and save the ten one-use
+   recovery codes outside the browser. If the host requires admin MFA,
    this step cannot be skipped.
 3. **Paper account:** choose Alpaca paper or the simulator. Enter only Alpaca
    **paper** keys, review the account switch and type `CONNECT PAPER ACCOUNT`.
@@ -149,11 +151,28 @@ password.
   signed in. **Account security → Sign out everywhere** ends every session and
   revokes every API token issued to you. If the server cannot be reached, an
   error is shown rather than claiming sign-out.
-- **Account security** in the header changes your own password, enrolls MFA
-  and replaces recovery codes after a fresh password/authenticator check.
+- **Account security** in the header changes your own password, adds and
+  removes passkeys, sets up an authenticator app, and replaces recovery codes
+  after a fresh password/authenticator check.
 
-With MFA enabled, enter an authenticator code in the optional sign-in field.
-If you lose the device, a saved recovery code works there instead. Each recovery
+**Passkeys.** Choose **Sign in with a passkey** on the sign-in page: your
+device asks for your fingerprint, face or PIN, and you are signed in without a
+username, password or code. A passkey counts as two-factor sign-in, including for
+administrator actions when the host requires admin MFA. Passkeys can be stored on
+this computer (for example Windows Hello), a phone, or a password manager that
+syncs them. Browsers allow passkeys only on `localhost` or an HTTPS host name,
+never on an IP address such as `127.0.0.1`. A passkey is tied to the address it
+was made at, so one added at `http://localhost:3000` does not work at the
+host's HTTPS name: add one there too. Removing a passkey needs your password and
+signs out your other sessions.
+
+**Authenticator app.** Scan the QR code shown during setup with an app such as
+Microsoft Authenticator or Google Authenticator. If you cannot scan it, open
+**Can't scan the code?** for the text setup key.
+
+With two-factor sign-in enabled, password sign-in also needs an authenticator
+code or a recovery code; sign in with your passkey instead if you have one.
+If you lose your passkeys or authenticator, a saved recovery code works there instead. Each recovery
 code works once; keep the ten codes shown during enrollment somewhere safe,
 outside this browser. An administrator can reset MFA if no recovery codes remain
 ([recovery procedure](RUNBOOK.md#6-lost-mfa-device)). Always use HTTPS for remote

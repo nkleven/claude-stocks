@@ -48,7 +48,12 @@ from backend.core.security import (
 )
 from backend.core.vault import VaultError
 from backend.database.models import User
-from backend.database.repositories.system import AuditRepository, UserRepository
+from backend.database.repositories.system import (
+    AuditRepository,
+    PasskeyRepository,
+    UserRepository,
+    has_second_factor,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["auth"])
 
@@ -67,8 +72,10 @@ def login(
     recovery_code: str | None = Form(default=None, max_length=64),
     container: AppContainer = Depends(get_container),
 ) -> TokenResponse | BrowserSession:
-    """MFA login accepts a current ``otp`` or one-use ``recovery_code``.
-    Browser sessions receive secure cookies and metadata, not a bearer token."""
+    """MFA login accepts a current ``otp`` or one-use ``recovery_code``. An account
+    with only passkeys needs a recovery code here, or signs in with the passkey
+    (``/auth/passkeys/session``). Browser sessions receive secure cookies and
+    metadata, not a bearer token."""
     browser = request.url.path.endswith("/auth/session")
     if browser:
         require_login_origin(request)
@@ -117,9 +124,9 @@ def login(
         elif not verify_password(form.password, user.password_hash):
             user.failed_login_count += 1
             reason = "bad_password"
-        elif user.mfa_enabled and not (otp or recovery_code):
+        elif (second := has_second_factor(s, user)) and not (otp or recovery_code):
             reason = "mfa_required"
-        elif user.mfa_enabled and recovery_code:
+        elif second and recovery_code:
             if recovery_codes.consume(s, user.id, recovery_code, now):
                 user.token_version += 1
                 reason = None
@@ -156,6 +163,10 @@ def login(
             else:
                 user.mfa_last_step = step
                 reason = None
+        elif second:
+            # Passkeys only: there is no authenticator code that could match.
+            user.failed_login_count += 1
+            reason = "bad_otp"
         else:
             reason = None
         if reason is not None:
@@ -184,7 +195,7 @@ def login(
         user.failed_login_count = 0
         user.last_login_at = now
         role = Role(user.role)
-        mfa = bool(user.mfa_enabled)
+        mfa = has_second_factor(s, user)  # passed: a code, recovery code or none needed
         version = user.token_version
         must_change = bool(user.must_change_password)
         audit.record(
@@ -236,7 +247,13 @@ def browser_session(
 
 
 def _issue_token(
-    container: AppContainer, username: str, role: Role, version: int, mfa: bool, must_change: bool
+    container: AppContainer,
+    username: str,
+    role: Role,
+    version: int,
+    mfa: bool,
+    must_change: bool,
+    amr: list[str] | None = None,
 ) -> TokenResponse:
     token, claims = create_access_token(
         username,
@@ -247,12 +264,13 @@ def _issue_token(
         container.clock,
         version=version,
         mfa=mfa,
+        amr=amr,
     )
     return TokenResponse(
         access_token=token,
         expires_at=claims.expires_at,
         role=role,
-        mfa=mfa,
+        mfa=claims.mfa,
         password_change_required=must_change,
     )
 
@@ -341,10 +359,8 @@ def mfa_setup(
         AuditRepository(s).record(
             user.username, "auth.mfa_setup_started", now, "user", user.username
         )
-    return MfaSetupOut(
-        secret=secret,
-        provisioning_uri=totp.provisioning_uri(secret, user.username, container.settings.app_name),
-    )
+    uri = totp.provisioning_uri(secret, user.username, container.settings.app_name)
+    return MfaSetupOut(secret=secret, provisioning_uri=uri, qr_code=totp.qr_code(uri))
 
 
 @router.post("/auth/mfa/enable", response_model=MfaEnabledOut)
@@ -438,7 +454,9 @@ def mfa_disable(
         row.mfa_enabled, row.mfa_secret_enc, row.mfa_last_step = False, None, None
         row.failed_login_count = 0
         row.token_version += 1
-        recovery_codes.discard(s, row.id)
+        if not has_second_factor(s, row):
+            # Passkeys remain? Then their recovery codes stay valid.
+            recovery_codes.discard(s, row.id)
         AuditRepository(s).record(user.username, "auth.mfa_disabled", now, "user", user.username)
         if request.state.cookie_authenticated:
             _browser_response(
@@ -615,8 +633,8 @@ def reset_user_mfa(
     admin: CurrentUser = Depends(require_admin),
     container: AppContainer = Depends(get_container),
 ):
-    """Lost authenticator: an administrator removes the user's MFA and revokes
-    their tokens. The user must enrol again."""
+    """Lost second factors: an administrator removes the user's authenticator,
+    passkeys and recovery codes, and revokes their tokens. The user enrols again."""
     now = container.clock.now()
     with container.db.session() as s:
         user = UserRepository(s).get(username)
@@ -625,7 +643,13 @@ def reset_user_mfa(
         user.mfa_enabled, user.mfa_secret_enc, user.mfa_last_step = False, None, None
         user.token_version += 1
         recovery_codes.discard(s, user.id)
-        AuditRepository(s).record(admin.username, "user.mfa_reset", now, "user", username)
+        removed = 0
+        for passkey in PasskeyRepository(s).for_user(user.id):
+            s.delete(passkey)
+            removed += 1
+        AuditRepository(s).record(
+            admin.username, "user.mfa_reset", now, "user", username, {"passkeys_removed": removed}
+        )
         return UserOut.model_validate(user)
 
 

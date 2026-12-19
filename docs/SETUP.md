@@ -8,12 +8,19 @@
   API replicas or workers (shared cache, locks, job status)
 * Docker 24+ with Compose v2.24+ for the containerized stack
 
-On Windows, verify `python3 --version` (or use `py` in place of `python3`).
-If Python is installed but the command opens the Microsoft Store or reports
-"Python was not found", ensure the Python command directory appears before
-`%LOCALAPPDATA%\Microsoft\WindowsApps` in your user `PATH`. With Python Install
-Manager, the command directory is `%LOCALAPPDATA%\Python\bin`. Restart VS Code
-and your terminals after changing `PATH`.
+On Windows, the python.org installer (and a venv made from it) provides
+`python.exe` but **no `python3.exe`**, so `python3` resolves to the Microsoft
+Store stub and reports "Python was not found". Reordering `PATH` does not help.
+Use `python` (or `py`) wherever these docs say `python3`. To make `python3` work
+permanently, add this to your PowerShell profile (`notepad $PROFILE`):
+
+```powershell
+function python3 { & python @args }   # uses the active venv's python when activated
+```
+
+Optionally, also turn off the `python.exe` / `python3.exe` entries under
+Settings > Apps > Advanced app settings > App execution aliases so a missing
+interpreter fails clearly instead of offering the Store.
 
 ## Option A: Docker Compose (recommended)
 
@@ -30,7 +37,7 @@ docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 curl http://127.0.0.1:8000/ready
 ```
 
-Then open the dashboard at http://127.0.0.1:3000 and sign in as the default
+Then open the dashboard at http://localhost:3000 and sign in as the default
 administrator ([First sign-in](#first-sign-in-the-default-administrator)). The
 [how it works](HOW_IT_WORKS.md) guide walks through the wizard and the first session.
 
@@ -65,8 +72,14 @@ error. In particular, access to `pypi.org` does not prove that downloads from
 Windows and from the build network to help isolate firewall/proxy restrictions.
 Allow the download host through your network controls, or use an approved
 package mirror. Docker builds do not inherit the host's package-manager
-configuration (`pip config list`, `npm config get registry`). The base Compose
-file passes these registry settings into the builds:
+configuration (`pip config list`, `npm config get registry`).
+
+If pip and npm on the host already use a mirror (for example a machine-wide
+`C:\ProgramData\pip\pip.ini`), re-run `python scripts/init_env.py`. It copies
+those settings into empty `PIP_INDEX_URL` / `NPM_CONFIG_REGISTRY` entries in
+`.env`. It never overwrites values you set, and it skips URLs that contain
+credentials. Otherwise, set them yourself. The base Compose file passes these
+registry settings into the builds:
 
 ```powershell
 $env:PIP_INDEX_URL = 'https://mirror.example/pypi/simple/'
@@ -106,7 +119,7 @@ trading config-check
 trading serve                     # http://127.0.0.1:8000/docs
 
 # the dashboard (another terminal; Node.js 22)
-cd frontend && npm ci && npm run build && npm start   # http://127.0.0.1:3000
+cd frontend && npm ci && npm run build && npm start   # http://localhost:3000
 ```
 
 Dashboard pages, its controls and e-mail notifications (`SMTP_*`,

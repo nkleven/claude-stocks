@@ -13,7 +13,13 @@ What it does:
   every saved broker/provider key unreadable, ``MODEL_SIGNING_KEY`` every stored
   model, and ``POSTGRES_PASSWORD`` an existing database volume unreachable;
 * replaces the ``change-me`` placeholder password only in a ``.env`` it just created;
-* restricts ``.env`` to its owner (mode 600).
+* restricts ``.env`` to its owner (mode 600);
+* copies this machine's package registry settings (pip ``index-url``, npm
+  ``registry``) into empty ``PIP_INDEX_URL`` / ``NPM_CONFIG_REGISTRY``. Docker builds
+  do not read the host's pip/npm configuration, so on a network that blocks the
+  public download hosts (``files.pythonhosted.org``, ``registry.npmjs.org``) the
+  build would otherwise fail with ``SSLV3_ALERT_HANDSHAKE_FAILURE``. Public
+  defaults and URLs with embedded credentials are not copied.
 
 It prints the names of the values it generated, never the values. API keys for
 Alpaca and the optional data providers are NOT written here: enter them in the
@@ -30,8 +36,11 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def _token() -> str:
@@ -85,6 +94,87 @@ def complete(text: str, *, fresh: bool) -> tuple[str, list[str], list[str]]:
     return out, generated, placeholders
 
 
+PUBLIC_REGISTRIES = {
+    "PIP_INDEX_URL": "https://pypi.org/simple",
+    "NPM_CONFIG_REGISTRY": "https://registry.npmjs.org",
+}
+
+
+def _run(cmd: list[str]) -> str:
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed pip/npm commands, no user input
+            cmd, capture_output=True, text=True, timeout=20, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def pip_index_from_config_list(listing: str) -> str:
+    """The index URL in ``pip config list`` output (merged files; later lines win)."""
+    url = ""
+    for line in listing.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() in ("global.index-url", "install.index-url"):
+            url = value.strip().strip("'\"")
+    return url
+
+
+def detect_registries() -> dict[str, str]:
+    """This machine's pip index and npm registry, as pip and npm themselves resolve them."""
+    # `pip config get` reads a single file; `pip config list` merges the machine-wide,
+    # user and environment files, the way pip does when it installs.
+    pip = os.environ.get("PIP_INDEX_URL", "").strip() or pip_index_from_config_list(
+        _run([sys.executable, "-m", "pip", "config", "list"])
+    )
+    npm_exe = shutil.which("npm")
+    npm = os.environ.get("NPM_CONFIG_REGISTRY", "").strip() or (
+        _run([npm_exe, "config", "get", "registry"]) if npm_exe else ""
+    )
+    return {"PIP_INDEX_URL": pip, "NPM_CONFIG_REGISTRY": npm}
+
+
+def add_registries(
+    text: str, detect: Callable[[], dict[str, str]] | None = None
+) -> tuple[str, list[str], list[str]]:
+    """Fill empty registry settings from the host. Returns text, names set, names skipped."""
+    current: dict[str, str] = {}
+    for line in text.splitlines():
+        match = re.match(r"^([A-Z0-9_]+)=(.*)$", line)
+        if match and match.group(1) in PUBLIC_REGISTRIES:
+            current[match.group(1)] = match.group(2).strip()
+    if all(current.get(name) for name in PUBLIC_REGISTRIES):
+        return text, [], []
+
+    found, skipped = {}, []
+    for name, url in (detect or detect_registries)().items():
+        url = url.strip()
+        if current.get(name) or not url.startswith(("https://", "http://")):
+            continue
+        if url.rstrip("/") == PUBLIC_REGISTRIES[name]:
+            continue
+        if "@" in urlsplit(url).netloc:
+            skipped.append(name)  # never copy credentials into .env
+            continue
+        found[name] = url
+    if not found:
+        return text, [], skipped
+
+    names = list(found)
+    lines = text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        match = re.match(r"^([A-Z0-9_]+)=(.*?)(\r?\n)?$", line)
+        if match and match.group(1) in found:
+            lines[i] = f"{match.group(1)}={found.pop(match.group(1))}{match.group(3) or ''}"
+    out = "".join(lines)
+    if found:  # names absent from the file
+        if out and not out.endswith("\n"):
+            out += "\n"
+        out += "\n# Package registries copied from this machine by scripts/init_env.py\n"
+        out += "".join(f"{name}={url}\n" for name, url in found.items())
+    return out, names, skipped
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--env", default=".env", help="file to create or complete")
@@ -100,6 +190,7 @@ def main(argv: list[str] | None = None) -> int:
         shutil.copyfile(example, env)
         print(f"Created {env} from {example}.")
     text, generated, placeholders = complete(env.read_text(), fresh=fresh)
+    text, registries, skipped = add_registries(text)
     env.write_text(text)
     env.chmod(0o600)
 
@@ -107,6 +198,18 @@ def main(argv: list[str] | None = None) -> int:
         print("Generated: " + ", ".join(generated) + ".")
     else:
         print("Every host secret was already set; nothing was changed.")
+    if registries:
+        print(
+            "Copied this machine's package registry into "
+            + ", ".join(registries)
+            + " so Docker builds download through it."
+        )
+    for name in skipped:
+        print(
+            f"warning: this machine's {name} contains credentials and was not copied into "
+            f"{env}. Set {name} yourself if Docker builds cannot reach the public registry.",
+            file=sys.stderr,
+        )
     for name in placeholders:
         print(
             f"warning: {name} is still the '{PLACEHOLDERS[name]}' placeholder. It was kept "
@@ -121,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     print(
         "Next: docker compose --env-file .env -f docker/docker-compose.yml up -d --build\n"
-        "then open http://127.0.0.1:3000 and follow the setup wizard."
+        "then open http://localhost:3000 and follow the setup wizard."
     )
     return 0
 

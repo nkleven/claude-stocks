@@ -31,7 +31,11 @@ dependencies = [
     "python-multipart>=0.0.9",
     "prometheus-client>=0.20",
     "sentry-sdk>=2.0",
-    "anthropic>=2.20,<3",
+    # Floor = oldest version the code needs (tested on 2.17). Do not raise it to a
+    # just-released version: package mirrors often hold new releases for ~7 days.
+    "anthropic>=2.17,<3",
+    "webauthn>=3.0,<4",  # passkeys (WebAuthn) verification
+    "segno>=1.6,<2",  # QR codes for authenticator-app setup; no dependencies
 ]
 
 [project.optional-dependencies]

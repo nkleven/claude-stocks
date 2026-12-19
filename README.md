@@ -50,7 +50,7 @@ No market data is bundled. Connect providers in the setup wizard with your own A
 ```bash
 python3 scripts/init_env.py   # creates .env with generated host secrets, including the vault key
 docker compose --env-file .env -f docker/docker-compose.yml up -d --build
-open http://127.0.0.1:3000          # dashboard (API docs: http://127.0.0.1:8000/docs)
+open http://localhost:3000          # dashboard (API docs: http://127.0.0.1:8000/docs)
 ```
 
 New here? [How it works](docs/HOW_IT_WORKS.md) explains the site flow, the
