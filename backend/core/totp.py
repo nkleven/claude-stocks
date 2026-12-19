@@ -14,6 +14,8 @@ import struct
 from datetime import datetime
 from urllib.parse import quote
 
+import segno
+
 STEP_SECONDS = 30
 DIGITS = 6
 
@@ -59,3 +61,9 @@ def provisioning_uri(secret: str, account: str, issuer: str) -> str:
         f"otpauth://totp/{quote(issuer)}:{quote(account)}?secret={secret}"
         f"&issuer={quote(issuer)}&algorithm=SHA1&digits={DIGITS}&period={STEP_SECONDS}"
     )
+
+
+def qr_code(uri: str) -> str:
+    """The provisioning URI as a QR code: an SVG ``data:`` URI, dark on white so it
+    scans in either colour theme."""
+    return segno.make(uri, error="m").svg_data_uri(scale=6, border=4, dark="#000", light="#fff")

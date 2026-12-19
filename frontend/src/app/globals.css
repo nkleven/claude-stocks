@@ -286,6 +286,10 @@ main:has(> .setup-shell) {
 .setup-provider-configured { border-color: var(--good); background: var(--good-bg); }
 .setup-provider-configured input { border-color: var(--good); }
 .setup-provider-configured strong { color: var(--good); }
+.passkey-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.passkey-list li { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.passkey-remove { flex: 1 1 100%; display: grid; gap: 8px; }
+.totp-qr { display: block; width: 220px; height: 220px; border-radius: 8px; background: #fff; image-rendering: pixelated; }
 .setup-check { display: flex; gap: 8px; align-items: center; min-height: 36px; }
 .setup-check input { flex: 0 0 auto; width: 18px; height: 18px; }
 .setup-alert { padding: 16px; border: 1px solid var(--critical); border-radius: var(--radius); background: var(--critical-bg); }

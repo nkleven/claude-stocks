@@ -58,6 +58,11 @@ def needs_rehash(password_hash: str) -> bool:
     return _hasher.check_needs_rehash(password_hash)
 
 
+# Sign-in methods that prove a second factor: a one-time code, or a passkey
+# (a hardware-bound key used after the device verified the user).
+SECOND_FACTOR_AMR = frozenset({"otp", "hwk"})
+
+
 @dataclass(frozen=True, slots=True)
 class TokenClaims:
     subject: str
@@ -79,7 +84,13 @@ def create_access_token(
     *,
     version: int = 0,
     mfa: bool = False,
+    amr: list[str] | None = None,
 ) -> tuple[str, TokenClaims]:
+    """``amr`` lists the sign-in methods (RFC 8176); by default password, plus a
+    one-time code when ``mfa``. A passkey session passes ``["hwk", "user"]``."""
+    if amr is None:
+        amr = ["pwd", "otp"] if mfa else ["pwd"]
+    mfa = bool(SECOND_FACTOR_AMR & set(amr))
     now = (clock or SystemClock()).now()
     claims = TokenClaims(
         subject=subject,
@@ -98,7 +109,7 @@ def create_access_token(
         "jti": claims.token_id,
         "iss": TOKEN_ISSUER,
         "ver": version,
-        "amr": ["pwd", "otp"] if mfa else ["pwd"],
+        "amr": amr,
     }
     return jwt.encode(payload, secret, algorithm=algorithm), claims
 
@@ -130,5 +141,5 @@ def decode_access_token(
         expires_at=datetime.fromtimestamp(int(payload["exp"]), tz=UTC),
         token_id=str(payload["jti"]),
         version=int(payload.get("ver", 0)),
-        mfa="otp" in (payload.get("amr") or []),
+        mfa=bool(SECOND_FACTOR_AMR & set(payload.get("amr") or [])),
     )

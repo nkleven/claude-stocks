@@ -9,7 +9,10 @@ export interface SetupStatus {
   mode: string;
   writable: boolean;
   password_change_required: boolean;
+  /** A second factor of either kind: a passkey or an authenticator app. */
   mfa_enabled: boolean;
+  totp_enabled?: boolean;
+  passkeys?: number;
   mfa_required: boolean;
   vault_ready: boolean;
   credential_versions: Record<string, number>;

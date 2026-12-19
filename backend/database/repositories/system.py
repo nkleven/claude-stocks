@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.core.enums import IngestionStatus, Role
-from backend.database.models import AuditEvent, IngestionRun, User
+from backend.database.models import AuditEvent, IngestionRun, Passkey, User
 
 MAX_STORED_ISSUES = 200
 
@@ -81,6 +81,32 @@ class UserRepository:
 
     def count(self) -> int:
         return int(self.s.scalar(select(func.count()).select_from(User)) or 0)
+
+
+class PasskeyRepository:
+    def __init__(self, session: Session):
+        self.s = session
+
+    def for_user(self, user_id: int) -> list[Passkey]:
+        return list(
+            self.s.scalars(select(Passkey).where(Passkey.user_id == user_id).order_by(Passkey.id))
+        )
+
+    def count(self, user_id: int) -> int:
+        return int(
+            self.s.scalar(
+                select(func.count()).select_from(Passkey).where(Passkey.user_id == user_id)
+            )
+            or 0
+        )
+
+    def by_credential(self, credential_id: str) -> Passkey | None:
+        return self.s.scalar(select(Passkey).where(Passkey.credential_id == credential_id))
+
+
+def has_second_factor(session: Session, user: User) -> bool:
+    """An authenticator app or at least one passkey is enrolled."""
+    return bool(user.mfa_enabled) or PasskeyRepository(session).count(user.id) > 0
 
 
 class AuditRepository:

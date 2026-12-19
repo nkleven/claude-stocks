@@ -260,19 +260,23 @@ describe("Resumable first-run setup", () => {
       const [current, setCurrent] = useState(status());
       return <MfaStep status={current} act={async (task) => { await task(); }}
         done={done} next={async () => {}} reload={async () => {
-          const updated = { ...current, mfa_enabled: true };
+          const updated = { ...current, mfa_enabled: true, totp_enabled: true };
           setCurrent(updated); return updated;
         }} />;
     }
-    vi.mocked(post).mockResolvedValueOnce({ secret: "TEST-ENROLLMENT-SECRET" })
+    vi.mocked(post).mockResolvedValueOnce({ secret: "TEST-ENROLLMENT-SECRET", qr_code: "data:image/svg+xml,TEST-QR" })
       .mockResolvedValueOnce({ recovery_codes: ["TEST-RECOVERY-ONE", "TEST-RECOVERY-TWO"] });
     render(<Enrollment />);
     fireEvent.click(screen.getByRole("button", { name: "Set up an authenticator" }));
-    await screen.findByText("TEST-ENROLLMENT-SECRET");
+    // The QR code is the main path; the text key is behind "Can't scan the code?".
+    const qr = await screen.findByRole("img", { name: "QR code to add this account to an authenticator app" });
+    expect(qr.getAttribute("src")).toBe("data:image/svg+xml,TEST-QR");
+    expect(screen.getByText("TEST-ENROLLMENT-SECRET").closest("details")).not.toBeNull();
     fireEvent.change(screen.getByLabelText("Authenticator code"), { target: { value: "123456" } });
     fireEvent.click(screen.getByRole("button", { name: "Enable two-factor sign-in" }));
     expect((await screen.findByLabelText("Recovery codes")).textContent).toContain("TEST-RECOVERY-ONE");
     expect(screen.queryByText("TEST-ENROLLMENT-SECRET")).toBeNull();
+    expect(screen.queryByRole("img", { name: /QR code/ })).toBeNull();
     expect(screen.getByRole("button", { name: "Continue securely" })).toHaveProperty("disabled", true);
     fireEvent.click(screen.getByLabelText("I have saved my recovery codes outside this browser."));
     fireEvent.click(screen.getByRole("button", { name: "Continue securely" }));

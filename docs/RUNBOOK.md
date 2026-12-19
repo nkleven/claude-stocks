@@ -113,6 +113,9 @@ before counting further days. On `criteria_met`, archive the report with
 
 ## 6. Lost MFA device
 First try a saved one-use recovery code in the sign-in form, with the password.
+A lost passkey: sign in with another passkey, an authenticator code or a recovery
+code, then remove the lost passkey under **Account security** (password needed;
+this signs out every other session).
 Using a recovery code revokes older sessions and is audited without recording the
 code. Enrollment shows ten codes only once. The database holds only user-bound
 hashes; neither an administrator nor a database restore can recover their plaintext.

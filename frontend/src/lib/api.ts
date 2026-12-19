@@ -26,7 +26,7 @@ let currentSession: Session | null = null;
 /** The API's 403 detail while the account must change its password. */
 export const PASSWORD_CHANGE_REQUIRED = "password_change_required";
 
-interface SessionBody {
+export interface SessionBody {
   username: string;
   role: Role;
   expires_at: string;
@@ -42,6 +42,11 @@ function store(body: SessionBody): Session {
   };
   currentSession = session;
   return session;
+}
+
+/** Keep the metadata of a session the API just opened (password or passkey sign-in). */
+export function acceptSession(body: SessionBody): Session {
+  return store(body);
 }
 
 export function getSession(): Session | null {
@@ -100,7 +105,7 @@ export async function login(username: string, password: string, code = ""): Prom
   const body = await res.json().catch(() => null);
   if (!res.ok) {
     const message = detail(body, "Sign-in failed. Check your connection and try again.");
-    throw new ApiError(res.status, message === "mfa_required" ? "Enter your authenticator code or one of your saved recovery codes." : message);
+    throw new ApiError(res.status, message === "mfa_required" ? "This account uses two-factor sign-in. Enter your authenticator code or a saved recovery code, or sign in with your passkey." : message);
   }
   return store(body as SessionBody);
 }

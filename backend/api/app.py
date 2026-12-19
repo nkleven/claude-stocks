@@ -25,6 +25,7 @@ from backend.api.routers import (
     operator,
     orgs,
     paper_runs,
+    passkeys,
     regime,
     risk,
     scanner,
@@ -205,6 +206,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
     app.include_router(system.router)
     app.include_router(auth.router)
+    app.include_router(passkeys.router)
     app.include_router(autopilot.router)
     app.include_router(events.router)
     app.include_router(market_data.router)

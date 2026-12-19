@@ -15,7 +15,12 @@ from backend.core.logging import redact
 from backend.core.setup import SECTIONS, SetupProgressService
 from backend.database.models import AccountSnapshot, PaperRun, PlatformSecret, SetupState
 from backend.database.repositories.paper_runs import active_run_id, pending_reset
-from backend.database.repositories.system import AuditRepository, UserRepository
+from backend.database.repositories.system import (
+    AuditRepository,
+    PasskeyRepository,
+    UserRepository,
+    has_second_factor,
+)
 from backend.execution.provider_validation import VERIFIED_CAPABILITIES, provider_context
 from backend.settings import PaperSettings
 
@@ -73,7 +78,10 @@ class PaperSetupReview:
                 "mode": c.settings.trading_mode.value,
                 "writable": c.settings.trading_mode is TradingMode.PAPER,
                 "password_change_required": user.must_change_password,
-                "mfa_enabled": user.mfa_enabled,
+                # A second factor of either kind: authenticator app or passkey.
+                "mfa_enabled": has_second_factor(s, user),
+                "totp_enabled": user.mfa_enabled,
+                "passkeys": PasskeyRepository(s).count(user.id),
                 "mfa_required": c.settings.require_admin_mfa,
                 "vault_ready": c.vault.persistent,
                 "credential_versions": dict(c.credential_versions),
@@ -172,8 +180,9 @@ class PaperSetupReview:
                 ):
                     raise RiskControlStateError("Required setup steps cannot be skipped.")
                 if (
-                    c.settings.require_admin_mfa and (not user.mfa_enabled or not mfa_verified)
-                ) or (not setup.progress["mfa"] and not user.mfa_enabled):
+                    c.settings.require_admin_mfa
+                    and (not has_second_factor(s, user) or not mfa_verified)
+                ) or (not setup.progress["mfa"] and not has_second_factor(s, user)):
                     raise RiskControlStateError(
                         "Enable MFA and sign in with a second factor first."
                     )

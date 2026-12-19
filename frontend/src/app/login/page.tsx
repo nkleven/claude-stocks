@@ -1,13 +1,33 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState, type FormEvent } from "react";
-import { isAdmin, login } from "@/lib/api";
+import { useEffect, useState, type FormEvent } from "react";
+import { isAdmin, login, type Session } from "@/lib/api";
+import { passkeyProblem, signInWithPasskey } from "@/lib/passkeys";
 
 export default function LoginPage() {
   const router = useRouter();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
+  // Known only in the browser (it depends on the address and browser support).
+  const [passkeyNote, setPasskeyNote] = useState<string | null>(null);
+  useEffect(() => { setPasskeyNote(passkeyProblem() ?? ""); }, []);
+
+  function enter(s: Session) {
+    router.replace(s.mustChangePassword ? (isAdmin(s.role) ? "/setup" : "/change-password") : "/");
+  }
+
+  async function passkey() {
+    setBusy(true);
+    setError(undefined);
+    try {
+      enter(await signInWithPasskey());
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -15,8 +35,7 @@ export default function LoginPage() {
     setBusy(true);
     setError(undefined);
     try {
-      const s = await login(String(f.get("username")), String(f.get("password")), String(f.get("code") ?? ""));
-      router.replace(s.mustChangePassword ? (isAdmin(s.role) ? "/setup" : "/change-password") : "/");
+      enter(await login(String(f.get("username")), String(f.get("password")), String(f.get("code") ?? "")));
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -28,6 +47,11 @@ export default function LoginPage() {
     <div className="panel" style={{ maxWidth: 360, margin: "10vh auto" }}>
       <h1>ATS dashboard</h1>
       <p className="muted small">Sign in with an account created by an administrator. On a new install, use the default administrator from <code>docs/SETUP.md</code>; you will be asked to choose a new password.</p>
+      {passkeyNote === "" && <div className="stack">
+        <button type="button" className="primary" disabled={busy} onClick={() => void passkey()}>Sign in with a passkey</button>
+        <p className="muted small" style={{ textAlign: "center", margin: 0 }}>or use your password</p>
+      </div>}
+      {passkeyNote && <p className="muted small">{passkeyNote}</p>}
       <form onSubmit={submit} className="stack">
         <div>
           <label htmlFor="username">Username</label>
@@ -42,7 +66,7 @@ export default function LoginPage() {
           <input id="code" name="code" autoComplete="one-time-code" maxLength={64} style={{ width: "100%" }} />
         </div>
         {error && <p className="error" role="alert">{error}</p>}
-        <button className="primary" type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
+        <button className={passkeyNote === "" ? undefined : "primary"} type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
       </form>
     </div>
   );

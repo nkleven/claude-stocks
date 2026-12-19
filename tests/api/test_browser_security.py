@@ -315,21 +315,21 @@ def test_admin_mfa_reset_discards_recovery_codes(client, container):
     assert _recover(client, codes[0], password="Wrong-Passw0rd!").status_code == 401
 
 
+# Columns present at every revision the round trip visits (newer ones are dropped).
+USER_KEYS = select(User.id, User.username, User.token_version)
+
+
 def test_security_schema_roundtrip_preserves_users_and_revokes_old_sessions(client, container):
     headers = token(client, "trader")
     assert client.get("/api/v1/auth/me", headers=headers).status_code == 200
     with container.db.session() as s:
-        before = [
-            (u.id, u.username, u.token_version) for u in s.scalars(select(User).order_by(User.id))
-        ]
+        before = [tuple(u) for u in s.execute(USER_KEYS.order_by(User.id))]
     cfg = Config()
     cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
     cfg.set_main_option("sqlalchemy.url", container.db.url.replace("%", "%%"))
     command.downgrade(cfg, "0019")
     with container.db.session() as s:
-        assert [
-            (u.id, u.username, u.token_version) for u in s.scalars(select(User).order_by(User.id))
-        ] == before
+        assert [tuple(u) for u in s.execute(USER_KEYS.order_by(User.id))] == before
     command.upgrade(cfg, "head")
     command.check(cfg)
     assert client.get("/api/v1/auth/me", headers=headers).status_code == 401

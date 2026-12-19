@@ -229,6 +229,25 @@ class MfaRecoveryCode(Base):
     used_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
+class Passkey(Base):
+    """A WebAuthn credential (passkey). Only the public key is stored: it is not a
+    secret, so it is kept in clear. ``rp_id`` is the host name it was made for."""
+
+    __tablename__ = "passkeys"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigIntPK, ForeignKey("users.id"), index=True)
+    credential_id: Mapped[str] = mapped_column(String(1400), unique=True)  # base64url
+    public_key: Mapped[bytes] = mapped_column(LargeBinary)
+    sign_count: Mapped[int] = mapped_column(BigInteger, default=0)
+    transports: Mapped[str | None] = mapped_column(String(256))  # comma-separated
+    rp_id: Mapped[str] = mapped_column(String(253))
+    name: Mapped[str] = mapped_column(String(64))
+    backed_up: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    last_used_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -246,6 +265,9 @@ class User(Base):
     mfa_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     mfa_secret_enc: Mapped[str | None] = mapped_column(Text)
     mfa_last_step: Mapped[int | None] = mapped_column(BigInteger)
+    # Random WebAuthn user handle (base64url), made with the first passkey. Not the
+    # username, so authenticators never learn it from the handle.
+    webauthn_user_id: Mapped[str | None] = mapped_column(String(64))
     # Incremented to revoke every token issued before (logout everywhere, password
     # change, MFA reset).
     token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
